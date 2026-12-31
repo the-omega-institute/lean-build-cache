@@ -116,7 +116,7 @@ fn known_package(root: bool, name: Option<&str>, package: &str) -> bool {
 pub mod runtime {
     use super::*;
     #[cfg(not(verus_keep_ghost))]
-    use crate::module_settings::{project, rows};
+    use crate::module_settings::{project_for, rows, workspace_format};
     #[cfg(not(verus_keep_ghost))]
     use crate::staged_compiler::runtime::fingerprint;
     #[cfg(not(verus_keep_ghost))]
@@ -131,6 +131,7 @@ pub mod runtime {
 
     struct Package<V> {
         config: V,
+        published: bool,
         plain: String,
         mathlib: String,
         complete: String,
@@ -537,7 +538,7 @@ pub mod runtime {
         steps: Vec<LakeRead>,
     ) -> Result<Package<Value>> {
         let mut io = Lake(steps.into_iter());
-        let out = load_package(package, interface, &mut io);
+        let out = load_package(package, interface, false, &mut io);
         assert_eq!(io.0.len(), 0);
         out
     }
@@ -963,7 +964,7 @@ pub mod runtime {
             }
         }
     }
-    spec fn package_pins<V:KeyData>(config:V,manifest:V,prior:Journal<V>,end:Journal<V>,out:KeyResult<V,Package<V>>)->bool{
+    spec fn package_pins<V:KeyData>(config:V,manifest:V,published:bool,prior:Journal<V>,end:Journal<V>,out:KeyResult<V,Package<V>>)->bool{
         match manifest.lake_entries("packages"@){
             Err(e)=>end==prior && out==Err(e),
             Ok(ps)=>match manifest.without_packages(){
@@ -972,7 +973,7 @@ pub mod runtime {
                     Err(e)=>end==prior && out==Err(e),
                     Ok(rs)=>match check_names(ps,rs){
                         Err(e)=>end==prior && out==Err(e),
-                        Ok(sorted)=>xs_ordered(ps,sorted) && unique_names(sorted) && pins(lock,sorted,rs,prior,end,match out{Err(e)=>Err(e), Ok(p)=>Ok((p.plain,p.complete,p.mathlib))}) && (out matches Ok(p) ==> p.config==config),
+                        Ok(sorted)=>xs_ordered(ps,sorted) && unique_names(sorted) && pins(lock,sorted,rs,prior,end,match out{Err(e)=>Err(e), Ok(p)=>Ok((p.plain,p.complete,p.mathlib))}) && (out matches Ok(p) ==> p.config==config && p.published==published),
                     },
                 },
             },
@@ -999,11 +1000,12 @@ pub mod runtime {
     }
 
     #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
-        package_pins(config,manifest,old(io).journal(),final(io).journal(),out),
+        package_pins(config,manifest,published,old(io).journal(),final(io).journal(),out),
     ))]
     fn package_from_lock<V: Manifest, S: PackageFiles<V>>(
         config: V,
         manifest: V,
+        published: bool,
         io: &mut S,
     ) -> KeyResult<V, Package<V>> {
         let mut packages = V::copy_rows(manifest.lake_rows("packages")?);
@@ -1015,6 +1017,7 @@ pub mod runtime {
         let (plain, complete, mathlib) = make_pins(&lock, packages.as_slice(), requirements, io)?;
         Ok(Package {
             config,
+            published,
             plain,
             complete,
             mathlib,
@@ -1027,23 +1030,23 @@ pub mod runtime {
         end==prior.push(PackageRead::File(dir,dsl,true)).push(PackageRead::Lean(dir,dsl,out))
         || end==prior.push(PackageRead::File(dir,dsl,false)).push(PackageRead::Toml(dir,"lakefile.toml"@,out))
     }
-    spec fn manifest_loaded<V:KeyData>(dir:Name,config:V,prior:Journal<V>,end:Journal<V>,out:KeyResult<V,Package<V>>)->bool{
+    spec fn manifest_loaded<V:KeyData>(dir:Name,config:V,published:bool,prior:Journal<V>,end:Journal<V>,out:KeyResult<V,Package<V>>)->bool{
         let file="lake-manifest.json"@;
         let present=prior.push(PackageRead::File(dir,file,true));
         (out matches Err(e) && end==present.push(PackageRead::Json(dir,file,Err(e))))
-        || (exists|lock:V| #[trigger] package_pins(config,lock,present.push(PackageRead::Json(dir,file,Ok(lock))),end,out))
-        || package_pins(config,V::empty_lock(),prior.push(PackageRead::File(dir,file,false)),end,out)
+        || (exists|lock:V| #[trigger] package_pins(config,lock,published,present.push(PackageRead::Json(dir,file,Ok(lock))),end,out))
+        || package_pins(config,V::empty_lock(),published,prior.push(PackageRead::File(dir,file,false)),end,out)
     }
-    spec fn configured<V:KeyData,S:PackageFiles<V>>(package:Name,dir:Name,config:V,prior:Journal<V>,end:Journal<V>,out:KeyResult<V,Package<V>>)->bool{
+    spec fn configured<V:KeyData,S:PackageFiles<V>>(package:Name,dir:Name,config:V,published:bool,prior:Journal<V>,end:Journal<V>,out:KeyResult<V,Package<V>>)->bool{
         if S::root_path(dir) && !is_text(config.at("name"@),package){prior==end && out==Err(V::unknown(package))}
-        else{manifest_loaded(dir,config,prior,end,out)}
+        else{manifest_loaded(dir,config,published,prior,end,out)}
     }
-    spec fn loaded<V:KeyData,S:PackageFiles<V>>(package:&str,interface:Option<&str>,prior:Journal<V>,end:Journal<V>,out:KeyResult<V,Package<V>>)->bool{
+    spec fn loaded<V:KeyData,S:PackageFiles<V>>(package:&str,interface:Option<&str>,published:bool,prior:Journal<V>,end:Journal<V>,out:KeyResult<V,Package<V>>)->bool{
         match location(package,interface){
             Err(e)=>prior==end && out==Err(V::Graph::message(e@)),
             Ok(dir)=>(out matches Err(e) && configuration(dir@,prior,end,Err(e))) ||
                 (exists|conf:V,after:Journal<V>| #[trigger] configuration(dir@,prior,after,Ok(conf))
-                    && configured::<V,S>(package@,dir@,conf,after,end,out)),
+                    && configured::<V,S>(package@,dir@,conf,published,after,end,out)),
         }
     }
     }
@@ -1059,12 +1062,13 @@ pub mod runtime {
     }
 
     #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
-        configured::<V,S>(package@,dir@,config,old(io).journal(),final(io).journal(),out),
+        configured::<V,S>(package@,dir@,config,published,old(io).journal(),final(io).journal(),out),
     ))]
     fn with_config<V: Manifest, S: PackageFiles<V>>(
         package: &str,
         dir: &str,
         config: V,
+        published: bool,
         io: &mut S,
     ) -> KeyResult<V, Package<V>> {
         if !known_package(S::root(dir), config.field("name").label(), package) {
@@ -1073,17 +1077,18 @@ pub mod runtime {
         let file = "lake-manifest.json";
         if io.file(dir, file) {
             let lock = io.json(dir, file)?;
-            package_from_lock(config, lock, io)
+            package_from_lock(config, lock, published, io)
         } else {
-            package_from_lock(config, V::empty_object(), io)
+            package_from_lock(config, V::empty_object(), published, io)
         }
     }
     #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
-        loaded::<V,S>(package,interface,old(io).journal(),final(io).journal(),out),
+        loaded::<V,S>(package,interface,published,old(io).journal(),final(io).journal(),out),
     ))]
     fn load_package<V: Manifest, S: PackageFiles<V>>(
         package: &str,
         interface: Option<&str>,
+        published: bool,
         io: &mut S,
     ) -> KeyResult<V, Package<V>> {
         let dir = match package_directory(package, interface) {
@@ -1091,13 +1096,14 @@ pub mod runtime {
             Err(e) => return Err(V::Graph::error(e)),
         };
         let config = read_config(dir, io)?;
-        with_config(package, dir, config, io)
+        with_config(package, dir, config, published, io)
     }
     #[cfg(not(verus_keep_ghost))]
     impl Package<Value> {
-        // verus-boundary 0dfb3a7c0569e5155da9c6d39eda53fe260bf57abf1ac737c1b348cc8c51a3c1 Borrow the interface Path as optional UTF-8 and forward to load_package with the native file adapter.
+        // verus-boundary 6943caf9673967c66b19dbae1b38f4749f605f70d4b5578f8d069a0cf6d17e17 Pass the workspace registration and native interface path once per package to the verified loader.
         fn load(package: &str, interface: &Path) -> Result<Self> {
-            load_package(package, interface.to_str(), &mut Native)
+            let published = workspace_format(Path::new("."))?;
+            load_package(package, interface.to_str(), published, &mut Native)
         }
     }
     #[cfg(verus_keep_ghost)]
@@ -1201,6 +1207,7 @@ pub mod runtime {
     fn package_pin_uses_full_lock_for_custom_or_any_unknown_import() {
         let pkg = Package {
             config: json!({}),
+            published: false,
             plain: "plain".into(),
             mathlib: "math".into(),
             complete: "all".into(),
@@ -4544,7 +4551,7 @@ pub mod runtime {
         fn field<'a>(&'a self,key:&str)->(r:&'a Self) ensures r==self.at(key@);
         fn label(&self)->(r:Option<&str>) ensures r==self.as_name();
         fn is_false(&self)->(r:bool) ensures r==self.json_false();
-        fn projected(&self,name:&str)->(r:KeyResult<Self,(Self,bool)>) ensures r==self.settings(name@);
+        fn projected(&self,name:&str,published:bool)->(r:KeyResult<Self,(Self,bool)>) ensures r==self.settings(name@,published);
         fn hash(&self)->(r:KeyResult<Self,String>) ensures r==self.digest();
         fn imports_for<'a>(graph:&'a Self::Graph,key:&str)->(r:Option<&'a Vec<String>>) ensures match r{None=>!graph.imports().contains_key(key@),Some(xs)=>graph.imports().contains_key(key@) && xs.deep_view()==graph.imports()[key@],};
         fn dependencies<'a>(graph:&'a Self::Graph,key:&str)->(r:&'a Vec<String>) requires graph.imports().contains_key(key@), ensures r.deep_view()==graph.imports()[key@];
@@ -4572,7 +4579,7 @@ pub mod runtime {
         spec fn member(&self,key:Name)->Option<&Self>;
         spec fn object_keys(&self)->Option<Seq<Name>>;
         spec fn json_false(&self)->bool;
-        spec fn settings(&self,name:Name)->KeyResult<Self,(Self,bool)>;
+        spec fn settings(&self,name:Name,published:bool)->KeyResult<Self,(Self,bool)>;
         spec fn target_map(table:&Targets<'_,Self>)->TargetMap<Self>;
         spec fn digest(&self)->KeyResult<Self,String>;
         spec fn wire(env:Env,owner:Name,pin:Name,path:Name,build:Self,settings:Name,file:Name,keys:Seq<(Name,Self)>)->Self;
@@ -4604,7 +4611,7 @@ pub mod runtime {
 
     spec fn row_input<V:KeyData>(module:&V,owner:Name,pkg:&Package<V>,name:Name,headers:Imports)
         ->KeyResult<V,(Name,Name,String)> {
-        match pkg.config.settings(name){
+        match pkg.config.settings(name,pkg.published){
             Err(e)=>Err(e),
             Ok((settings,custom))=>if !headers.contains_key(name){Err(V::Graph::message("incomplete header graph"@))}
                 else{match module.at("source"@).as_name(){
@@ -4671,7 +4678,7 @@ pub mod runtime {
         fn field<'a>(&'a self, key: &str) -> &'a Self;
         fn label(&self) -> Option<&str>;
         fn is_false(&self) -> bool;
-        fn projected(&self, name: &str) -> KeyResult<Self, (Self, bool)>;
+        fn projected(&self, name: &str, published: bool) -> KeyResult<Self, (Self, bool)>;
         fn hash(&self) -> KeyResult<Self, String>;
         fn imports_for<'a>(graph: &'a Self::Graph, key: &str) -> Option<&'a Vec<String>>;
         fn dependencies<'a>(graph: &'a Self::Graph, key: &str) -> &'a Vec<String>;
@@ -4823,9 +4830,9 @@ pub mod runtime {
         fn is_false(&self) -> bool {
             self == false
         }
-        // verus-boundary 1ee40870bbf3738f4886dce9d214514646a4ba4c42be648993c8dd4480c9daa5 Forward the Lake configuration projection and its custom flag to module_settings::project.
-        fn projected(&self, name: &str) -> KeyResult<Self, (Self, bool)> {
-            project(self, name)
+        // verus-boundary 77c1dbd13c9c443d8afcf7d3294f3edc6e8b8927cde6cf3c2f15800e5800a02c Forward the loaded workspace format and configuration to module_settings::project_for.
+        fn projected(&self, name: &str, published: bool) -> KeyResult<Self, (Self, bool)> {
+            project_for(self, name, published)
         }
         // verus-boundary 116c424c57e5d2ee1d905a26b849ffbbc1cdef42258a8dba3b3667ed9f736a19 Apply the original staged_compiler::fingerprint codec and digest to the supplied JSON.
         fn hash(&self) -> KeyResult<Self, String> {
@@ -4961,7 +4968,7 @@ pub mod runtime {
         targets: &Targets<'_, V>,
         io: &mut S,
     ) -> KeyResult<V, V> {
-        let (settings, custom) = pkg.config.projected(name)?;
+        let (settings, custom) = pkg.config.projected(name, pkg.published)?;
         let Some(imports) = V::imports_for(headers, name) else {
             return Err(V::Graph::error("incomplete header graph"));
         };
@@ -5288,6 +5295,7 @@ pub mod runtime {
             assert_eq!(interface, Path::new("interface"));
             Ok(Package {
                 config: r?,
+                published: false,
                 plain: "plain".into(),
                 mathlib: "math".into(),
                 complete: "all".into(),

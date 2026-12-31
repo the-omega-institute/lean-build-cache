@@ -601,6 +601,64 @@ fn project_settings<V: Settings>(config: &V, name: &str) -> Checked<V, (V, bool)
     settings.put("lean_exe", V::list(executables));
     Ok((settings, custom))
 }
+// Only the original multi-package installation published version-bearing
+// keys. A default build can also run in an unrelated standalone checkout.
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    out == if repo is None || (repo is Some && repo->Some_0@ == "the-omega-institute/trureturing"@)
+        { registration } else { Ok(false) },
+))]
+fn published_format<E>(
+    repo: Option<&str>,
+    registration: std::result::Result<bool, E>,
+) -> std::result::Result<bool, E> {
+    if repo.is_none() || repo == Some("the-omega-institute/trureturing") {
+        registration
+    } else {
+        Ok(false)
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary e27d10526292914ed43290c92a52a8407a3c7635ff24eb03fc138449585970f2 Observe the same regular Reg pin as source discovery, distinguishing absence from malformed and unreadable pins.
+pub(crate) fn workspace_format(root: &std::path::Path) -> Result<bool> {
+    let registration = match std::fs::symlink_metadata(root.join("Reg/lakefile.toml")) {
+        Ok(m) if m.is_file() => Ok(true),
+        Ok(_) => Err("invalid release pin Reg/lakefile.toml".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    };
+    published_format(option_env!("LEAN_CACHE_REPOSITORY"), registration)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    out == match projected(config,name) {
+        Ok((v,custom)) => match config.member("version"@) {
+            Some(version) if published => Ok((v.with("version"@,*version),custom)),
+            _ => Ok((v,custom)),
+        },
+        Err(e) => Err(e),
+    },
+))]
+fn compiler_settings<V: Settings>(
+    config: &V,
+    name: &str,
+    published: bool,
+) -> Checked<V, (V, bool)> {
+    let (mut settings, custom) = project_settings(config, name)?;
+    if published {
+        if let Some(version) = config.entry("version") {
+            settings.put("version", version.copy());
+        }
+    }
+    Ok((settings, custom))
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 34f5ab27c9b8a294a3ae93960bb3a34ceaab993edfa4aaeb95731db0d1d0cf16 Forward the cached workspace format with the original JSON inputs to the verified settings projection.
+pub(crate) fn project_for(config: &Value, name: &str, published: bool) -> Result<(Value, bool)> {
+    compiler_settings(config, name, published)
+}
+
 #[cfg(not(verus_keep_ghost))]
 // verus-boundary 87dcb142a1b56aae3f779a8ebd50150c55e7de5e46eb5ca34fa1ca0b77399243 Bind the original JSON interface to the verified shared projection.
 pub(crate) fn project(config: &Value, name: &str) -> Result<(Value, bool)> {
@@ -801,6 +859,38 @@ mod tests {
         let mut changed = original.clone();
         changed["lean_lib"][0]["version"] = json!("different");
         assert_ne!(project(&changed, "A").unwrap(), baseline);
+
+        let old = Some("the-omega-institute/trureturing");
+        for repo in [None, old] {
+            assert_eq!(published_format::<()>(repo, Ok(true)), Ok(true));
+            assert_eq!(published_format::<()>(repo, Ok(false)), Ok(false));
+            assert_eq!(published_format(repo, Err("bad pin")), Err("bad pin"));
+        }
+        assert_eq!(
+            published_format::<()>(Some("example/other"), Ok(true)),
+            Ok(false)
+        );
+
+        // Names alone never select the format, including in an unbound build.
+        for package in ["trureturing", "reg", "standalone"] {
+            let mut config = original.clone();
+            config["name"] = json!(package);
+            let standalone = project(&config, "A").unwrap();
+            assert!(standalone.0.get("version").is_none());
+            assert_eq!(project_for(&config, "A", false).unwrap(), standalone);
+            let prior = project_for(&config, "A", true).unwrap();
+            assert!(!prior.1);
+            assert_eq!(prior.0["lean_lib"][0]["version"], "nested");
+            assert_eq!(prior.0["version"], "0.7.0");
+            config["version"] = json!("0.7.1");
+            assert_ne!(project_for(&config, "A", true).unwrap(), prior);
+            assert_eq!(project_for(&config, "A", false).unwrap(), standalone);
+            config["version"] = Value::Null;
+            let explicit = project_for(&config, "A", true).unwrap();
+            assert_eq!(explicit.0.get("version"), Some(&Value::Null));
+            config.as_object_mut().unwrap().remove("version");
+            assert_eq!(project_for(&config, "A", true).unwrap(), standalone);
+        }
     }
     #[test]
     fn project_preserves_selection_before_scope_validation_and_first_error() {

@@ -23,7 +23,7 @@ fn accepts_only_the_ordinary_header_from_the_command_suite() {
 
 #[cfg(not(verus_keep_ghost))]
 use {
-    crate::module_settings::{project, rows},
+    crate::module_settings::{project_for, rows, workspace_format},
     serde::Deserialize,
     serde_json::{Value, json},
     sha2::{Digest, Sha256},
@@ -573,7 +573,8 @@ trait Source<V:Package>:HeaderReader<Fault=V::Fault>{
     spec fn observed(e:V::Fault)->V::Fault;
     spec fn config(&self,file:Seq<char>)->Answer<Self,V>;
     spec fn lock(&self,file:Seq<char>)->Answer<Self,V>;
-    spec fn selected(config:&V,name:Seq<char>)->Fallible<(V,bool),V::Fault>;
+    spec fn format(&self)->Answer<Self,bool>;
+    spec fn selected(config:&V,name:Seq<char>,published:bool)->Fallible<(V,bool),V::Fault>;
     spec fn record(env:&V,owner:Seq<char>,pin:String,source:Seq<char>,dir:Seq<char>,settings:String,digest:String)->V;
     spec fn output(source:String,input:String)->V;
     fn path(name:&str)->(s:String) ensures s==Self::file(name@);
@@ -582,14 +583,15 @@ trait Source<V:Package>:HeaderReader<Fault=V::Fault>{
     fn observation(e:V::Fault)->(r:V::Fault) ensures r==Self::observed(e);
     fn settings(&self,file:&str)->(r:Answer<Self,V>) ensures r==self.config(file@);
     fn manifest(&self,file:&str)->(r:Answer<Self,V>) ensures r==self.lock(file@);
-    fn projection(config:&V,name:&str)->(r:Fallible<(V,bool),V::Fault>) ensures r==Self::selected(config,name@);
+    fn published(&self)->(r:Answer<Self,bool>) ensures r==self.format();
+    fn projection(config:&V,name:&str,published:bool)->(r:Fallible<(V,bool),V::Fault>) ensures r==Self::selected(config,name@,published);
     fn input_row(env:&V,owner:&str,pin:String,source:&str,dir:&str,settings:String,digest:String)->(r:V)
         ensures r==Self::record(env,owner@,pin,source@,dir@,settings,digest);
     fn reply(source:String,input:String)->(r:V) ensures r==Self::output(source,input);
 }
 
-spec fn leaf_key<V:Package,H:Source<V>>(config:&V,name:Seq<char>,env:&V,file:String,body:Seq<u8>,pin:String)->Answer<H,V>{
-    match H::selected(config,name){
+spec fn leaf_key<V:Package,H:Source<V>>(config:&V,name:Seq<char>,env:&V,file:String,body:Seq<u8>,pin:String,published:bool)->Answer<H,V>{
+    match H::selected(config,name,published){
         Err(e)=>Err(e),
         Ok((selected,custom))=>if custom{Err(V::rejected(CUSTOM@))}else{
             match hashed(&selected){
@@ -610,7 +612,10 @@ spec fn package_result<V:Package,H:Source<V>>(io:&H,name:Seq<char>,env:&V,file:S
                 Err(e)=>Err(e),
                 Ok(lock)=>match pin_result(&config,lock){
                     Err(e)=>Err(e),
-                    Ok(pin)=>leaf_key::<V,H>(&config,name,env,file,body,pin),
+                    Ok(pin)=>match io.format(){
+                        Err(e)=>Err(e),
+                        Ok(published)=>leaf_key::<V,H>(&config,name,env,file,body,pin,published),
+                    },
                 }
             }
         }
@@ -640,7 +645,8 @@ trait Source<V: Package>: HeaderReader<Fault = V::Fault> {
     fn observation(e: V::Fault) -> V::Fault;
     fn settings(&self, file: &str) -> Answer<Self, V>;
     fn manifest(&self, file: &str) -> Answer<Self, V>;
-    fn projection(config: &V, name: &str) -> Fallible<(V, bool), V::Fault>;
+    fn published(&self) -> Answer<Self, bool>;
+    fn projection(config: &V, name: &str, published: bool) -> Fallible<(V, bool), V::Fault>;
     fn input_row(
         env: &V,
         owner: &str,
@@ -679,9 +685,13 @@ impl Source<Value> for Checkout<'_> {
     fn manifest(&self, file: &str) -> Result<Value> {
         crate::read(&self.0.join(file))
     }
-    // verus-boundary 4e4006edf8f9a53292f7c9ecd301271f633db0c0d39a5b6a006ebefafbd1b787 Forward to the same shared module settings projection as the planner.
-    fn projection(config: &Value, name: &str) -> Result<(Value, bool)> {
-        project(config, name)
+    // verus-boundary 1a77c02069823f2c48da70444bfcf0ea6ebfb83ee4470ae6060ed5482e04720a Observe the workspace registration under the leaf checkout root with the planner's reader.
+    fn published(&self) -> Result<bool> {
+        workspace_format(self.0)
+    }
+    // verus-boundary 25af5a2c4499133a3180256a2a84a9d38e245fd611c043844440c286cf02c0be Pass the workspace format and Lake inputs to the same projection as the planner.
+    fn projection(config: &Value, name: &str, published: bool) -> Result<(Value, bool)> {
+        project_for(config, name, published)
     }
     // verus-boundary ae3079841e6f3632991b18c8dd4612ba00cf84a8249887f4da80973f65b6f3f3 Materialize the compact input tuple including the empty imports array.
     fn input_row(
@@ -701,7 +711,7 @@ impl Source<Value> for Checkout<'_> {
     }
 }
 
-#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==leaf_key::<V,H>(config,name@,env,file,body@,pin),))]
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==leaf_key::<V,H>(config,name@,env,file,body@,pin,published),))]
 fn finish<V: Package, H: Source<V>>(
     config: &V,
     name: &str,
@@ -709,8 +719,9 @@ fn finish<V: Package, H: Source<V>>(
     file: String,
     body: &[u8],
     pin: String,
+    published: bool,
 ) -> Answer<H, V> {
-    let (selected, custom) = H::projection(config, name)?;
+    let (selected, custom) = H::projection(config, name, published)?;
     if custom {
         return Err(V::failure(CUSTOM));
     }
@@ -745,7 +756,7 @@ fn package_input<V: Package, H: Source<V>>(
     }
     let lock = io.manifest("lake-manifest.json")?;
     let pin = package_pin(&config, lock)?;
-    finish::<V, H>(&config, name, env, file, body, pin)
+    finish::<V, H>(&config, name, env, file, body, pin, io.published()?)
 }
 
 #[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==resolve(io,name,env),))]
@@ -987,6 +998,7 @@ mod tests {
     struct Workspace {
         body: Vec<u8>,
         config: Value,
+        published: bool,
         lock: Value,
         header: Vec<u8>,
         fail: &'static str,
@@ -996,6 +1008,7 @@ mod tests {
         let imports: Value = crate::fixture_json(header_fixtures(), "IMPLICIT_IMPORTS = ");
         Workspace {
             body: b"def sample := 1\n".to_vec(),
+            published: false,
             config: json!({"name":"trureturing","lean_lib":[{"name":"Project","roots":["D5"]}]}),
             lock: json!({"version":"1.1.0","packages":[]}),
             header: serde_json::to_vec(
@@ -1073,8 +1086,15 @@ mod tests {
             }
             Ok(self.lock.clone())
         }
-        fn projection(config: &Value, name: &str) -> Result<(Value, bool)> {
-            Checkout::projection(config, name)
+        fn published(&self) -> Result<bool> {
+            self.calls.borrow_mut().push("format");
+            if self.fail == "format" {
+                return Err("invalid registration".into());
+            }
+            Ok(self.published)
+        }
+        fn projection(config: &Value, name: &str, published: bool) -> Result<(Value, bool)> {
+            Checkout::projection(config, name, published)
         }
         fn input_row(
             env: &Value,
@@ -1091,7 +1111,7 @@ mod tests {
             Checkout::reply(source, input)
         }
     }
-    const CALLS: [&str; 5] = ["source", "exists", "spawn", "toml", "lock"];
+    const CALLS: [&str; 6] = ["source", "exists", "spawn", "toml", "lock", "format"];
     fn rejected(ws: &Workspace, expected: &str, n: usize, observation: bool) {
         let err = resolve_input(ws, "D5.Example", &Value::Null).unwrap_err();
         assert_eq!(err.to_string(), expected);
@@ -1170,13 +1190,17 @@ mod tests {
         rejected(&ws, MALFORMED, 5, false);
         let mut ws = example();
         ws.config["lean_lib"] = Value::Null;
-        rejected(&ws, "expected Lake configuration array", 5, false);
+        rejected(&ws, "expected Lake configuration array", 6, false);
+        let mut ws = example();
+        ws.fail = "format";
+        ws.config["lean_lib"] = Value::Null;
+        rejected(&ws, "invalid registration", 6, false);
         let mut ws = example();
         ws.config["weakLeanArgs"] = json!(["-j2"]);
-        rejected(&ws, CUSTOM, 5, false);
+        rejected(&ws, CUSTOM, 6, false);
         let mut ws = example();
         ws.config["srcDir"] = json!("é");
-        rejected(&ws, NON_ASCII, 5, false);
+        rejected(&ws, NON_ASCII, 6, false);
     }
     #[test]
     fn leaf_key_binds_the_unmodified_source_settings_environment_and_lock_bytes() {
@@ -1211,6 +1235,16 @@ mod tests {
             );
             assert_eq!(*ws.calls.borrow(), CALLS);
         }
+        let mut ws = example();
+        let plain = resolve_input(&ws, "D5.Example", &env).unwrap();
+        ws.config["version"] = json!("0.1.0");
+        assert_eq!(resolve_input(&ws, "D5.Example", &env).unwrap(), plain);
+        ws.published = true;
+        let prior = resolve_input(&ws, "D5.Example", &env).unwrap();
+        assert_ne!(prior, plain);
+        ws.config["version"] = json!("0.1.1");
+        assert_ne!(resolve_input(&ws, "D5.Example", &env).unwrap(), prior);
+
         let ws = example();
         assert_eq!(
             resolve_input(&ws, "D5.Example", &json!("环境"))
