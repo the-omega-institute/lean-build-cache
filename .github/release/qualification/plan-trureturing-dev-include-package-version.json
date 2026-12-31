@@ -1,0 +1,45 @@
+{
+  "repository": "the-omega-institute/lean-build-cache",
+  "source": "63cba91a163b052227faabd2c512a69a8061b4fa",
+  "tree": "22e4915a9a6d9d89798a606afa43d49803a54b5e",
+  "binding": {
+    "repository": "the-omega-institute/trureturing",
+    "branch": "dev"
+  },
+  "rust": "1.95.0",
+  "lockfiles": {
+    "Cargo.lock": "38b75bce271ec0acc62da5d1531df6ef3643ccfdeeafbe72d1307fe7aa144524",
+    "compiler-cache/Cargo.lock": "0c17f670ef8a27b537bb0fd50a8743c2d21a39be65132732cb37d94315824c59"
+  },
+  "platforms": [
+    {
+      "id": "linux-aarch64",
+      "runner": "ubuntu-24.04-arm"
+    }
+  ],
+  "notices": {
+    "LICENSE.txt": {
+      "path": ".chrono-harness/licenses/trureturing-Apache-2.0.txt",
+      "sha256": "e51c336ed5c00e29b163e2e9bfb97ad01b61a3f83cc3241382b1f5c2ac971d32",
+      "bytes": 18166
+    },
+    "SOURCES.md": {
+      "path": "SOURCES.md",
+      "sha256": "badff1a6ced3a60f0f0093de1b8c8f515723a5977732d11a10a89ff5057cc67f",
+      "bytes": 20003
+    },
+    "THIRD-PARTY-NOTICES.txt": {
+      "path": ".chrono-harness/licenses/compiler-tools/THIRD-PARTY-NOTICES.txt",
+      "sha256": "8dd5457382df5ef0ad543579dd321670116d3406309054c1b63e9a333e7d0b21",
+      "bytes": 562357,
+      "origin": "recipe"
+    },
+    "RUST-COPYRIGHT-library.html": {
+      "path": ".chrono-harness/licenses/compiler-tools/RUST-COPYRIGHT-library.html",
+      "sha256": "90567e2718bf7fd65a71a3a43c5596488e80e5f51ed02bfea6fec54458b5f3d1",
+      "bytes": 425661,
+      "origin": "recipe"
+    }
+  },
+  "compiler_key_format": "include-package-version"
+}

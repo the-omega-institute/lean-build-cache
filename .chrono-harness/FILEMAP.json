@@ -823,7 +823,47 @@
       }
     },
     {
+      "path": ".github/release/qualification/plan-omegamath-dev-include-package-version.json",
+      "owner": "host",
+      "surface": "membership",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/release/qualification/candidate.sh"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/release/qualification/exercise.sh"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
       "path": ".github/release/qualification/plan-omegamath-dev.json",
+      "owner": "host",
+      "surface": "membership",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/release/qualification/candidate.sh"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/release/qualification/exercise.sh"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": ".github/release/qualification/plan-trureturing-dev-include-package-version.json",
       "owner": "host",
       "surface": "membership",
       "cost": "unmeasured",

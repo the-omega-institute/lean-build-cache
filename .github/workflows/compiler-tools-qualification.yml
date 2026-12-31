@@ -35,6 +35,14 @@ jobs:
             runner: ubuntu-24.04
             binding: omegamath-dev
             plan: plan-omegamath-dev.json
+          - platform: linux-x86_64
+            runner: ubuntu-24.04
+            binding: omegamath-dev-include-package-version
+            plan: plan-omegamath-dev-include-package-version.json
+          - platform: linux-aarch64
+            runner: ubuntu-24.04-arm
+            binding: trureturing-dev-include-package-version
+            plan: plan-trureturing-dev-include-package-version.json
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
