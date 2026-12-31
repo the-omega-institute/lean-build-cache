@@ -1221,6 +1221,8 @@
             "--bin",
             "trureturing-compiler-cache",
             "--",
+            "rejects_changed_archive_readings_from_command_suite",
+            "admission_tests::",
             "module_settings::tests::",
             "observer_io::tests::",
             "leaf::",
