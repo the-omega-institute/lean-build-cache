@@ -16293,6 +16293,66 @@ fn verify_selected<'a, V: SelectedRow<'a>>(
     }
 }
 
+// This reader receives a source, not a version argument. Preserve it byte
+// for byte, including for callers that did not validate it as a commit.
+#[cfg(verus_keep_ghost)]
+verus! {
+trait ExactPublication<V:StageItem>:PublicationEvidence<V>{
+    fn admit(&mut self,row:&V,tag:&str,source:&str,report:bool)->(r:RestoreResult<V,bool>)
+        ensures (*final(self),r)==published_admission(*old(self),row,tag,source,report);
+}
+
+spec fn exact_publication<V:StageItem,I:ExactPublication<V>>(
+    io:I,source:&str,report:bool,tag:&str,reply:(I,RestoreResult<V,Option<V>>),
+)->bool{
+    &&& tag@==if report{"lean-modules-"@+source@+"-report"@}else{"lean-modules-"@+source@}
+    &&& reply==match io.reference("releases/tags/"@+tag@){
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok(None))=>(a,Ok(None)),
+        (a,Ok(Some(row)))=>match published_admission(a,&row,tag,source,report){
+            (b,Err(e))=>(b,Err(e)),
+            (b,Ok(false))=>(b,Ok(None)),
+            (b,Ok(true))=>(b,Ok(Some(row))),
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait ExactPublication<V: StageItem>: PublicationEvidence<V> {
+    fn admit(&mut self, row: &V, tag: &str, source: &str, report: bool) -> RestoreResult<V, bool>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    exists|tag:&str| #[trigger] exact_publication(*old(io),source,report,tag,(*final(io),out)),
+))]
+fn lookup_published<V: StageItem, I: ExactPublication<V>>(
+    io: &mut I, source: &str, report: bool,
+) -> RestoreResult<V, Option<V>> {
+    let mut tag = "lean-modules-".to_string();
+    tag.push_str(source);
+    if report {
+        tag.push_str("-report");
+    }
+    let mut path = "releases/tags/".to_string();
+    path.push_str(tag.as_str());
+    let out = match io.optional_ref(path.as_str()) {
+        Err(e) => Err(e),
+        Ok(None) => Ok(None),
+        Ok(Some(row)) => match io.admit(&row, tag.as_str(), source, report) {
+            Err(e) => Err(e),
+            Ok(false) => Ok(None),
+            Ok(true) => Ok(Some(row)),
+        },
+    };
+    #[cfg(verus_keep_ghost)]
+    {
+        let witness = tag.as_str();
+        proof! { assert(exact_publication(*old(io),source,report,witness,(*io,out))); }
+    }
+    out
+}
+
 // Both kinds pass through this reader. It does not perform a compiler
 // checkout check or reinterpret the caller's source_only flag.
 struct PartialPlan<'a> {
@@ -18195,13 +18255,109 @@ pub mod runtime {
         Ok(())
     }
 
+    impl ExactPublication<Value> for UnitReceipts {
+        // verus-boundary 80b53289395b2c60759b6da4b97c9e33e0b2a9d9c32a2ab16011278b681dd35d Forward the exact Release, tag, source and kind to published_index_accepted, which invokes accept_published_index.
+        fn admit(&mut self, row: &Value, tag: &str, source: &str, report: bool) -> Result<bool> {
+            published_index_accepted(row, tag, source, report)
+        }
+    }
+
+    // verus-boundary 42aea54264d14c76aba4500d0fa13ca152e9a15c8ba423dd87232b1777ce8c94 Supply the native optional Release reader and the original source and report flag to lookup_published.
     pub(crate) fn published(source: &str, report: bool) -> Result<Option<Value>> {
-        let suffix = if report { "-report" } else { "" };
-        let tag = format!("lean-modules-{source}{suffix}");
-        let Some(release) = optional(&format!("releases/tags/{tag}"))? else {
-            return Ok(None);
+        lookup_published(&mut UnitReceipts, source, report)
+    }
+
+    #[cfg(test)]
+    impl ExactPublication<Value> for PublishedProbe {
+        fn admit(&mut self, row: &Value, tag: &str, source: &str, report: bool) -> Result<bool> {
+            self.calls.push(format!("admit {tag} {source} {report}"));
+            accept_published_index(self, row, tag, source, report)
+        }
+    }
+    #[test]
+    fn worker_archive_published_source_literal_and_paths() -> Result<()> {
+        for source in ["", "a/", "A β?", &"c".repeat(40)] {
+            for report in [false, true] {
+                let suffix = if report { "-report" } else { "" };
+                let tag = format!("lean-modules-{source}{suffix}");
+                let mut release = PublishedProbe::release();
+                release["tag_name"] = json!(tag);
+                release["assets"][0]["label"] = json!(if report {
+                    "verified-report-index"
+                } else {
+                    "verified-compiler-index"
+                });
+                release["extra"] = json!({"preserve":null});
+                let mut io = PublishedProbe {
+                    legacy: Some(release.clone()),
+                    ..Default::default()
+                };
+                assert_eq!(lookup_published(&mut io, source, report)?, Some(release));
+                assert_eq!(
+                    io.calls,
+                    [
+                        format!("releases/tags/{tag}"),
+                        format!("admit {tag} {source} {report}")
+                    ]
+                );
+            }
+        }
+        Ok(())
+    }
+    #[test]
+    fn worker_archive_published_optional_error_and_rejection() -> Result<()> {
+        let mut io = PublishedProbe::default();
+        let path = "releases/tags/lean-modules-x";
+        assert_eq!(lookup_published(&mut io, "x", false)?, None);
+        assert_eq!(io.calls, [path]);
+        io.calls.clear();
+        io.fail = true;
+        assert_eq!(
+            lookup_published(&mut io, "x", false)
+                .unwrap_err()
+                .to_string(),
+            "ref unavailable"
+        );
+        assert_eq!(io.calls, [path]);
+        io.fail = false;
+        let mut row = json!({"tag_name":"other","draft":true,"prerelease":false});
+        for wrong in [true, false] {
+            io.calls.clear();
+            io.legacy = Some(row.clone());
+            let out = lookup_published(&mut io, "x", false);
+            if wrong {
+                assert_eq!(
+                    out.unwrap_err().to_string(),
+                    "release name differs from requested tag"
+                );
+            } else {
+                assert_eq!(out?, None);
+            }
+            assert_eq!(io.calls, [path, "admit lean-modules-x x false"]);
+            row["tag_name"] = json!("lean-modules-x");
+        }
+        Ok(())
+    }
+    #[test]
+    fn worker_archive_published_ref_after_index() -> Result<()> {
+        let mut row = PublishedProbe::release();
+        row["tag_name"] = json!("lean-modules-x-report");
+        row["ref"] = json!("refs/heads/lean-modules-published-report");
+        row["object"] = json!({"sha":"b".repeat(40)});
+        let mut io = PublishedProbe {
+            legacy: Some(row),
+            ..Default::default()
         };
-        Ok(published_index_accepted(&release, &tag, source, report)?.then_some(release))
+        assert_eq!(lookup_published(&mut io, "x", true)?, None);
+        assert_eq!(
+            io.calls,
+            [
+                "releases/tags/lean-modules-x-report",
+                "admit lean-modules-x-report x true",
+                "git/ref/heads/lean-modules-published-report"
+            ]
+        );
+        Ok(())
     }
 
     impl DiscoveryText for Value {
