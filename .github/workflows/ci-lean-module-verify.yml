@@ -1,0 +1,104 @@
+name: Verify a published Lean module shard
+
+on:
+  workflow_call:
+    inputs:
+      source:
+        required: true
+        type: string
+      exact:
+        description: Require artifacts from the exact source
+        type: boolean
+        default: false
+      staged:
+        description: Verify the unpublished candidate of this kind
+        type: boolean
+        default: false
+      kind:
+        description: Set to compiler for exact recovery
+        type: string
+        default: ''
+
+    outputs:
+      candidate_sha256:
+        description: Digest of the compiler candidate used by the successful Lake verification
+        value: ${{ jobs.recover.outputs.candidate_sha256 }}
+
+permissions: {}
+
+defaults:
+  run:
+    shell: sh
+env:
+  INPUT_KIND: ${{ inputs.kind }}
+  LEAN_CACHE_ACTION_PATH: ${{ github.workspace }}/cache-action
+  STRATALINT_LEAN_CACHE_RELEASE_TIMEOUT_SECONDS: '21600'
+
+jobs:
+  recover:
+    if: inputs.exact && inputs.kind == 'compiler'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    outputs:
+      candidate_sha256: ${{ steps.restore_compilers.outputs.candidate_sha256 }}
+    permissions:
+      contents: read
+      actions: read
+    env:
+      STRATALINT_CACHE_WRITES: 'false'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ inputs.source }}
+          path: source
+          persist-credentials: false
+      - name: Check out tool preparation from the protected workflow revision
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: workflow-tools
+          filter: blob:none
+          sparse-checkout: /.github/actions/compiler-tools/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: ./workflow-tools/.github/actions/compiler-tools
+        with:
+          source: ${{ inputs.source }}
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: actions/cache
+          ref: 3edfce9056124e459a23f683a21433670d47daca
+          path: cache-action
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Supply the Actions runtime to the pinned cache SDK
+        uses: crazy-max/ghaction-github-runtime@878d8b7a6623bf7103d29f99dc61bf060c1253a5
+      - name: Select all default targets in the clean checkout
+        working-directory: source/examples/reader
+        run: |
+          set -eu
+          test ! -e .lake/build
+          printf '%s\n' Core Entry Side > "$RUNNER_TEMP/verification-compilers"
+      - name: Restore the exact compiler index and shards with verified Release fallback
+        id: restore_compilers
+        working-directory: source/examples/reader
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LEAN_CACHE_OBSERVE: '1'
+          LEAN_MODULE_READ_TRACE: '1'
+          LEAN_MODULE_ACTIONS_CACHE: '1'
+          STAGED: ${{ inputs.staged }}
+          SHARD_RELEASE_TAG: ${{ format('lean-modules-{0}', inputs.source) }}
+        run: |
+          "$PUBLISHER" module-shard-recovery restore compiler "$STAGED" "$SHARD_RELEASE_TAG" targets-file "$RUNNER_TEMP/verification-compilers"
+      - name: Load all three targets without rebuilding
+        working-directory: source/examples/reader
+        run: |
+          set -eu
+          for target in Core Entry Side; do
+            test -s ".lake/build/lib/lean/$target.olean"
+          done
+          lake --no-cache --no-build build +Core:olean +Entry:olean +Side:olean

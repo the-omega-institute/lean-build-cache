@@ -1,0 +1,131 @@
+name: Prepare compiler tools
+description: Install the pinned compiler publication tools and Lean distribution
+inputs:
+  source:
+    description: Pinned source whose Lake workspace will be compiled
+    default: ''
+  seed:
+    description: Save the verified distribution after a miss
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - name: Check the protected inputs
+      id: keys
+      shell: sh
+      env:
+        SOURCE: ${{ inputs.source }}
+        PLATFORM: ubuntu-24.04-${{ runner.os }}-${{ runner.arch }}
+      run: |
+        set -eu
+        test "$GITHUB_REPOSITORY" = the-omega-institute/lean-build-cache
+        test "$GITHUB_REF" = refs/heads/main
+        test "$GITHUB_REF_PROTECTED" = true
+        test "$PLATFORM" = ubuntu-24.04-Linux-X64
+        if [ -n "$SOURCE" ]; then
+          cd source/examples/reader
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          test "$(cat lean-toolchain)" = leanprover/lean4:v4.35.0
+          test -s lakefile.toml
+          jq -e '.packages == []' lake-manifest.json
+          echo "lean=elan-4.5.0-$PLATFORM-lean-4.35.0" >> "$GITHUB_OUTPUT"
+        fi
+    - name: Install the pinned publisher and its adjacent coordinator
+      shell: sh
+      run: |
+        set -eu
+        tag=compiler-tools-v0.3.2
+        repo=the-omega-institute/lean-build-cache
+        source_commit=8dc1b1bdc01445c9f48c7a7e7f813342d1ac2e46
+        bundle=lean-build-cache-main-linux-x86_64
+        versions_sha256=7320356ecc6d14865f6583eabc936d591d6df9e5db690e71383fca24ebc8ad69
+        base="https://github.com/$repo/releases/download/$tag"
+        dest="$RUNNER_TEMP/target/release"
+        work=$(mktemp -d "$RUNNER_TEMP/compiler-tools.XXXXXXXX")
+        cd "$work"
+
+        fetch_asset() {
+          env -i PATH=/usr/bin:/bin curl -q --fail --silent --show-error --location \
+            --output "$1" "$base/$1"
+          printf '%s  %s\n' "$2" "$1" | shasum -a 256 -c
+        }
+
+        fetch_asset versions.json "$versions_sha256"
+        jq -e --arg tag "$tag" --arg repo "$repo" --arg source "$source_commit" --arg bundle "$bundle" '
+          select(.tag == $tag and .repository == $repo and .source == $source)
+          | .bundles[$bundle] // error("unknown bundle")
+          | select(.platform == "linux-x86_64" and .binding.repository == $repo and .binding.branch == "main")
+        ' versions.json > selected.json
+        installer_sha256=$(jq -er .installer_sha256 versions.json)
+        plan=$(jq -er .plan selected.json)
+        plan_sha256=$(jq -er .plan_sha256 selected.json)
+        archive=$(jq -er .archive selected.json)
+        archive_sha256=$(jq -er .archive_sha256 selected.json)
+        fetch_asset candidate.sh "$installer_sha256"
+        fetch_asset "$plan" "$plan_sha256"
+        fetch_asset "$archive" "$archive_sha256"
+        jq -er '.tools | to_entries[] | .value + "  " + .key' selected.json > trusted.sha256
+        mkdir assets
+        unzip -q "$archive" -d assets
+        mkdir -p "$RUNNER_TEMP/target"
+        sh candidate.sh install assets trusted.sha256 "$dest" "$plan"
+        (cd "$dest" && shasum -a 256 -c installed.sha256)
+        printf 'PUBLISHER=%s\n' "$dest/trureturing-compiler-publication" >> "$GITHUB_ENV"
+    - name: Install pinned elan
+      if: inputs.source != ''
+      working-directory: ${{ runner.temp }}
+      shell: sh
+      run: |
+        curl --fail --location --silent --show-error -o elan.tar.gz https://github.com/leanprover/elan/releases/download/v4.5.0/elan-x86_64-unknown-linux-gnu.tar.gz
+        echo '797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4  elan.tar.gz' | sha256sum --check
+        tar -xzf elan.tar.gz elan-init
+        ./elan-init -y --no-modify-path --default-toolchain none
+        echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+    - name: Restore the official Lean archive
+      id: lean
+      if: steps.keys.outputs.lean != ''
+      uses: actions/cache/restore@3edfce9056124e459a23f683a21433670d47daca
+      continue-on-error: true
+      with:
+        key: ${{ steps.keys.outputs.lean }}
+        path: lean-4.35.0-linux.tar.zst
+    - name: Verify the distribution before extracting it
+      if: steps.keys.outputs.lean != ''
+      id: distribution
+      shell: sh
+      env:
+        HIT: ${{ steps.lean.outputs.cache-hit }}
+        SEED: ${{ inputs.seed }}
+      run: |
+        set -eu
+        archive=lean-4.35.0-linux.tar.zst
+        digest=7289597a44543246c9227b8cae501767e095ce17f6d448b95fc4a8dc97268f6d
+        if [ "$HIT" != true ] || ! echo "$digest  $archive" | sha256sum -c -; then
+          rm -f "$archive"
+          # Ordinary readers fall back to elan. Only the seed needs a copy to save.
+          if [ "$SEED" != true ]; then exit 0; fi
+          if ! curl -fsSL "https://github.com/leanprover/lean4/releases/download/v4.35.0/$archive" -o "$archive"; then
+            echo '::warning::Could not retrieve the archive for caching. Using the elan installer.'
+            exit 0
+          fi
+          echo "$digest  $archive" | sha256sum -c -
+        fi
+        dest="$HOME/.elan/toolchains/leanprover--lean4---v4.35.0"
+        mkdir -p "$dest"
+        tar --zstd -xf "$archive" --strip-components=1 -C "$dest"
+        echo verified=true >> "$GITHUB_OUTPUT"
+    - name: Load the pinned Lean toolchain
+      if: inputs.source != ''
+      working-directory: source/examples/reader
+      shell: sh
+      run: |
+        lean --version
+        lake --version
+        mkdir -p .lake
+    - name: Save the verified Lean distribution
+      if: inputs.seed == 'true' && steps.distribution.outputs.verified == 'true' && steps.lean.outputs.cache-hit != 'true'
+      uses: actions/cache/save@3edfce9056124e459a23f683a21433670d47daca
+      continue-on-error: true
+      with:
+        key: ${{ steps.keys.outputs.lean }}
+        path: lean-4.35.0-linux.tar.zst
