@@ -1,4 +1,4 @@
-//! Local producer and exact reader of Lake's native artifact mappings.
+//! Local producer and exact reader of Lake's artifact mappings.
 use std::collections::HashMap;
 
 #[cfg(verus_keep_ghost)]
@@ -203,13 +203,15 @@ fn plain_name(name: &[u8]) -> bool {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok == if module {
-    facet@ == "o"@ || facet@ == "c.o"@ || facet@ == "bc.o"@ || facet@ == "dynlib"@
+    facet@ == "olean"@ || facet@ == "o"@ || facet@ == "c.o"@ || facet@ == "bc.o"@
+        || facet@ == "dynlib"@
 } else {
     facet@ == "static"@ || facet@ == "shared"@ || facet@ == "exe"@
 }))]
-fn native_facet(module: bool, facet: &str) -> bool {
+fn supported_facet(module: bool, facet: &str) -> bool {
     if module {
-        facet == "o" || facet == "c.o" || facet == "bc.o" || facet == "dynlib"
+        facet == "olean" || facet == "o" || facet == "c.o" || facet == "bc.o"
+            || facet == "dynlib"
     } else {
         facet == "static" || facet == "shared" || facet == "exe"
     }
@@ -747,12 +749,12 @@ mod runtime {
         })
     }
 
-    // verus-boundary 59dba5336aac5bcf0d21413c8f9068ae16785ef91d83503b7887988342ebdc4f Decode a UTF-8 Lake target into the module marker, name and explicit facet. Apply the verified allowlist and render Lake's package-qualified syntax.
+    // verus-boundary 9dd32fed8561cdff5456bb299bbe4afb7e32b6083e07ee2c1c02e320e3f97fab Decode a UTF-8 Lake target into the module marker, name and explicit facet. Apply the verified allowlist and render Lake's package-qualified syntax.
     fn qualify(package: &str, selector: &OsString) -> Option<String> {
         let (target, facet) = selector.to_str()?.split_once(':')?;
         let module = target.starts_with('+');
         let name = target.strip_prefix('+').unwrap_or(target);
-        if plain_name(name.as_bytes()) && native_facet(module, facet) {
+        if plain_name(name.as_bytes()) && supported_facet(module, facet) {
             Some(format!("@{package}/{target}:{facet}"))
         } else {
             None
@@ -874,6 +876,7 @@ mod runtime {
             }
             let package = "facet_fixture";
             let targets = [
+                ("+Facet:olean", "@facet_fixture/+Facet:olean"),
                 ("+Facet:o", "@facet_fixture/+Facet:o"),
                 ("Facet:static", "@facet_fixture/Facet:static"),
                 ("Facet:shared", "@facet_fixture/Facet:shared"),
@@ -915,6 +918,7 @@ mod runtime {
                         package,
                         "-o",
                         "/private/test cache/outputs.jsonl",
+                        "@facet_fixture/+Facet:olean",
                         "@facet_fixture/+Facet:o",
                         "@facet_fixture/Facet:static",
                         "@facet_fixture/Facet:shared",
