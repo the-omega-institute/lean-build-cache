@@ -16500,6 +16500,49 @@ fn read_published_baseline<V: StageItem, I: PromotionCommand<V> + ReportAncestry
     reply
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait RestoreRevision<V:ManifestValue>:ReceiptSource<V>{
+    type GitError;
+    spec fn resolved_head(self,root:PathText,args:Seq<PathText>,paths:Seq<PathText>)
+        ->(Self,Result<String,Self::GitError>);
+    fn git_head(&mut self,root:&str,args:[&str;3],paths:&[&str])->(r:Result<String,Self::GitError>)
+        ensures (*final(self),r)==old(self).resolved_head(root@,seq![args[0]@,args[1]@,args[2]@],paths.deep_view());
+}
+
+spec fn restore_revision<V:ManifestValue,I:RestoreRevision<V>>(io:I)->(I,RestoreResult<V,String>){
+    match io.resolved_head("."@,seq!["rev-parse"@,"--verify"@,"HEAD"@],seq![]){
+        (a,Err(_))=>(a,Err(V::diagnostic("cannot resolve compiler checkout"@))),
+        (a,Ok(head))=>match a.verified(head@){
+            (b,Err(e))=>(b,Err(e)),
+            (b,Ok(()))=>(b,Ok(head)),
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait RestoreRevision<V: ManifestValue>: ReceiptSource<V> {
+    type GitError;
+    fn git_head(&mut self, root: &str, args: [&str; 3], paths: &[&str]) -> Result<String, Self::GitError>;
+}
+
+// Only resolution failures get the fixed diagnostic. Keep any later
+// verification error, including a checkout that changed after resolution.
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==restore_revision::<V,I>(*old(io)),
+))]
+fn read_restore_head<V: ManifestValue, I: RestoreRevision<V>>(io: &mut I) -> RestoreResult<V, String> {
+    let paths: &[&str] = &[];
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(paths.deep_view()==Seq::<PathText>::empty()); }
+    let Ok(head) = io.git_head(".", ["rev-parse", "--verify", "HEAD"], paths) else {
+        return Err(V::problem("cannot resolve compiler checkout"));
+    };
+    io.checkout(head.as_str())?;
+    Ok(head)
+}
+
 // Both kinds pass through this reader. It does not perform a compiler
 // checkout check or reinterpret the caller's source_only flag.
 struct PartialPlan<'a> {
@@ -19733,15 +19776,51 @@ pub mod runtime {
         select_checkout(&index, &checkout, source, seed, compatible, judge).map(Some)
     }
 
+    impl RestoreRevision<Value> for UnitReceipts {
+        type GitError = crate::Failure;
+
+        // verus-boundary 160a1dc023972626f6b52fa548a6542bce3293834538b8388d2124923b29180e Pass the supplied directory, arguments and paths to the existing Git reader and return its native result.
+        fn git_head(
+            &mut self, root: &str, args: [&str; 3], paths: &[&str],
+        ) -> std::result::Result<String, Self::GitError> {
+            crate::git(std::path::Path::new(root), &args, paths)
+        }
+    }
+
+    // verus-boundary fb0ee88bb268680abd214d5671027761b829a37f3edfff877feff1921ac7db5a Bind the existing Git reader and checkout verifier to read_restore_head.
     pub(crate) fn restore_head() -> Result<String> {
-        let head = crate::git(
-            std::path::Path::new("."),
-            &["rev-parse", "--verify", "HEAD"],
-            &[],
-        )
-        .map_err(|_| "cannot resolve compiler checkout")?;
-        verify_checkout(&head)?;
-        Ok(head)
+        read_restore_head(&mut UnitReceipts)
+    }
+
+    #[cfg(test)]
+    impl RestoreRevision<Value> for ArchiveProbe {
+        type GitError = Box<dyn Error>;
+
+        fn git_head(
+            &mut self, root: &str, args: [&str; 3], paths: &[&str],
+        ) -> std::result::Result<String, Self::GitError> {
+            self.hit("git")?;
+            assert_eq!(root, ".");
+            assert_eq!(args, ["rev-parse", "--verify", "HEAD"]);
+            assert!(paths.is_empty());
+            Ok("source".into())
+        }
+    }
+    #[test]
+    fn worker_archive_restore_head_arguments_and_first_error() -> Result<()> {
+        let mut io = ArchiveProbe::default();
+        assert_eq!(read_restore_head(&mut io)?, "source");
+        assert_eq!(io.calls, ["git", "checkout"]);
+        for (step, error, n) in [
+            ("git", "cannot resolve compiler checkout", 1),
+            ("checkout", "checkout", 2),
+        ] {
+            io.calls.clear();
+            io.fail = Some(step);
+            assert_eq!(read_restore_head(&mut io).unwrap_err().to_string(), error);
+            assert_eq!(io.calls, &["git", "checkout"][..n]);
+        }
+        Ok(())
     }
 
     // Both readers use the original published key, physical shard and
