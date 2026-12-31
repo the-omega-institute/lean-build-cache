@@ -22383,6 +22383,38 @@ fn pack_physical_args<V: ReleaseRow,I: PhysicalPackIo<V>>(
 }
 
 
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn physical_publish_call<V:ReleaseRow,I:PhysicalPackIo<V>>(
+    io:I,plan:&V,received:&V,modules:&V,group:PathText,lane:&I::Arg,
+)->(I,RestoreResult<V,V>){
+    match io.publisher(plan,group,lane){
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok(publisher))=>match plan.at("source"@).as_name(){
+            None=>(a,Err(V::diagnostic("invalid source"@))),
+            Some(source)=>match a.lake(){
+                (b,Err(e))=>(b,Err(e)),
+                (b,Ok(dest))=>b.packed(source@,*plan,received,modules,group,dest,true,Some(publisher)),
+            },
+        },
+    }
+}
+}
+
+// The direct publication caller supplies the checked receipts and modules.
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(io),r)==physical_publish_call(*old(io),plan,received,modules,group@,lane),
+))]
+fn publish_physical_group<V: ReleaseRow,I: PhysicalPackIo<V>>(
+    io: &mut I, plan: &V, received: &V, modules: &V, group: &str, lane: &I::Arg,
+) -> RestoreResult<V,V> {
+    let publisher = io.shard_publisher(plan,group,lane)?;
+    let Some(source) = plan.text_field("source") else { return Err(V::problem("invalid source")); };
+    let plan = plan.copy_row();
+    let dest = io.lake_destination()?;
+    io.pack_job(source,plan,received,modules,group,dest,true,Some(publisher))
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -39259,6 +39291,7 @@ pub mod runtime {
         Ok(())
     }
 
+    // verus-boundary 484b900484f1253a52fb56154e92d8fb4392407b39068d765bc3c31f7d5689e2 Bind the native parameters to the checked direct publication orchestration.
     pub(crate) fn publish_group(
         plan: &Value,
         received: &Value,
@@ -39266,17 +39299,61 @@ pub mod runtime {
         group: &str,
         lane: &OsString,
     ) -> Result<Value> {
-        let publisher = ShardPublisher::new(plan, group, lane)?;
-        pack_group(
-            field(plan, "source")?,
-            plan.clone(),
-            received,
-            modules,
-            group,
-            env::current_dir()?.join(".lake"),
-            true,
-            Some(publisher),
-        )
+        publish_physical_group(&mut UnitReceipts, plan, received, modules, group, lane)
+    }
+
+    #[test]
+    fn worker_archive_publish_physical_supplied_rows() -> Result<()> {
+        let lane = physical_pack_arguments("direct".into())[4].clone();
+        for (source, fail, seen, expected) in [
+            (
+                Value::Null,
+                Some("publisher"),
+                &["publisher"][..],
+                Some("publisher"),
+            ),
+            (Value::Null, None, &["publisher"], Some("invalid source")),
+            (
+                json!("source"),
+                Some("lake"),
+                &["publisher", "lake"],
+                Some("lake"),
+            ),
+            (json!("source"), None, &["publisher", "lake", "pack"], None),
+        ] {
+            let mut io = PhysicalPackProbe(ArchiveProbe {
+                fail,
+                ..Default::default()
+            });
+            let plan = json!({"source":source,"custom":7});
+            let result = publish_physical_group(
+                &mut io,
+                &plan,
+                &json!("received"),
+                &json!("modules"),
+                "group/Ω",
+                &lane,
+            );
+            if let Some(error) = expected {
+                assert_eq!(result.unwrap_err().to_string(), error)
+            } else {
+                assert_eq!(
+                    result?,
+                    json!([
+                        "source",
+                        plan,
+                        "received",
+                        "modules",
+                        "group/Ω",
+                        "/checkout/.lake",
+                        true,
+                        "publisher"
+                    ])
+                );
+            }
+            assert_eq!(io.0.calls, seen);
+        }
+        Ok(())
     }
 
     struct PhysicalPacking;
