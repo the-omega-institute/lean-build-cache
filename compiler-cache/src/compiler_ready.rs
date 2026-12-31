@@ -549,6 +549,95 @@ pub mod runtime {
 
     #[cfg(verus_keep_ghost)]
     verus! {
+    // A batch starts at ready roots. Between roots it must exhaust each
+    // enabled unique-successor chain unless the batch reaches capacity.
+    struct Wave {
+        units: Units,
+        successors: Map<Name,Seq<Name>>,
+        cap: usize,
+        waiting: Set<Name>,
+        received: Set<Name>,
+    }
+
+    impl Graph {
+        spec fn wave(&self, waiting:Set<Name>, received:Set<Name>) -> Wave {
+            Wave { units:self.units, successors:self.successors.deep_view(), cap:self.cap, waiting, received }
+        }
+    }
+
+    impl Wave {
+        spec fn successor(&self, keys:Seq<Name>) -> Option<Name> {
+            if keys.len() == 0 || keys.len() >= self.cap { None }
+            else {
+                let next = children(self.successors,keys.last());
+                let done = self.received.union(keys.to_set());
+                if next.len() == 1 && self.waiting.contains(next[0]) && !done.contains(next[0])
+                    && parents(&self.units,next[0]).subset_of(done) {
+                    Some(next[0])
+                } else { None }
+            }
+        }
+
+        spec fn allows(&self, keys:Seq<Name>, k:Name) -> bool {
+            match self.successor(keys) {
+                Some(child) => k == child,
+                None => eligible(&self.units,self.waiting,self.received).contains(k),
+            }
+        }
+
+        spec fn prefix(&self, keys:Seq<Name>) -> bool
+            decreases keys.len()
+        {
+            keys.len() == 0 || (self.prefix(keys.drop_last()) && self.allows(keys.drop_last(),keys.last()))
+        }
+
+        proof fn append(&self, keys:Seq<Name>, k:Name)
+            requires self.prefix(keys), self.allows(keys,k),
+            ensures self.prefix(keys.push(k)),
+        {
+            assert(keys.push(k).drop_last() == keys);
+        }
+
+        spec fn batch(&self, keys:Seq<Name>) -> bool {
+            self.prefix(keys) && self.successor(keys) is None
+        }
+
+        spec fn after(&self, prior:Seq<Name>) -> Wave {
+            Wave {
+                waiting: self.waiting.difference(prior.to_set()),
+                received: self.received.union(prior.to_set()),
+                .. *self
+            }
+        }
+
+        // Only combine whole waves. Once a physical lane is ready at a
+        // boundary, the following wave must await a new dispatch.
+        spec fn serial(&self, rows:Seq<(&usize,&Keys)>, keys:Seq<Name>) -> bool
+            decreases keys.len()
+        {
+            keys.len() == 0 || exists |i:int| 0 <= i < keys.len() && {
+                let prior = #[trigger] keys.take(i);
+                let wave = self.after(prior);
+                self.serial(rows,prior)
+                && (i == 0 || !lane_ready(rows,wave.received))
+                && wave.batch(keys.skip(i))
+                && eligible(&self.units,wave.waiting.difference(keys.skip(i).to_set()),wave.received).is_empty()
+            }
+        }
+
+        proof fn extend(&self, rows:Seq<(&usize,&Keys)>, prior:Seq<Name>, batch:Seq<Name>)
+            requires
+                self.serial(rows,prior),
+                prior.len() == 0 || !lane_ready(rows,self.after(prior).received),
+                batch.len()>0, self.after(prior).batch(batch),
+                eligible(&self.units,self.after(prior).waiting.difference(batch.to_set()),self.after(prior).received).is_empty(),
+            ensures self.serial(rows,prior + batch),
+        {
+            assert((prior + batch).take(prior.len() as int) == prior);
+            assert((prior + batch).skip(prior.len() as int) == batch);
+        }
+    }
+
     spec fn joined(units:&Units, group:Seq<Name>, n:int) -> bool {
         exists |i:int| 0 <= i < n && parents(units, #[trigger] group[i]).intersect(group.to_set()).len() >= 2
     }
@@ -765,6 +854,7 @@ pub mod runtime {
         #[cfg_attr(verus_keep_ghost,verus_spec(group =>
             requires self.cap > 0, slots > 0, known(&self.units,waiting.deep_view()),
             ensures
+                self.wave(waiting.deep_view(),receipts.deep_view()).batch(group.deep_view()),
                 group.len() <= self.cap,
                 group.len()>0 ==> forall|k:Name| #[trigger] eligible(&self.units,waiting.deep_view(),receipts.deep_view()).contains(k)
                     ==> first_or_equal(&self.units,group.deep_view()[0],k),
@@ -788,11 +878,13 @@ pub mod runtime {
                     known(&self.units,waiting.deep_view()),
                     roots(ready@) == eligible(&self.units,waiting.deep_view(),receipts.deep_view()),
                     0 < target <= self.cap, 0 < ready.len(), i <= ready.len(),
+                    self.wave(waiting.deep_view(),receipts.deep_view()).batch(selected.deep_view()),
                     selected.len() < target, i <= selected.len(),
                     selected.len() > 0 ==> selected.deep_view()[0] == ready@[0]@,
                     available.deep_view() == receipts.deep_view().union(selected.deep_view().to_set()),
                     runnable(&self.units,waiting.deep_view(),receipts.deep_view(),selected.deep_view()),
                 ensures
+                    self.wave(waiting.deep_view(),receipts.deep_view()).batch(selected.deep_view()),
                     0 < selected.len() <= self.cap, selected.deep_view()[0] == ready@[0]@,
                     runnable(&self.units,waiting.deep_view(),receipts.deep_view(),selected.deep_view()),
                 decreases ready.len() - i,
@@ -808,12 +900,15 @@ pub mod runtime {
                     invariant_except_break
                         known(&self.units,waiting.deep_view()), waiting.deep_view().contains(key@),
                         parents(&self.units,key@).subset_of(available.deep_view()),
+                        self.wave(waiting.deep_view(),receipts.deep_view()).prefix(selected.deep_view()),
+                        self.wave(waiting.deep_view(),receipts.deep_view()).allows(selected.deep_view(),key@),
                         i <= selected.len() < self.cap,
                         selected.len()==0 ==> key@ == ready@[0]@,
                         selected.len()>0 ==> selected.deep_view()[0] == ready@[0]@,
                         available.deep_view() == receipts.deep_view().union(selected.deep_view().to_set()),
                         runnable(&self.units,waiting.deep_view(),receipts.deep_view(),selected.deep_view()),
                     ensures
+                        self.wave(waiting.deep_view(),receipts.deep_view()).batch(selected.deep_view()),
                         i < selected.len() <= self.cap, selected.deep_view()[0] == ready@[0]@,
                         available.deep_view() == receipts.deep_view().union(selected.deep_view().to_set()),
                         runnable(&self.units,waiting.deep_view(),receipts.deep_view(),selected.deep_view()),
@@ -828,7 +923,10 @@ pub mod runtime {
                     let prev: Ghost<Seq<Name>> = verus_exec_expr!(Ghost(selected.deep_view()));
                     selected.push(key.clone());
                     #[cfg(verus_keep_ghost)]
-                    proof! { assert(selected.deep_view() == prev@.push(key@)); }
+                    proof! {
+                        assert(selected.deep_view() == prev@.push(key@));
+                        self.wave(waiting.deep_view(),receipts.deep_view()).append(prev@,key@);
+                    }
                     T::insert(&mut available, key);
                     if selected.len() == self.cap {
                         break;
@@ -859,6 +957,7 @@ pub mod runtime {
             requires self.cap > 0, slots > 0, known(&self.units,waiting.deep_view()),
             ensures group.len() <= self.cap,
                 runnable(&self.units,waiting.deep_view(),received.deep_view(),group.deep_view()),
+                self.wave(waiting.deep_view(),received.deep_view()).serial(T::lane_rows(lanes@),group.deep_view()),
                 group.len()>0 ==> joined(&self.units,group.deep_view(),group.len() as int),
         ))]
         fn serial_prefix<T: Snapshot>(
@@ -878,9 +977,12 @@ pub mod runtime {
                 invariant_except_break self.cap>0, slots>0, known(&self.units,initial@.0),
                     waiting.deep_view()==initial@.0.difference(prefix.deep_view().to_set()),
                     received.deep_view()==initial@.1.union(prefix.deep_view().to_set()),
+                    self.wave(initial@.0,initial@.1).serial(T::lane_rows(lanes@),prefix.deep_view()),
+                    prefix.len()==0 || !lane_ready(T::lane_rows(lanes@),received.deep_view()),
                     prefix.len() <= self.cap,
                     runnable(&self.units,initial@.0,initial@.1,prefix.deep_view()),
                 ensures prefix.len() <= self.cap,
+                    self.wave(initial@.0,initial@.1).serial(T::lane_rows(lanes@),prefix.deep_view()),
                     runnable(&self.units,initial@.0,initial@.1,prefix.deep_view()),
                 decreases self.cap-prefix.len(),
             ))]
@@ -892,7 +994,11 @@ pub mod runtime {
                     break;
                 }
                 #[cfg(verus_keep_ghost)]
-                proof! { combine(&self.units,initial@.0,initial@.1,prefix.deep_view(),batch.deep_view()); }
+                proof! {
+                    combine(&self.units,initial@.0,initial@.1,prefix.deep_view(),batch.deep_view());
+                    self.wave(initial@.0,initial@.1).extend(
+                        T::lane_rows(lanes@),prefix.deep_view(),batch.deep_view());
+                }
                 T::credit(&mut received, &batch);
                 T::extend(&mut prefix, batch);
                 if any_lane::<T>(lanes, &received) {
@@ -1057,7 +1163,13 @@ pub mod runtime {
         let ready=pick(T::lane_rows(lanes),received,req.shard_size as int);
         match group.payload() {
             Group::Units(keys) => {
+                let wave = Wave { units:req.units, successors:invert(T::rows(&req.units),Map::empty()),
+                    cap:req.unit_size, waiting, received };
+                let coalesced = !(req.mode is Omega) && covered(T::rows(&req.units),waiting,received)
+                    && joined(&req.units,keys,keys.len() as int)
+                    && wave.serial(T::lane_rows(lanes),keys);
                 if ready.len() != 0 || keys.len() == 0 || keys.len() > req.unit_size ||
+                    (!wave.batch(keys) && !coalesced) ||
                     !runnable(&req.units,waiting,received,keys) { None }
                 else { Some((waiting.difference(keys.to_set()),
                     if req.mode is Omega { received.union(keys.to_set()) } else { received }, lanes)) }
@@ -1139,6 +1251,7 @@ pub mod runtime {
         #[cfg_attr(verus_keep_ghost,verus_spec(
             invariant
                 admitted(&req) is Ok, graph.units == req.units, graph.cap == req.unit_size, graph.cap>0,
+                graph.successors.deep_view() == invert(T::rows(&req.units),Map::empty()),
                 shard_size == req.shard_size, limit == req.limit, shard_size>0, 0 < limit <= 256,
                 omega == (req.mode is Omega),
                 omega ==> slots==1 && lanes.len()==0,
