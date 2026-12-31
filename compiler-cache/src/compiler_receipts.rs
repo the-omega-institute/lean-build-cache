@@ -1,5 +1,9 @@
 //! Bind the physical compiler layout to concrete outputs of the dependency graph.
+#[path = "checkpoint_binding.rs"]
+mod checkpoint_binding;
 use crate::publication_policy::{equal_bytes, lowercase_hex};
+#[cfg(not(verus_keep_ghost))]
+use checkpoint_binding::collect_inputs;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
@@ -825,58 +829,6 @@ where
         assert(descriptor_accepted::<T,E,M,P,B>(members, precedes, build, value));
     }
     Ok(value)
-}
-
-// Both loops use the original sequence: member order for the target map,
-// sorted dependency order for checkpoint triples. No input may be skipped.
-#[cfg(verus_keep_ghost)]
-verus! {
-    #[verifier::prophetic]
-    spec fn folded<'a, T, E, F: Fn(T, &'a str) -> Result<T,E>>(
-        step: F, names: Seq<&'a str>, states: Seq<T>, count: nat,
-    ) -> bool {
-        states.len() == count + 1 && forall|j:int| 0 <= j < count ==>
-            step.ensures((states[j], names[j]), Ok(#[trigger] states[j+1]))
-    }
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    requires forall|prior:T, name: &str| #[trigger] step.requires((prior,name)),
-    ensures out matches Ok(value) ==> exists|states:Seq<T>|
-        #[trigger] folded::<T,E,F>(step, names@, states, names@.len()) &&
-        states[0] == initial && states[names.len() as int] == value,
-        out matches Err(e) ==> exists|states:Seq<T>, j:nat| j < names.len() &&
-            #[trigger] folded::<T,E,F>(step, names@, states, j) && states[0] == initial &&
-            step.ensures((states[j as int],names@[j as int]), Err(e)),
-))]
-fn collect_inputs<'a, T, E, F>(names: &[&'a str], initial: T, step: F) -> Result<T, E>
-where
-    F: Fn(T, &'a str) -> Result<T, E>,
-{
-    #[cfg(verus_keep_ghost)]
-    proof! { assert(folded::<T,E,F>(step, names@, seq![initial], 0)); }
-    let mut rows = initial;
-    let mut i = 0;
-    #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant i <= names.len(),
-            forall|prior:T, name: &str| #[trigger] step.requires((prior,name)),
-            exists|states:Seq<T>| #[trigger] folded::<T,E,F>(step, names@, states, i as nat) &&
-                states[0] == initial && states[i as int] == rows,
-        decreases names.len() - i,
-    ))]
-    while i < names.len() {
-        let next = step(rows, names[i])?;
-        #[cfg(verus_keep_ghost)]
-        proof! {
-            let states = choose|s:Seq<T>| #[trigger] folded::<T,E,F>(step, names@, s, i as nat) &&
-                s[0] == initial && s[i as int] == rows;
-            assert(step.ensures((rows, names@[i as int]), Ok(next)));
-            assert(folded::<T,E,F>(step, names@, states.push(next), i as nat + 1));
-        }
-        rows = next;
-        i += 1;
-    }
-    Ok(rows)
 }
 
 // Unit identity uses context.is_null(); pending output uses key presence.
@@ -2182,20 +2134,7 @@ pub(crate) mod runtime {
         }
     }
 
-    // verus-boundary fc98dc82f0bb3dc2ce987349354ccc7d1ef79a751a8502bfc02b24ac34233c5b Borrow a named string from a serde JSON receipt or report its decoding error.
-    fn field<'a>(row: &'a Value, key: &str) -> Result<&'a str> {
-        row[key]
-            .as_str()
-            .ok_or_else(|| format!("invalid compiler {key}").into())
-    }
-    // verus-boundary e92ca71e8e377d9b46bdc7d6d6d31a136c57bb76c54139b0481c5956db2cb8a3 Decode the serde member array into borrowed string slices, preserving order and decoding errors.
-    fn strings(v: &Value) -> Result<Vec<&str>> {
-        v.as_array()
-            .ok_or("missing compiler members")?
-            .iter()
-            .map(|s| s.as_str().ok_or_else(|| "invalid compiler member".into()))
-            .collect()
-    }
+    use super::checkpoint_binding::runtime::{checkpoint, field, strings};
     // verus-boundary 86a752aca26a9318ede7fa9acf2e021cd635feef6a0e3a1c073185c0a6a4d885 Borrow the compiler DAG unit map from the serde JSON plan.
     fn units(plan: &Value) -> Result<&Rows> {
         plan["compiler_dag"]["units"]
@@ -2660,26 +2599,9 @@ pub(crate) mod runtime {
         Ok(fingerprint(&identity)?)
     }
 
-    // verus-boundary 59a062c693fe916e3c6ee54537a7b1add0a1665f846623925b06a9b3faf42f10 Sort borrowed dependency names and serialize the original parent triples in the order checked by collect_inputs, then call fingerprint.
+    // verus-boundary 87eac4c133fc29e82244d4f76e42c8a861108f25d47d83c02e2f3c85669fa983 Bind the shared checkpoint serializer to the complete published map and original wire fingerprint.
     fn checkpoint_id(unit: &Value, key: &str, rows: &Rows) -> Result<String> {
-        let mut deps = strings(&unit["deps"])?;
-        deps.sort_unstable();
-        let parents = collect_inputs(&deps, Vec::new(), |mut parents, dep| -> Result<_> {
-            let parent = rows
-                .get(dep)
-                .ok_or("missing compiler prerequisite receipt")?;
-            parents.push(json!([
-                dep,
-                field(parent, "cache_id")?,
-                field(parent, "sha256")?
-            ]));
-            Ok(parents)
-        })?;
-        Ok(fingerprint(&json!([
-            "lean-compiler-checkpoint-v3",
-            key,
-            parents
-        ]))?)
+        checkpoint(unit, key, |dep| rows.get(dep), fingerprint)
     }
 
     // verus-boundary 5656260b10fee9dbdee107a5c10614275b2b337f36d8e250c8bd973bbd4d53cf Project unit, receipts and context presence from JSON for pending and pending_output, supplying the original row and cache_id serializers.

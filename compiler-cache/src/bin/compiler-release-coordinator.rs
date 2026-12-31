@@ -5,6 +5,68 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+#[path = "../checkpoint_binding.rs"]
+mod checkpoint_binding;
+
+// Batch output validation already established the exact assigned set and
+// checked the receipt fields. Validate worker addresses only for v3 units.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires decode.requires(()), compute.requires(()),
+        forall|msg:&str| #[trigger] error.requires((msg,)),
+    ensures !context ==> out == Ok(()),
+        context ==> exists|r:Result<(&str,&str),E>| #[trigger] decode.ensures((),r) &&
+            match r {
+                Err(e)=>out==Err(e),
+                Ok((version,id))=> if version@!="actions-cache"@ {
+                    out matches Err(e) && error.ensures(("invalid compiler worker cache address",),e)
+                } else {
+                    exists|c:Result<String,E>| #[trigger] compute.ensures((),c) &&
+                        match c {
+                            Err(e)=>out==Err(e),
+                            Ok(s)=> if s@==id@ { out==Ok(()) } else {
+                                out matches Err(e) && error.ensures(("compiler checkpoint differs from selected prerequisites",),e)
+                            }
+                        }
+                }
+            },
+))]
+fn confirm_worker<'a, E>(
+    context: bool,
+    decode: impl FnOnce() -> Result<(&'a str, &'a str), E>,
+    compute: impl FnOnce() -> Result<String, E>,
+    error: impl FnOnce(&'static str) -> E,
+) -> Result<(), E> {
+    if !context {
+        return Ok(());
+    }
+    let r = decode();
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(decode.ensures((),r)); }
+    let (version, id) = r?;
+    if version != "actions-cache" {
+        return Err(error("invalid compiler worker cache address"));
+    }
+    let computed = compute();
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(compute.ensures((),computed)); }
+    if computed?.as_str() != id {
+        return Err(error(
+            "compiler checkpoint differs from selected prerequisites",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+    out == match batch { Some(v)=>Some(v), None=>inventory },
+))]
+fn parent_row<'a, T>(batch: Option<&'a T>, inventory: Option<&'a T>) -> Option<&'a T> {
+    match batch {
+        Some(value) => Some(value),
+        None => inventory,
+    }
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (plan && directory == prepare && pending != prepare)
 ))]
@@ -707,6 +769,7 @@ spec fn compatible_batch<T:OutputWire>(pairs:Seq<(bool,&T,&T)>)->bool {
 enum BatchAction<E> {
     Validate(Seq<char>,Result<(),E>),
     Lanes(Result<(),E>),
+    Bound(Result<(),E>),
     Units(Result<(),E>),
 }
 trait BatchIo {
@@ -722,6 +785,10 @@ trait BatchIo {
             final(self).overlap()==old(self).overlap();
     fn record_lanes(&mut self)->(r:Result<(),Self::Error>)
         ensures final(self).actions()==old(self).actions().push(BatchAction::Lanes(r));
+    fn bind_workers(&mut self)->(r:Result<(),Self::Error>)
+        requires compatible_batch(old(self).overlap()),
+        ensures final(self).actions()==old(self).actions().push(BatchAction::Bound(r)),
+            final(self).overlap()==old(self).overlap();
     fn record_units(&mut self)->(r:Result<(),Self::Error>)
         requires compatible_batch(old(self).overlap()),
         ensures final(self).actions()==old(self).actions().push(BatchAction::Units(r));
@@ -739,6 +806,7 @@ trait BatchIo {
     fn overlaps(&self) -> Vec<(bool, &Self::Row, &Self::Row)>;
     fn validate(&mut self, phase: &str) -> Result<(), Self::Error>;
     fn record_lanes(&mut self) -> Result<(), Self::Error>;
+    fn bind_workers(&mut self) -> Result<(), Self::Error>;
     fn record_units(&mut self) -> Result<(), Self::Error>;
 }
 
@@ -774,7 +842,10 @@ fn compatible_outputs<T: OutputWire>(pairs: &[(bool, &T, &T)]) -> bool {
         let checked=log.push(BatchAction::Validate(phase@,Ok(())));
         (out is Err && final(io).actions()==log.push(BatchAction::Validate(phase@,out))) ||
         (if phase@=="shards"@ {final(io).actions()==checked.push(BatchAction::Lanes(out))}
-         else if compatible_batch(old(io).overlap()) {final(io).actions()==checked.push(BatchAction::Units(out))}
+         else if compatible_batch(old(io).overlap()) {
+            (out is Err && final(io).actions()==checked.push(BatchAction::Bound(out))) ||
+            final(io).actions()==checked.push(BatchAction::Bound(Ok(()))).push(BatchAction::Units(out))
+         }
          else {out==Err::<(),T::Error>(T::conflict_error()) && final(io).actions()==checked})
     }),
 ))]
@@ -785,6 +856,7 @@ fn accept_batch<T: BatchIo>(io: &mut T, phase: &str) -> Result<(), T::Error> {
     } else if !compatible_outputs(&io.overlaps()) {
         Err(T::conflict())
     } else {
+        io.bind_workers()?;
         io.record_units()
     }
 }
@@ -3652,6 +3724,29 @@ pub mod runtime {
             );
             Ok(())
         }
+        // verus-boundary 847723557629d77ecf8765feab8f09b1c7d2f927c8d9954021965ab9dddad3a1 Borrow validated serde keys and current rows for collect_inputs, confirm_worker and parent_row. Use the library wire fingerprint over the publisher's checkpoint encoding.
+        fn bind_workers(&mut self) -> Result<()> {
+            use checkpoint_binding::runtime::{checkpoint, field};
+            let batch = object(&self.result)?;
+            let names: Vec<_> = batch.keys().map(String::as_str).collect();
+            checkpoint_binding::collect_inputs(&names, (), |(), key| {
+                let unit = self.units.get(key).ok_or("unknown compiler receipt")?;
+                let row = &batch[key];
+                confirm_worker(
+                    unit.get("context").is_some(),
+                    || Ok((field(row, "version")?, field(row, "cache_id")?)),
+                    || {
+                        checkpoint(
+                            unit,
+                            key,
+                            |dep| parent_row(batch.get(dep), self.receipts.get(dep)),
+                            lean_build_cache::observer_io::fingerprint,
+                        )
+                    },
+                    |msg| msg.into(),
+                )
+            })
+        }
         // verus-boundary a784e31b963873106f7f0cba824ae6c347b3e95a235ccc826783a64fd66e7531 Decode the publisher-validated receipts as a serde_json object and merge its key-value pairs into the live receipt inventory.
         fn record_units(&mut self) -> Result<()> {
             self.receipts.extend(object(&self.result)?.clone());
@@ -3676,7 +3771,14 @@ pub mod runtime {
                 });
                 rows[key] = unit.clone();
                 rows[key]["version"] = json!("actions-cache");
-                rows[key]["cache_id"] = json!("3".repeat(64));
+                rows[key]["cache_id"] = json!(
+                    lean_build_cache::observer_io::fingerprint(&json!([
+                        "lean-compiler-checkpoint-v3",
+                        key,
+                        []
+                    ]))
+                    .unwrap()
+                );
                 rows[key]["sha256"] = json!("4".repeat(64));
                 rows[key]["bytes"] = json!(16);
                 unit["rank"] = json!(0);
@@ -3692,6 +3794,85 @@ pub mod runtime {
         fn admit(cmd: &str, _: &Value) -> Result<Value> {
             assert_eq!(cmd, "check-compiler-schedule");
             Ok(Value::Null)
+        }
+
+        #[test]
+        fn batch_requires_the_current_parent_before_committing_any_row() {
+            use sha2::{Digest, Sha256};
+            let hash = |v: Value| format!("{:x}", Sha256::digest(serde_json::to_vec(&v).unwrap()));
+            let (mut plan, pending, mut rows, child, parent) = fixture();
+            plan["compiler_dag"]["units"][&child]["deps"] = json!([parent]);
+            plan["compiler_dag"]["units"][&child]["context"] = Value::Null;
+            let id = hash(json!(["lean-compiler-checkpoint-v3", parent, []]));
+            rows[&parent]["cache_id"] = json!(id);
+            let child_id = hash(json!([
+                "lean-compiler-checkpoint-v3",
+                child,
+                [[parent, id, rows[&parent]["sha256"]]]
+            ]));
+            rows[&child]["cache_id"] = json!(child_id);
+            let mut saved = json!({(&parent):rows[&parent]});
+            saved[&parent]["physical"] = json!([{"group":"G"}]);
+            let next = json!({(&child):rows[&child]});
+            let accept = |s: &mut Schedule<'_>, keys: &[Value], result: Value| {
+                let mut calls = 0;
+                let answer = s.accept("units", keys, result.clone(), &mut |cmd, req| {
+                    calls += 1;
+                    assert_eq!(cmd, "check-compiler-batch");
+                    assert_eq!(req["receipts"], result);
+                    assert_eq!(req["assignment"], json!(keys));
+                    assert_eq!(req.as_object().unwrap().len(), 4);
+                    Ok(Value::Null)
+                });
+                assert_eq!(calls, 1);
+                answer.map_err(|e| e.to_string())
+            };
+            let single = [json!(child)];
+            let both = [json!(parent), json!(child)];
+            let schedule =
+                |start| Schedule::new(&plan, pending.clone(), start, &mut admit).unwrap();
+            let mut empty = schedule(json!({}));
+            assert_eq!(
+                accept(&mut empty, &single, next.clone()).unwrap_err(),
+                "missing compiler prerequisite receipt"
+            );
+            assert!(empty.receipts.is_empty());
+            for key in [&parent, &child] {
+                for (field, bad, reason) in [
+                    (
+                        "cache_id",
+                        json!("0".repeat(64)),
+                        "compiler checkpoint differs from selected prerequisites",
+                    ),
+                    (
+                        "version",
+                        json!("moved"),
+                        "invalid compiler worker cache address",
+                    ),
+                    ("cache_id", Value::Null, "invalid compiler cache_id"),
+                ] {
+                    let mut changed = rows.clone();
+                    changed[key][field] = bad;
+                    assert_eq!(accept(&mut empty, &both, changed).unwrap_err(), reason);
+                    assert!(empty.receipts.is_empty());
+                }
+            }
+            assert_eq!(accept(&mut empty, &both, rows.clone()), Ok(()));
+            assert_eq!(json!(empty.receipts), rows);
+            let mut pending = schedule(saved.clone());
+            let mut late = saved.clone();
+            late[&parent]["sha256"] = json!("5".repeat(64));
+            let mut refreshed = schedule(late.clone());
+            assert_eq!(
+                accept(&mut refreshed, &single, next.clone()).unwrap_err(),
+                "compiler checkpoint differs from selected prerequisites"
+            );
+            assert_eq!(json!(refreshed.receipts), late);
+            for _ in 0..2 {
+                assert_eq!(accept(&mut pending, &single, next.clone()), Ok(()));
+                assert_eq!(pending.receipts.len(), 2);
+                assert_eq!(pending.receipts[&parent], saved[&parent]);
+            }
         }
 
         #[test]
