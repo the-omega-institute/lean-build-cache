@@ -16594,12 +16594,16 @@ pub mod runtime {
 
     pub(crate) struct Scratch(pub(crate) PathBuf);
     impl Scratch {
+        // verus-boundary e7bd5c014d1d446f6a2eba1213fcfb908a8ac902e013db3931c91077c821c6b3 Use the OS temporary directory as the parent for this scratch allocation.
         fn new() -> Result<Self> {
             Self::in_directory(&env::temp_dir())
         }
+        // verus-boundary 097baf104fa62cd11116422b393b6f8f0851ee1bf3b205da8d02891d93a77725 Give each promotion its own UUID before using the process-scoped directory allocator.
         fn in_directory(parent: &std::path::Path) -> Result<Self> {
-            Self::named(parent, "lean-module-promotion")
+            let id = uuid::Uuid::new_v4().simple();
+            Self::named(parent, &format!("lean-module-promotion-{id}"))
         }
+        // verus-boundary 5a3416b649230b412e867f918563a1ac81ca655e3eb0f14dce4a9dba1cab2c96 Create the private directory exclusively, propagating filesystem errors before taking ownership.
         pub(crate) fn named(parent: &std::path::Path, prefix: &str) -> Result<Self> {
             use std::os::unix::fs::DirBuilderExt;
             let path = parent.join(format!("{prefix}-{}", std::process::id()));
@@ -23373,6 +23377,16 @@ pub mod runtime {
         use std::os::unix::fs::PermissionsExt;
         let temp = Scratch::new()?;
         let copy = temp.0.join("copy");
+        // Two archive operations can overlap in a single worker process.
+        let other = Scratch::new()?;
+        assert_ne!(temp.0, other.0);
+        assert_eq!(fs::metadata(&other.0)?.permissions().mode() & 0o777, 0o700);
+        let other_copy = other.0.join("copy");
+        fs::write(&other_copy, b"other")?;
+        assert!(!copy.try_exists()?);
+        drop(other);
+        assert!(!other_copy.try_exists()?);
+        assert!(temp.0.is_dir());
         let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
             fs::File::create_new(&copy)?,
             flate2::Compression::fast(),
