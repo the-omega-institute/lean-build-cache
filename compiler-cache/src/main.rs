@@ -558,111 +558,367 @@ fn admit<A: Admission>(
     let cache = io.load(observation)?;
     decide::<A>(q, table, compiler, cache)
 }
+const RESTORE: &str = "actions-shard-restore-plan";
+const INSTALL: &str = "actions-shard-install";
+const IDENTITY: &str = "actions-shard-identity";
+const SEED: &str = "legacy-seed-key";
+const LEAF: &str = "leaf-input";
+const INVALID_STATE: &str = "expected complete or resume shard state";
+const USAGE: &str = "usage: trureturing-compiler-cache REQUEST INDEX COMPILER_PLAN CHRONO_PLAN";
+const BAD_MODULE: &str = "non-UTF8 module";
+const RESTORE_ERROR: &str = "compiler restore: ";
+const INPUT_ERROR: &str = "compiler input: ";
+const IDENTITY_ERROR: &str = "Actions shard identity: ";
+const SEED_ERROR: &str = "legacy seed: ";
+const INSTALL_ERROR: &str = "Actions shard actions-shard-install: ";
+const PLAN_ERROR: &str = "Actions shard actions-shard-restore-plan: ";
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Commands:Admission{
+    type Status;
+    spec fn status(code:u8)->Self::Status;
+    spec fn text(path:Self::Path)->Option<Seq<char>>;
+    spec fn line(self,message:Seq<char>)->Self;
+    spec fn diagnostic(self,prefix:Seq<char>,e:Self::Fault)->Self;
+    spec fn planned(self,root:Self::Path,state:Self::Path,tail:Seq<Self::Path>)->CommandResult<Self,Self::Status>;
+    spec fn installed(self,root:Self::Path,state:Self::Path,tail:Seq<Self::Path>)->CommandResult<Self,Self::Status>;
+    spec fn identified(self,root:Self::Path,state:Self::Path)->CommandResult<Self,String>;
+    spec fn validated(self,index:Self::Path)->CommandResult<Self,String>;
+    spec fn environment(self)->CommandResult<Self,Self::Value>;
+    spec fn key(self,root:Self::Path,name:Seq<char>,env:Self::Value)->CommandResult<Self,String>;
+    spec fn observation_failure(error:Self::Fault)->bool;
+    spec fn unpacked(self,table:Catalog<Self::Value>,name:Seq<char>,archive:Self::Path,stage:Self::Path,destination:Self::Path,chrono:Self::Path)->CommandResult<Self,()>;
+    fn code(n:u8)->(s:Self::Status) ensures s==Self::status(n);
+    fn arg(path:&Self::Path)->(s:Option<&str>) ensures Self::text(*path)==match s{Some(v)=>Some(v@),None=>None};
+    fn print(&mut self,s:String) ensures *final(self)==old(self).line(s@);
+    fn report(&mut self,prefix:&str,e:Self::Fault) ensures *final(self)==old(self).diagnostic(prefix@,e);
+    fn plan(&mut self,root:&Self::Path,state:&Self::Path,tail:&[Self::Path])->(r:Result<Self::Status,Self::Fault>)
+        ensures (*final(self),r)==old(self).planned(*root,*state,tail@);
+    fn install(&mut self,root:&Self::Path,state:&Self::Path,tail:&[Self::Path])->(r:Result<Self::Status,Self::Fault>)
+        ensures (*final(self),r)==old(self).installed(*root,*state,tail@);
+    fn identify(&mut self,root:&Self::Path,state:&Self::Path)->(r:Result<String,Self::Fault>)
+        ensures (*final(self),r)==old(self).identified(*root,*state);
+    fn validate(&mut self,index:&Self::Path)->(r:Result<String,Self::Fault>) ensures (*final(self),r)==old(self).validated(*index);
+    fn stdin(&mut self)->(r:Result<Self::Value,Self::Fault>) ensures (*final(self),r)==old(self).environment();
+    fn input(&mut self,root:&Self::Path,name:&str,env:&Self::Value)->(r:Result<String,Self::Fault>)
+        ensures (*final(self),r)==old(self).key(*root,name@,*env);
+    fn header(e:&Self::Fault)->(r:bool) ensures r==Self::observation_failure(*e);
+    fn unpack(&mut self,table:&Catalog<Self::Value>,name:&str,archive:&Self::Path,stage:&Self::Path,destination:&Self::Path,chrono:&Self::Path)->(r:Result<(),Self::Fault>)
+        ensures (*final(self),r)==old(self).unpacked(*table,name@,*archive,*stage,*destination,*chrono);
+}
+type CommandResult<C,T>=(C,Result<T,<C as Codec>::Fault>);
+type Exit<C>=(C,<C as Commands>::Status);
+spec fn failed<C:Commands>(c:C,prefix:Seq<char>,e:C::Fault,n:u8)->Exit<C>{
+    (c.diagnostic(prefix,e),C::status(n))
+}
+spec fn printed<C:Commands>(out:CommandResult<C,String>,prefix:Seq<char>)->Exit<C>{
+    match out.1{
+        Ok(s)=>(out.0.line(s@),C::status(0)),
+        Err(e)=>failed(out.0,prefix,e,1),
+    }
+}
+spec fn seed_command<C:Commands>(c:C,root:C::Path,state:C::Path,tail:Seq<C::Path>,install:bool)->Exit<C>{
+    let (after,r)=if install{c.installed(root,state,tail)}else{c.planned(root,state,tail)};
+    match r {
+        Ok(s)=>(after,s),
+        Err(e)=>failed(after,if install{INSTALL_ERROR@}else{PLAN_ERROR@},e,1),
+    }
+}
+spec fn leaf_result<C:Commands>(c:C,root:C::Path,name:C::Path)->CommandResult<C,String>{
+    let (after,r)=c.environment();
+    match r{
+        Err(e)=>(after,Err(e)),
+        Ok(env)=>match C::text(name){
+            None=>(after,Err(C::error(BAD_MODULE@))),
+            Some(s)=>after.key(root,s,env),
+        },
+    }
+}
+spec fn leaf_exit<C:Commands>(c:C,root:C::Path,name:C::Path)->Exit<C>{
+    let (after,r)=leaf_result(c,root,name);
+    match r{
+        Ok(s)=>(after.line(s@),C::status(0)),
+        Err(e)=>failed(after,INPUT_ERROR@,e,if C::observation_failure(e){1u8}else{2u8}),
+    }
+}
+}
 #[cfg(not(verus_keep_ghost))]
+trait Commands: Admission {
+    type Status;
+    fn code(n: u8) -> Self::Status;
+    fn arg(path: &Self::Path) -> Option<&str>;
+    fn print(&mut self, s: String);
+    fn report(&mut self, prefix: &str, e: Self::Fault);
+    fn plan(
+        &mut self,
+        root: &Self::Path,
+        state: &Self::Path,
+        tail: &[Self::Path],
+    ) -> Result<Self::Status, Self::Fault>;
+    fn install(
+        &mut self,
+        root: &Self::Path,
+        state: &Self::Path,
+        tail: &[Self::Path],
+    ) -> Result<Self::Status, Self::Fault>;
+    fn identify(&mut self, root: &Self::Path, state: &Self::Path) -> Result<String, Self::Fault>;
+    fn validate(&mut self, index: &Self::Path) -> Result<String, Self::Fault>;
+    fn stdin(&mut self) -> Result<Self::Value, Self::Fault>;
+    fn input(
+        &mut self,
+        root: &Self::Path,
+        name: &str,
+        env: &Self::Value,
+    ) -> Result<String, Self::Fault>;
+    fn header(e: &Self::Fault) -> bool;
+    fn unpack(
+        &mut self,
+        table: &Catalog<Self::Value>,
+        name: &str,
+        archive: &Self::Path,
+        stage: &Self::Path,
+        destination: &Self::Path,
+        chrono: &Self::Path,
+    ) -> Result<(), Self::Fault>;
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl Commands for Native {
+    type Status = std::process::ExitCode;
+    // verus-boundary e0509f5d40b7f031a024753390ee6fe52150d3630959acca83a3afc931bbc739 Convert the verified byte into a native process exit code.
+    fn code(n: u8) -> Self::Status {
+        n.into()
+    }
+    // verus-boundary 833ba43e131775091e13d4ded9a6cad95975844d42e2c05b52beed3825713eae Borrow an OS argument as UTF-8 without lossy conversion.
+    fn arg(path: &Self::Path) -> Option<&str> {
+        path.to_str()
+    }
+    // verus-boundary ce0fcf9eb53bd0a9c8b052c0c53a39681313a935786d7edfc9fb89cfd9b88aae Print the original successful record with one newline.
+    fn print(&mut self, s: String) {
+        println!("{s}")
+    }
+    // verus-boundary fd0013da448cbb10c2e87b6f5c96a7407d1d8710cf1fdc77b0c03120bd9dcf9c Write the diagnostic prefix and error verbatim to standard error.
+    fn report(&mut self, prefix: &str, e: Self::Fault) {
+        eprintln!("{prefix}{e}")
+    }
+    // verus-boundary 1cfc46180af537cf6cd636b8ade59af229b539851bd60d6395eab9c326216bf9 Forward the original paths and flags to the Actions plan reader.
+    fn plan(
+        &mut self,
+        root: &Self::Path,
+        state: &Self::Path,
+        tail: &[Self::Path],
+    ) -> Result<Self::Status, Self::Fault> {
+        legacy_seed::runtime::checkout_plan(root, state, tail)
+    }
+    // verus-boundary 161fe889c249f6eeaf9ab68aef719e83dddd504300f282070339dc91678fa54c Forward the native arguments to the Actions installation protocol.
+    fn install(
+        &mut self,
+        root: &Self::Path,
+        state: &Self::Path,
+        tail: &[Self::Path],
+    ) -> Result<Self::Status, Self::Fault> {
+        legacy_seed::runtime::checkout_install(root, state, tail)
+    }
+    // verus-boundary f5ed2a66a359f9f9c2497b876000c8dc7c0319028e79b524addfe94629d08d1e Delegate to the existing checkout identity reader.
+    fn identify(&mut self, root: &Self::Path, state: &Self::Path) -> Result<String, Self::Fault> {
+        legacy_seed::runtime::checkout_identity(root, state)
+    }
+    // verus-boundary 99fd9d9d088fa4ab1ef3420023414977a442bdb01fa28ae2af8762eda91a2f23 Delegate to the existing historical seed validator.
+    fn validate(&mut self, index: &Self::Path) -> Result<String, Self::Fault> {
+        legacy_seed::runtime::validate(index)
+    }
+    // verus-boundary d28159cd5a5924f3b439fd0e1bdb0393474b5b61cc78c4ca9d44434be9df838f Decode one environment from the locked standard input.
+    fn stdin(&mut self) -> Result<Self::Value, Self::Fault> {
+        Ok(serde_json::from_reader(std::io::stdin().lock())?)
+    }
+    // verus-boundary 39db47c7bc6cf4fea736ef80c0b4909612ebda1e5ffdcc255cefbd38493e01a8 Invoke the existing leaf reader and display its JSON result.
+    fn input(
+        &mut self,
+        root: &Self::Path,
+        name: &str,
+        env: &Self::Value,
+    ) -> Result<String, Self::Fault> {
+        Ok(leaf::input(root, name, env)?.to_string())
+    }
+    // verus-boundary 755c8976ac329e0eb66da391e74f31200048a9decd75074f046545469ef62345 Query the concrete Rust error type without interpreting its text.
+    fn header(e: &Self::Fault) -> bool {
+        e.is::<leaf::HeaderObservationError>()
+    }
+    // verus-boundary 65db0bd983fe39b826b703cf7b61394438715401493e784fe1df3629c7293b28 Pass the admitted index and paths to the existing physical installer.
+    fn unpack(
+        &mut self,
+        table: &Index,
+        name: &str,
+        archive: &Self::Path,
+        stage: &Self::Path,
+        destination: &Self::Path,
+        chrono: &Self::Path,
+    ) -> Result<(), Self::Fault> {
+        shard::install(table, name, archive, stage, destination, chrono)
+    }
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(s=>ensures (*final(c),s)==failed(*old(c),prefix@,e,n)))]
+fn failure<C: Commands>(c: &mut C, prefix: &str, e: C::Fault, n: u8) -> C::Status {
+    c.report(prefix, e);
+    C::code(n)
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(s=>ensures (*final(c),s)==printed::<C>((*old(c),result),prefix@)))]
+fn output<C: Commands>(c: &mut C, result: Result<String, C::Fault>, prefix: &str) -> C::Status {
+    match result {
+        Ok(line) => {
+            c.print(line);
+            C::code(0)
+        }
+        Err(e) => failure(c, prefix, e, 1),
+    }
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(s=>ensures (*final(c),s)==seed_command(*old(c),*root,*state,tail@,install)))]
+fn seed<C: Commands>(
+    c: &mut C,
+    root: &C::Path,
+    state: &C::Path,
+    tail: &[C::Path],
+    install: bool,
+) -> C::Status {
+    let r = if install {
+        c.install(root, state, tail)
+    } else {
+        c.plan(root, state, tail)
+    };
+    match r {
+        Ok(code) => code,
+        Err(e) => failure(c, if install { INSTALL_ERROR } else { PLAN_ERROR }, e, 1),
+    }
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures (*final(c),r)==leaf_result(*old(c),*root,*name)))]
+fn leaf_value<C: Commands>(c: &mut C, root: &C::Path, name: &C::Path) -> Result<String, C::Fault> {
+    let env = c.stdin()?;
+    let Some(name) = C::arg(name) else {
+        return Err(C::fail(BAD_MODULE));
+    };
+    c.input(root, name, &env)
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(s=>ensures (*final(c),s)==leaf_exit(*old(c),*root,*name)))]
+fn leaf_command<C: Commands>(c: &mut C, root: &C::Path, name: &C::Path) -> C::Status {
+    match leaf_value(c, root, name) {
+        Ok(line) => {
+            c.print(line);
+            C::code(0)
+        }
+        Err(e) => {
+            let code = if C::header(&e) { 1 } else { 2 };
+            failure(c, INPUT_ERROR, e, code)
+        }
+    }
+}
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn finished<C:Commands>(c:C,r:Result<(),C::Fault>)->Exit<C>{
+    match r {Ok(())=>(c,C::status(0)),Err(e)=>failed(c,RESTORE_ERROR@,e,2)}
+}
+spec fn restored<C:Commands>(c:C,x:Seq<C::Path>,i:int,out:Exit<C>)->bool {
+    exists |a:C,r:Accepted<C>| #[trigger]admitted::<C>(c,x[i],x[i+1],x[i+2],x[i+3],(a,r)) &&
+        match r {
+            Err(e)=>out==failed(a,RESTORE_ERROR@,e,2),
+            Ok((name,table))=>if x.len()==4{out==(a,C::status(0))}else{
+                let (after,installed)=a.unpacked(table,name@,x[5],x[6],x[7],x[8]);
+                out==finished(after,installed)
+            },
+        }
+}
+spec fn known_state<C:Commands>(p:C::Path)->bool {
+    C::text(p)==Some("complete"@) || C::text(p)==Some("resume"@)
+}
+spec fn invoked<C:Commands>(c:C,x:Seq<C::Path>,out:Exit<C>)->bool {
+    let cmd=if x.len()>0{C::text(x[0])}else{None};
+    let install=cmd==Some(INSTALL@);
+    let action=x.len()>=3 && (install || cmd==Some(RESTORE@));
+    let identity=x.len()==3 && cmd==Some(IDENTITY@);
+    if (action || identity) && !known_state::<C>(x[2]){
+        out==failed(c,""@,C::error(INVALID_STATE@),2)
+    }else if action{
+        out==seed_command(c,x[1],x[2],x.skip(3),install)
+    }else if identity{
+        out==printed::<C>(c.identified(x[1],x[2]),IDENTITY_ERROR@)
+    }else if x.len()==2 && cmd==Some(SEED@){
+        out==printed::<C>(c.validated(x[1]),SEED_ERROR@)
+    }else if x.len()==3 && cmd==Some(LEAF@){
+        out==leaf_exit(c,x[1],x[2])
+    }else if x.len()==4 || (x.len()==9 && cmd==Some("install"@)){
+        restored(c,x,if x.len()==4{0}else{1},out)
+    }else{
+        out==failed(c,RESTORE_ERROR@,C::error(USAGE@),2)
+    }
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(code=>requires (xs.len()==4 && i==0) || (xs.len()==9 && i==1),
+   ensures restored(*old(c),xs@,i as int,(*final(c),code))))]
+fn restore<C: Commands>(c: &mut C, xs: &[C::Path], i: usize) -> C::Status {
+    let result = admit(c, &xs[i], &xs[i + 1], &xs[i + 2], &xs[i + 3]);
+    #[cfg(verus_keep_ghost)]
+    let before: Ghost<C> = verus_exec_expr!(Ghost(*c));
+    #[cfg(verus_keep_ghost)]
+    proof! {assert(admitted::<C>(*old(c),xs@[i as int],xs@[i+1],xs@[i+2],xs@[i+3],(before@,result)));}
+    let (name, index) = match result {
+        Err(e) => return failure(c, RESTORE_ERROR, e, 2),
+        Ok(v) => v,
+    };
+    if xs.len() == 4 {
+        return C::code(0);
+    }
+    match c.unpack(&index, name.as_str(), &xs[5], &xs[6], &xs[7], &xs[8]) {
+        Ok(()) => C::code(0),
+        Err(e) => failure(c, RESTORE_ERROR, e, 2),
+    }
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==(C::text(*path)==Some(word@))))]
+fn argument<C: Commands>(path: &C::Path, word: &str) -> bool {
+    match C::arg(path) {
+        Some(s) => s == word,
+        None => false,
+    }
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(code=>ensures invoked(*old(c),xs@,(*final(c),code))))]
+fn run<C: Commands>(c: &mut C, xs: &[C::Path]) -> C::Status {
+    // Actions with a single trailing argument also have four paths. Handle
+    // these before the general admission form, even for an invalid state.
+    if xs.len() >= 3 {
+        let install = argument::<C>(&xs[0], INSTALL);
+        let action = install || argument::<C>(&xs[0], RESTORE);
+        let identity = xs.len() == 3 && argument::<C>(&xs[0], IDENTITY);
+        if action || identity {
+            if !argument::<C>(&xs[2], "complete") && !argument::<C>(&xs[2], "resume") {
+                return failure(c, "", C::fail(INVALID_STATE), 2);
+            }
+            if action {
+                return seed(c, &xs[1], &xs[2], xs.split_at(3).1, install);
+            }
+            let r = c.identify(&xs[1], &xs[2]);
+            return output(c, r, IDENTITY_ERROR);
+        }
+    }
+    if xs.len() == 2 && argument::<C>(&xs[0], SEED) {
+        let r = c.validate(&xs[1]);
+        return output(c, r, SEED_ERROR);
+    }
+    if xs.len() == 3 && argument::<C>(&xs[0], LEAF) {
+        return leaf_command(c, &xs[1], &xs[2]);
+    }
+    if xs.len() == 4 || (xs.len() == 9 && argument::<C>(&xs[0], "install")) {
+        return restore(c, xs, if xs.len() == 4 { 0 } else { 1 });
+    }
+    failure(c, RESTORE_ERROR, C::fail(USAGE), 2)
+}
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary a1ea0ad4012a3a1f5f5a13744929dbc1e4a70c551c4d0fff7b23fa32686cd237 Collect native process arguments after argv[0] and return the verified dispatch status.
 fn main() -> std::process::ExitCode {
     let paths: Vec<_> = std::env::args_os()
         .skip(1)
         .map(std::path::PathBuf::from)
         .collect();
-    let result = match paths.as_slice() {
-        [command, root, state, args @ ..]
-            if matches!(
-                command.to_str(),
-                Some("actions-shard-restore-plan" | "actions-shard-install")
-            ) =>
-        {
-            if !matches!(state.to_str(), Some("complete" | "resume")) {
-                eprintln!("expected complete or resume shard state");
-                return std::process::ExitCode::from(2);
-            }
-            let result = if command.as_os_str() == "actions-shard-install" {
-                legacy_seed::runtime::checkout_install(root, state, args)
-            } else {
-                legacy_seed::runtime::checkout_plan(root, state, args)
-            };
-            match result {
-                Ok(status) => return status,
-                Err(error) => {
-                    eprintln!("Actions shard {}: {error}", command.display());
-                    return std::process::ExitCode::FAILURE;
-                }
-            }
-        }
-        [command, root, state] if command.as_os_str() == "actions-shard-identity" => {
-            if !matches!(state.to_str(), Some("complete" | "resume")) {
-                eprintln!("expected complete or resume shard state");
-                return std::process::ExitCode::from(2);
-            }
-            match legacy_seed::runtime::checkout_identity(root, state) {
-                Ok(identity) => println!("{identity}"),
-                Err(error) => {
-                    eprintln!("Actions shard identity: {error}");
-                    return std::process::ExitCode::FAILURE;
-                }
-            }
-            Ok(())
-        }
-        [command, index] if command.as_os_str() == "legacy-seed-key" => {
-            match legacy_seed::runtime::validate(index) {
-                Ok(key) => println!("{key}"),
-                Err(error) => {
-                    eprintln!("legacy seed: {error}");
-                    return std::process::ExitCode::FAILURE;
-                }
-            }
-            Ok(())
-        }
-        [command, root, name] if command.as_os_str() == "leaf-input" => {
-            let resolved = serde_json::from_reader(std::io::stdin().lock())
-                .map_err(Box::<dyn Error>::from)
-                .and_then(|environment| {
-                    leaf::input(root, name.to_str().ok_or("non-UTF8 module")?, &environment)
-                });
-            return match resolved {
-                Ok(value) => {
-                    println!("{value}");
-                    std::process::ExitCode::SUCCESS
-                }
-                Err(error) => {
-                    eprintln!("compiler input: {error}");
-                    if error.is::<leaf::HeaderObservationError>() {
-                        std::process::ExitCode::FAILURE
-                    } else {
-                        std::process::ExitCode::from(2)
-                    }
-                }
-            };
-        }
-        [req, index, plan, observation] => {
-            admit(&mut Native, req, index, plan, observation).map(|_| ())
-        }
-        [
-            command,
-            req,
-            index,
-            plan,
-            observation,
-            archive,
-            stage,
-            destination,
-            chrono,
-        ] if command.as_os_str() == "install" => admit(&mut Native, req, index, plan, observation)
-            .and_then(|(name, index)| {
-                shard::install(&index, &name, archive, stage, destination, chrono)
-            }),
-        _ => {
-            Err("usage: trureturing-compiler-cache REQUEST INDEX COMPILER_PLAN CHRONO_PLAN".into())
-        }
-    };
-    match result {
-        Ok(()) => std::process::ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("compiler restore: {error}");
-            std::process::ExitCode::from(2)
-        }
-    }
+    run(&mut Native, &paths)
 }
-
 #[cfg(test)]
 mod admission_tests {
     use super::*;
@@ -781,6 +1037,9 @@ mod admission_tests {
 
     #[derive(Default)]
     struct Reader {
+        trace: Vec<Call>,
+        fail_at: usize,
+        observation_error: bool,
         records: Vec<Value>,
         reads: Vec<PathBuf>,
     }
@@ -997,5 +1256,338 @@ mod admission_tests {
         let mut rows = inputs();
         rows[3]["inputs"]["shard"]["observation"]["sha256"] = json!("ac".repeat(32));
         rejects(rows, MISMATCH);
+    }
+
+    use std::os::unix::ffi::OsStringExt;
+    #[derive(Debug, PartialEq)]
+    enum Call {
+        Plan(PathBuf, PathBuf, Vec<PathBuf>),
+        Install(PathBuf, PathBuf, Vec<PathBuf>),
+        Identity(PathBuf, PathBuf),
+        Key(PathBuf),
+        Stdin,
+        Input(PathBuf, String, Value),
+        Unpack(String, String, Vec<PathBuf>),
+        Line(String),
+        Failure(String),
+    }
+    impl Reader {
+        fn called<T>(&mut self, call: Call, answer: T) -> Result<T, Box<dyn Error>> {
+            self.trace.push(call);
+            if self.fail_at == self.trace.len() {
+                return Err(std::io::Error::other("source").into());
+            }
+            Ok(answer)
+        }
+    }
+    #[derive(Debug)]
+    struct ToolError;
+    impl std::fmt::Display for ToolError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("source")
+        }
+    }
+    impl Error for ToolError {}
+    impl Commands for Reader {
+        type Status = u8;
+        fn code(n: u8) -> u8 {
+            n
+        }
+        fn arg(path: &PathBuf) -> Option<&str> {
+            Native::arg(path)
+        }
+        fn print(&mut self, s: String) {
+            self.trace.push(Call::Line(s))
+        }
+        fn report(&mut self, prefix: &str, e: Self::Fault) {
+            self.trace.push(Call::Failure(format!("{prefix}{e}")))
+        }
+        fn plan(
+            &mut self,
+            root: &PathBuf,
+            state: &PathBuf,
+            tail: &[PathBuf],
+        ) -> Result<u8, Self::Fault> {
+            self.called(Call::Plan(root.clone(), state.clone(), tail.to_vec()), 17)
+        }
+        fn install(
+            &mut self,
+            root: &PathBuf,
+            state: &PathBuf,
+            tail: &[PathBuf],
+        ) -> Result<u8, Self::Fault> {
+            self.called(
+                Call::Install(root.clone(), state.clone(), tail.to_vec()),
+                18,
+            )
+        }
+        fn identify(&mut self, root: &PathBuf, state: &PathBuf) -> Result<String, Self::Fault> {
+            self.called(
+                Call::Identity(root.clone(), state.clone()),
+                "identity".into(),
+            )
+        }
+        fn validate(&mut self, index: &PathBuf) -> Result<String, Self::Fault> {
+            self.called(Call::Key(index.clone()), "key".into())
+        }
+        fn stdin(&mut self) -> Result<Value, Self::Fault> {
+            self.called(Call::Stdin, json!(["linux"]))
+        }
+        fn input(
+            &mut self,
+            root: &PathBuf,
+            name: &str,
+            env: &Value,
+        ) -> Result<String, Self::Fault> {
+            self.called(Call::Input(root.clone(), name.into(), env.clone()), ())?;
+            if self.observation_error {
+                return Err(ToolError.into());
+            }
+            Ok("reply".into())
+        }
+        fn header(e: &Self::Fault) -> bool {
+            e.is::<ToolError>()
+        }
+        fn unpack(
+            &mut self,
+            table: &Index,
+            name: &str,
+            archive: &PathBuf,
+            stage: &PathBuf,
+            destination: &PathBuf,
+            chrono: &PathBuf,
+        ) -> Result<(), Self::Fault> {
+            assert_eq!(self.reads, ["r", "i", "p", "o"].map(PathBuf::from));
+            self.called(
+                Call::Unpack(
+                    name.into(),
+                    table.publication.version.clone(),
+                    vec![
+                        archive.clone(),
+                        stage.clone(),
+                        destination.clone(),
+                        chrono.clone(),
+                    ],
+                ),
+                (),
+            )
+        }
+    }
+    fn non_utf8() -> PathBuf {
+        std::ffi::OsString::from_vec(vec![b'x', 0xff, b' ']).into()
+    }
+    fn invoke(argv: &[PathBuf], fail_at: usize) -> (u8, Vec<Call>) {
+        let mut c = Reader {
+            fail_at,
+            ..Reader::default()
+        };
+        let code = run(&mut c, argv);
+        assert!(c.reads.is_empty());
+        (code, c.trace)
+    }
+    #[test]
+    fn actions_take_priority_over_four_file_admission_and_keep_the_entire_native_tail() {
+        for state in ["complete", "resume"] {
+            for n in [0, 1, 2, 6] {
+                let mut argv = vec!["actions-shard-install".into(), non_utf8(), state.into()];
+                argv.extend(vec![non_utf8(); n]);
+                assert_eq!(
+                    invoke(&argv, 0),
+                    (
+                        18,
+                        vec![Call::Install(non_utf8(), state.into(), argv[3..].to_vec())]
+                    )
+                );
+                argv[0] = "actions-shard-restore-plan".into();
+                assert_eq!(
+                    invoke(&argv, 0),
+                    (
+                        17,
+                        vec![Call::Plan(non_utf8(), state.into(), argv[3..].to_vec())]
+                    )
+                );
+            }
+        }
+    }
+    #[test]
+    fn actions_reject_invalid_state_before_the_first_call_and_keep_the_command_in_diagnostics() {
+        for cmd in [
+            "actions-shard-install",
+            "actions-shard-restore-plan",
+            "actions-shard-identity",
+        ] {
+            for state in [non_utf8(), "resume ".into(), "Complete".into()] {
+                let mut argv = vec![cmd.into(), "repo".into(), state];
+                if cmd != "actions-shard-identity" {
+                    argv.push("arg".into());
+                }
+                assert_eq!(
+                    invoke(&argv, 0),
+                    (
+                        2,
+                        vec![Call::Failure(
+                            "expected complete or resume shard state".into()
+                        )]
+                    )
+                );
+            }
+            let (code, trace) = invoke(&[cmd.into(), "root".into(), "resume".into()], 1);
+            assert_eq!(code, 1);
+            assert_eq!(
+                trace[1],
+                Call::Failure(format!(
+                    "Actions shard {}: source",
+                    if cmd == "actions-shard-identity" {
+                        "identity"
+                    } else {
+                        cmd
+                    }
+                ))
+            );
+        }
+    }
+    #[test]
+    fn checkout_identity_and_legacy_seed_print_only_the_successful_reply() {
+        for (argv, call, answer, reason) in [
+            (
+                vec!["legacy-seed-key".into(), non_utf8()],
+                Call::Key(non_utf8()),
+                "key",
+                "legacy seed: source",
+            ),
+            (
+                vec![
+                    "actions-shard-identity".into(),
+                    non_utf8(),
+                    "complete".into(),
+                ],
+                Call::Identity(non_utf8(), "complete".into()),
+                "identity",
+                "Actions shard identity: source",
+            ),
+        ] {
+            let (code, trace) = invoke(&argv, 1);
+            assert_eq!(code, 1);
+            assert_eq!(trace[0], call);
+            assert_eq!(trace[1], Call::Failure(reason.into()));
+            assert_eq!(invoke(&argv, 0), (0, vec![call, Call::Line(answer.into())]));
+        }
+    }
+    #[test]
+    fn leaf_decodes_the_environment_before_validating_the_module_and_keeps_the_root_bytes() {
+        let mut argv = ["leaf-input".into(), non_utf8(), non_utf8()];
+        assert_eq!(
+            invoke(&argv, 1),
+            (
+                2,
+                vec![Call::Stdin, Call::Failure("compiler input: source".into())]
+            )
+        );
+        assert_eq!(
+            invoke(&argv, 0),
+            (
+                2,
+                vec![
+                    Call::Stdin,
+                    Call::Failure("compiler input: non-UTF8 module".into())
+                ]
+            )
+        );
+        argv[2] = "D".into();
+        assert_eq!(
+            invoke(&argv, 0),
+            (
+                0,
+                vec![
+                    Call::Stdin,
+                    Call::Input(non_utf8(), "D".into(), json!(["linux"])),
+                    Call::Line("reply".into())
+                ]
+            )
+        );
+    }
+    #[test]
+    fn leaf_observation_failure_is_fatal_but_identical_text_from_another_error_is_fallback() {
+        let argv = ["leaf-input", "root", "D"].map(PathBuf::from);
+        let (code, expected) = invoke(&argv, 2);
+        assert_eq!(code, 2);
+        let mut reader = Reader {
+            observation_error: true,
+            ..Reader::default()
+        };
+        assert_eq!(run(&mut reader, &argv), 1);
+        assert_eq!(reader.trace, expected);
+        assert_eq!(
+            reader.trace[2],
+            Call::Failure("compiler input: source".into())
+        );
+    }
+    #[test]
+    fn four_arguments_always_admit_without_installing_except_for_actions_commands() {
+        for first in [
+            non_utf8(),
+            "leaf-input".into(),
+            "actions-shard-identity".into(),
+            "install".into(),
+            "r".into(),
+        ] {
+            let argv = [first, "i".into(), "p".into(), "o".into()];
+            let mut c = Reader {
+                records: inputs().into(),
+                ..Reader::default()
+            };
+            assert_eq!(run(&mut c, &argv), 0);
+            assert_eq!(c.reads, argv);
+            assert_eq!(c.trace, vec![]);
+        }
+    }
+    #[test]
+    fn install_uses_only_the_admitted_index_and_reports_each_first_error() {
+        let mut args = [
+            "install",
+            "r",
+            "i",
+            "p",
+            "o",
+            "archive",
+            "stage",
+            "destination",
+            "chrono",
+        ]
+        .map(PathBuf::from);
+        args[6] = non_utf8();
+        for fail_at in [0, 1] {
+            let mut c = Reader {
+                fail_at,
+                records: inputs().into(),
+                ..Reader::default()
+            };
+            assert_eq!(run(&mut c, &args), if fail_at == 0 { 0 } else { 2 });
+            let mut trace = vec![Call::Unpack("D".into(), "v1".into(), args[5..].to_vec())];
+            if fail_at == 1 {
+                trace.push(Call::Failure("compiler restore: source".into()));
+            }
+            assert_eq!(c.trace, trace);
+        }
+        let mut rows = inputs();
+        rows[1]["targets"] = json!({});
+        let mut c = Reader {
+            records: rows.into(),
+            ..Reader::default()
+        };
+        assert_eq!(run(&mut c, &args), 2);
+        assert_eq!(
+            c.trace,
+            vec![Call::Failure(
+                "compiler restore: module missing from index".into()
+            )]
+        );
+    }
+    #[test]
+    fn wrong_arity_and_unknown_nine_argument_commands_preserve_usage_without_io() {
+        for len in [0, 1, 2, 3, 5, 6, 7, 8, 9, 10] {
+            let args = vec![non_utf8(); len];
+            assert_eq!(invoke(&args,0),(2,vec![Call::Failure("compiler restore: usage: trureturing-compiler-cache REQUEST INDEX COMPILER_PLAN CHRONO_PLAN".into())]));
+        }
     }
 }
