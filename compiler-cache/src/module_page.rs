@@ -319,11 +319,673 @@ impl Page {
 }
 
 
+type Sources<'a> = std::collections::BTreeMap<&'a str, (usize, usize)>;
+type Source<'a> = (&'a str, (usize, usize));
+type PageResult<V, T> = Result<T, <V as Fields>::Error>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type Text=Seq<char>;
+type Totals=Map<Text,(usize,usize)>;
+type Entries<'a,V>=Seq<(&'a str,&'a V)>;
+trait Fields:Sized{
+    type Error;
+    spec fn message(s:Text)->Self::Error;
+    spec fn field(&self,k:Text)->Option<&str>;
+    spec fn present(&self,k:Text)->bool;
+    spec fn size(&self)->Option<u64>;
+    spec fn members(&self)->Option<usize>;
+    spec fn targets(&self)->Option<usize>;
+    spec fn removed<'a>(s:&'a str,suffix:Text)->&'a str;
+    spec fn segments(s:&str)->Version<'_>;
+    spec fn part(s:&str)->Option<&str>;
+    spec fn rounded(n:u64)->PageResult<Self,(usize,String)>;
+    spec fn range(s:&str,i:usize,j:usize)->&str;
+    spec fn ordered<'a>(counts:Totals)->Seq<Source<'a>>;
+
+    fn error(s:&'static str)->(e:Self::Error) ensures e==Self::message(s@);
+    fn text(&self,k:&str)->(out:Option<&str>) ensures out==self.field(k@);
+    fn has(&self,k:&str)->(b:bool) ensures b==self.present(k@);
+    fn byte_size(&self)->(n:Option<u64>) ensures n==self.size();
+    fn member_count(&self)->(n:Option<usize>) ensures n==self.members();
+    fn target_count(&self)->(n:Option<usize>) ensures n==self.targets();
+    fn trim<'a>(s:&'a str,suffix:&str)->(r:&'a str) ensures r==Self::removed(s,suffix@);
+    fn split(s:&str)->(v:Version<'_>) ensures v==Self::segments(s);
+    fn part_number(s:&str)->(p:Option<&str>) ensures p==Self::part(s);
+    fn mib(n:u64)->(r:PageResult<Self,(usize,String)>) ensures r==Self::rounded(n);
+    fn slice(s:&str,i:usize,j:usize)->(r:&str) ensures r==Self::range(s,i,j);
+    fn empty<'a>()->(m:Sources<'a>) ensures m.deep_view()==Map::empty();
+    fn lookup(m:&Sources,key:&str)->(v:Option<(usize,usize)>) ensures
+        v==if m.deep_view().contains_key(key@){Some(m.deep_view()[key@])}else{None};
+    fn store<'a>(m:&mut Sources<'a>,key:&'a str,v:(usize,usize))
+        ensures final(m).deep_view()==old(m).deep_view().insert(key@,v);
+    fn sort(counts:Sources)->(r:Vec<Source>) ensures
+        r@==Self::ordered(counts.deep_view()),
+        r@.len()==counts.deep_view().len(),
+        forall|j:int|0<=j<r@.len()==>(counts.deep_view().contains_key((#[trigger] r@[j]).0@) &&
+            counts.deep_view()[r@[j].0@]==r@[j].1),
+        forall|i:int,j:int|0<=i<j<r@.len()==>
+            (#[trigger]r@[i]).0@!= (#[trigger]r@[j]).0@ &&
+            (r@[i].1.0>r@[j].1.0 || r@[i].1.0==r@[j].1.0 && r@[i].1.1<=r@[j].1.1);
+}
+trait PageIndex<'a>:Fields+'a {
+    type Rows;
+    spec fn entries(&'a self)->Option<Entries<'a,Self>>;
+    spec fn left(it:&Self::Rows)->Entries<'a,Self>;
+    fn shards(&'a self)->(out:Option<(usize,Self::Rows)>) ensures
+        match out {
+            None=>self.entries() is None,
+            Some((n,it))=> self.entries()==Some(Self::left(&it)) && n==Self::left(&it).len(),
+        };
+    fn next(it:&mut Self::Rows)->(r:Option<(&'a str,&'a Self)>) ensures
+        match r{
+            None=>Self::left(old(it)).len()==0,
+            Some(pair)=>Self::left(old(it)).len()>0 && pair==Self::left(old(it))[0]
+                && Self::left(final(it))==Self::left(old(it)).drop_first(),
+        };
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Fields: Sized {
+    type Error;
+    fn error(s: &'static str) -> Self::Error;
+    fn text(&self, k: &str) -> Option<&str>;
+    fn has(&self, k: &str) -> bool;
+    fn byte_size(&self) -> Option<u64>;
+    fn member_count(&self) -> Option<usize>;
+    fn target_count(&self) -> Option<usize>;
+    fn trim<'a>(s: &'a str, suffix: &str) -> &'a str;
+    fn split(s: &str) -> Version<'_>;
+    fn part_number(s: &str) -> Option<&str>;
+    fn mib(n: u64) -> PageResult<Self, (usize, String)>;
+    fn slice(s: &str, i: usize, j: usize) -> &str;
+    fn empty<'a>() -> Sources<'a>;
+    fn lookup(m: &Sources, key: &str) -> Option<(usize, usize)>;
+    fn store<'a>(m: &mut Sources<'a>, key: &'a str, v: (usize, usize));
+    fn sort(counts: Sources<'_>) -> Vec<Source<'_>>;
+}
+#[cfg(not(verus_keep_ghost))]
+trait PageIndex<'a>: Fields + 'a {
+    type Rows;
+    fn shards(&'a self) -> Option<(usize, Self::Rows)>;
+    fn next(it: &mut Self::Rows) -> Option<(&'a str, &'a Self)>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==(
+    prefix.spec_bytes().len()<=s.spec_bytes().len() &&
+    s.spec_bytes().take(prefix.spec_bytes().len() as int)==prefix.spec_bytes()
+)))]
+fn begins(s: &str, prefix: &str) -> bool {
+    let bytes = s.as_bytes();
+    let p = prefix.as_bytes();
+    p.len() <= bytes.len() && crate::publication_policy::equal_bytes(&bytes[..p.len()], p)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(rank=>ensures
+    rank.0==usize::MAX-count,rank.1==first
+))]
+fn source_rank(count: usize, first: usize) -> (usize, usize) {
+    (usize::MAX - count, first)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn required<V:Fields>(v:&V,k:Text,err:Text)->PageResult<V,&str>{
+    match v.field(k){Some(s)=>Ok(s),None=>Err(V::message(err))}
+}
+spec fn selected<'a,V:Fields>(row:&'a V,name:&str,label:Option<&'a str>)->PageResult<V,Option<&'a str>>{
+    let key=if row.present("assembly"@){"key"@}else{"asset"@};
+    match required(row,key,"missing shard file"@){
+        Err(e)=>Err(e),
+        Ok(file)=>{
+            let s=V::removed(V::removed(file,"-report"@),"-"@+name@+".tar.gz"@);
+            Ok(if release(&V::segments(s)){Some(s)}else{label})
+        }
+    }
+}
+spec fn current(owner:&str,tag:&str,prefix:Text)->bool{
+    let bytes=vstd::utf8::encode_utf8(prefix);
+    owner@==tag@ || (bytes.len()<=owner.spec_bytes().len() && owner.spec_bytes().take(bytes.len() as int)==bytes)
+}
+spec fn increment(m:Totals,k:Text,i:usize)->Totals{
+    m.insert(k,if m.contains_key(k){((m[k].0+1) as usize,m[k].1)}else{(1usize,i)})
+}
+type Selection<'a,V>=(Option<&'a str>,Seq<&'a V>,Totals);
+spec fn scan<'a,V:Fields+'a>(rows:Entries<'a,V>,tag:&str,i:usize,state:Selection<'a,V>)
+    -> PageResult<V,Selection<'a,V>> decreases rows.len(){
+    if rows.len()==0 {Ok(state)}else{
+        let (name,row)=rows[0];
+        match required(row,"version"@,"missing shard tag"@){
+            Err(e)=>Err(e),
+            Ok(owner)=>match selected(row,name,state.0){
+                Err(e)=>Err(e),
+                Ok(label)=>{
+                    let here=current(owner,tag,tag@+"-part-"@);
+                    scan(rows.drop_first(),tag,(i+1) as usize,(label,
+                        if here {state.1.push(row)}else{state.1},
+                        if here {state.2}else{increment(state.2,owner@,i)}))
+                }
+            }
+        }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==required(v,key@,err@)))]
+fn field<'a, V: Fields>(v: &'a V, key: &str, err: &'static str) -> PageResult<V, &'a str> {
+    match v.text(key) {
+        Some(s) => Ok(s),
+        None => Err(V::error(err)),
+    }
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==selected(row,name,label)))]
+fn detect_version<'a, V: Fields>(
+    row: &'a V,
+    name: &str,
+    label: Option<&'a str>,
+) -> PageResult<V, Option<&'a str>> {
+    let key = if row.has("assembly") { "key" } else { "asset" };
+    let file = field(row, key, "missing shard file")?;
+    let mut suffix = "-".to_string();
+    suffix.push_str(name);
+    suffix.push_str(".tar.gz");
+    let candidate = V::trim(V::trim(file, "-report"), &suffix);
+    if version(&V::split(candidate)) {
+        Ok(Some(candidate))
+    } else {
+        Ok(label)
+    }
+}
+
+struct Shards<'a, V> {
+    label: Option<&'a str>,
+    downloads: Vec<&'a V>,
+    sources: Sources<'a>,
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    requires V::left(&rows).len()==_total,
+    ensures scan(V::left(&rows),tag,0,(checkout,Seq::empty(),Map::empty()))==match out{
+        Err(e)=>Err(e),Ok(v)=>Ok((v.label,v.downloads@,v.sources.deep_view())),
+    },out matches Ok(v)==>v.downloads@.len()<=_total,
+))]
+fn classify<'a, V: PageIndex<'a>>(
+    rows: V::Rows,
+    _total: usize,
+    tag: &str,
+    checkout: Option<&'a str>,
+) -> PageResult<V, Shards<'a, V>> {
+    let mut it = rows;
+    let mut label = checkout;
+    let mut downloads = Vec::new();
+    let mut sources = V::empty();
+    let mut prefix = tag.to_string();
+    prefix.push_str("-part-");
+    let mut i = 0usize;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant prefix@==tag@+"-part-"@, i+V::left(&it).len()==_total, downloads@.len()<=i,
+            forall|k:Text|#[trigger] sources.deep_view().contains_key(k)==>sources.deep_view()[k].0<=i,
+            scan(V::left(&rows),tag,0,(checkout,Seq::empty(),Map::empty()))==
+                scan(V::left(&it),tag,i,(label,downloads@,sources.deep_view())),
+        decreases V::left(&it).len(),
+    ))]
+    loop {
+        let Some((name, row)) = V::next(&mut it) else {
+            return Ok(Shards {
+                label,
+                downloads,
+                sources,
+            });
+        };
+        let owner = field(row, "version", "missing shard tag")?;
+        let here = owner == tag || begins(owner, &prefix);
+        #[cfg(verus_keep_ghost)]
+        proof! {assert(here==current(owner,tag,tag@+"-part-"@));}
+        if here {
+            downloads.push(row);
+        } else {
+            let info = match V::lookup(&sources, owner) {
+                Some((count, first)) => (count + 1, first),
+                None => (1, i),
+            };
+            V::store(&mut sources, owner, info);
+        }
+        label = detect_version(row, name, label)?;
+        i += 1;
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn digits(n:usize)->Text{groups(n,0)}
+spec fn download<V:Fields>(row:&V,base:Text)->PageResult<V,Text>{
+    match required(row,"asset"@,"missing asset"@){
+        Err(e)=>Err(e),Ok(asset)=>match required(row,"version"@,"missing owner"@){
+            Err(e)=>Err(e),Ok(owner)=>match row.size(){
+                None=>Err(V::message("missing size"@)),
+                Some(bytes)=>match V::rounded(bytes){
+                    Err(e)=>Err(e),
+                    Ok((whole,fraction))=>match row.members(){
+                        None=>Err(V::message("missing members"@)),
+                        Some(n)=>Ok("\n| ["@+asset@+"]("@+base+"/releases/download/"@+owner@+"/"@
+                            +escaped(asset.spec_bytes(),asset.spec_bytes().len())+") | "@+digits(n)+" | "@
+                            +digits(whole)+"."@+fraction@+" MiB |"@)
+                    }
+                }
+            }
+        }
+    }
+}
+spec fn historical<V:Fields>(item:Source,base:Text)->Text{
+    let (owner,(count,_))=item;
+    let part=match V::part(owner){None=>Seq::empty(),Some(p)=>" / part "@+p@};
+    "\n| ["@+V::range(owner,13,21)@+part+"]("@+base+"/releases/tag/"@+owner@+") | "@+digits(count)+" |"@
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    download(row,base@)==match out{ Ok(s)=>Ok(s@),Err(e)=>Err(e) },
+))]
+fn download_line<V: Fields>(row: &V, base: &str) -> PageResult<V, String> {
+    let asset = field(row, "asset", "missing asset")?;
+    let owner = field(row, "version", "missing owner")?;
+    let Some(bytes) = row.byte_size() else {
+        return Err(V::error("missing size"));
+    };
+    let (whole, fraction) = V::mib(bytes)?;
+    let Some(n) = row.member_count() else {
+        return Err(V::error("missing members"));
+    };
+    let mut line = "\n| [".to_string();
+    line.push_str(asset);
+    line.push_str("](");
+    line.push_str(base);
+    line.push_str("/releases/download/");
+    line.push_str(owner);
+    line.push_str("/");
+    line.push_str(&quote(asset));
+    line.push_str(") | ");
+    line.push_str(&grouped(n));
+    line.push_str(" | ");
+    line.push_str(&grouped(whole));
+    line.push_str(".");
+    line.push_str(&fraction);
+    line.push_str(" MiB |");
+    Ok(line)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out@==historical::<V>(item,base@)))]
+fn history_line<V: Fields>(item: Source, base: &str) -> String {
+    let (owner, (count, _)) = item;
+    let mut part = String::new();
+    if let Some(p) = V::part_number(owner) {
+        part.push_str(" / part ");
+        part.push_str(p);
+    }
+    let mut line = "\n| [".to_string();
+    line.push_str(V::slice(owner, 13, 21));
+    line.push_str(&part);
+    line.push_str("](");
+    line.push_str(base);
+    line.push_str("/releases/tag/");
+    line.push_str(owner);
+    line.push_str(") | ");
+    line.push_str(&grouped(count));
+    line.push_str(" |");
+    line
+}
+
+const HERE: &str = "\n\n### Downloads for this release\n\n| File | Modules | Compressed size |";
+const OLD_HERE: &str = "\n\n### 本版下载\n\n| 文件 | 模块数 | 压缩大小 |";
+const HISTORY: &str = "\n\n### Sources of reused shards\n\n| Release | Reused shards |";
+const OLD_HISTORY: &str = "\n\n### 历史分片来源\n\n| Release | 复用分片数 |";
+const MORE: &str = "\n\nSee the [full index](";
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn overflow(legacy:bool,here:bool,n:usize,link:Text)->Text{
+    if n==0 {Seq::empty()}else if legacy{
+        "\n\n其余 "@+digits(n)+(if here{" 个本版分片可通过[完整索引]("@}else{" 个来源见[完整索引]("@})
+            +link+(if here{")定位。"@}else{")。"@})
+    }else{
+        MORE@+link+") for the remaining "@+digits(n)+(if here{" shards."@}else{" source releases."@})
+    }
+}
+spec fn first_lines<V:Fields>(rows:Seq<&V>,base:Text,n:nat)->PageResult<V,Text> decreases n {
+    if n==0 {Ok(Seq::empty())}else{match first_lines(rows,base,(n-1) as nat){
+        Err(e)=>Err(e),Ok(text)=>match download(rows[n-1],base){Err(e)=>Err(e),Ok(line)=>Ok(text+line)}
+    }}
+}
+proof fn first_failure<V:Fields>(rows:Seq<&V>,base:Text,start:nat,n:nat,e:V::Error)
+    requires start<=n,first_lines(rows,base,start)==Err::<Text,V::Error>(e),
+    ensures first_lines(rows,base,n)==Err::<Text,V::Error>(e),
+    decreases n-start
+{
+    if start<n{first_failure(rows,base,start,(n-1) as nat,e);}
+}
+spec fn first_sources<V:Fields>(rows:Seq<Source>,base:Text,n:nat)->Text decreases n {
+    if n==0 {Seq::empty()}else{first_sources::<V>(rows,base,(n-1) as nat)+historical::<V>(rows[n-1],base)}
+}
+spec fn downloads<V:Fields>(rows:Seq<&V>,base:Text,legacy:bool,link:Text)->PageResult<V,Text>{
+    let n=if rows.len()<32{rows.len()}else{32nat};
+    if n==0{Ok(Seq::empty())}else{match first_lines(rows,base,n){
+        Err(e)=>Err(e),Ok(lines)=>Ok((if legacy{OLD_HERE@}else{HERE@})+"\n| --- | ---: | ---: |"@
+            +lines+overflow(legacy,true,(rows.len()-n) as usize,link))
+    }}
+}
+spec fn sources<V:Fields>(rows:Seq<Source>,base:Text,legacy:bool,link:Text)->Text {
+    let n=if rows.len()<16{rows.len()}else{16nat};
+    if n==0{Seq::empty()}else{(if legacy{OLD_HISTORY@}else{HISTORY@})+"\n| --- | ---: |"@
+        +first_sources::<V>(rows,base,n)+overflow(legacy,false,(rows.len()-n) as usize,link)}
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out@==overflow(legacy,here,n,link@)))]
+fn more(legacy: bool, here: bool, n: usize, link: &str) -> String {
+    if n == 0 {
+        return String::new();
+    }
+    if legacy {
+        let mut s = "\n\n其余 ".to_string();
+        s.push_str(&grouped(n));
+        s.push_str(if here {
+            " 个本版分片可通过[完整索引]("
+        } else {
+            " 个来源见[完整索引]("
+        });
+        s.push_str(link);
+        s.push_str(if here { ")定位。" } else { ")。" });
+        s
+    } else {
+        let mut s = MORE.to_string();
+        s.push_str(link);
+        s.push_str(") for the remaining ");
+        s.push_str(&grouped(n));
+        s.push_str(if here {
+            " shards."
+        } else {
+            " source releases."
+        });
+        s
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    downloads(rows@,base@,legacy,link@)==match out{Ok(s)=>Ok(s@),Err(e)=>Err(e)},
+))]
+fn download_table<V: Fields>(
+    rows: &[&V],
+    base: &str,
+    legacy: bool,
+    link: &str,
+) -> PageResult<V, String> {
+    if rows.is_empty() {
+        return Ok(String::new());
+    }
+    let mut text = (if legacy { OLD_HERE } else { HERE }).to_string();
+    text.push_str("\n| --- | ---: | ---: |");
+    let shown = visible(rows.len(), 32);
+    let mut lines = String::new();
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=shown<=rows.len(),shown<=32,shown==32 || shown==rows.len(),first_lines(rows@,base@,i as nat)==Ok::<Text,V::Error>(lines@),
+        decreases shown-i,
+    ))]
+    while i < shown {
+        match download_line(rows[i], base) {
+            Ok(s) => lines.push_str(&s),
+            Err(e) => {
+                #[cfg(verus_keep_ghost)]
+                proof! {first_failure(rows@,base@,(i+1) as nat,shown as nat,e);}
+                return Err(e);
+            }
+        }
+        i += 1;
+    }
+    text.push_str(&lines);
+    text.push_str(&more(legacy, true, rows.len() - shown, link));
+    Ok(text)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out@==sources::<V>(rows@,base@,legacy,link@)))]
+fn source_table<V: Fields>(rows: &[Source], base: &str, legacy: bool, link: &str) -> String {
+    if rows.is_empty() {
+        return String::new();
+    }
+    let mut text = (if legacy { OLD_HISTORY } else { HISTORY }).to_string();
+    text.push_str("\n| --- | ---: |");
+    let shown = visible(rows.len(), 16);
+    let mut lines = String::new();
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=shown<=rows.len(),lines@==first_sources::<V>(rows@,base@,i as nat),
+        decreases shown-i,
+    ))]
+    while i < shown {
+        lines.push_str(&history_line::<V>(rows[i], base));
+        i += 1;
+    }
+    text.push_str(&lines);
+    text.push_str(&more(legacy, false, rows.len() - shown, link));
+    text
+}
+
+const END: &str = "\n\nTo download a module, find `targets[module].shard` in the index. Use `shards[shard].version` and `.asset` to locate its file.";
+const OLD_END: &str = "\n\n按模块下载时，在索引中查 `targets[模块].shard`，再用 `shards[分片].version` 和 `.asset` 定位文件。";
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn caption(report:bool,legacy:bool,label:Option<&str>,short:Text)->Text{
+    let product=if legacy{if report{"Lean 模块报告"@}else{"Lean 编译缓存"@}}
+        else if report{"Lean module report"@}else{"Lean compilation cache"@};
+    let name=match label{Some(v)=>product+" · mathlib "@+v@,None=>product};
+    name+" · "@+short
+}
+spec fn jump(base:Text,report:bool,bound:bool,legacy:bool)->Text{
+    if !report && bound{Seq::empty()}else{
+        (if legacy{"[下载最新 Truth 与 DAG]("@}else{"[Download the latest Truth snapshot and DAG]("@})
+            +base+"/releases/latest)"@
+    }
+}
+spec fn links(base:Text,link:Text,source:Text,short:Text,legacy:bool)->Text{
+    (if legacy{"[下载完整索引（index.json）]("@}else{"[Download the full index (index.json)]("@})+link+
+        (if legacy{") · [查看源码（"@}else{") · [View source ("@})+short+
+        (if legacy{"）]("@}else{")]("@})+base+"/tree/"@+source+")\n\n"@
+}
+spec fn summary(legacy:bool,targets:usize,total:usize,here:usize)->Text{
+    let reused=digits((total-here) as usize);
+    if legacy {
+        "覆盖 **"@+digits(targets)+"** 个模块，共 **"@+digits(total)+"** 个分片。本版发布 **"@
+            +digits(here)+"** 个，复用历史分片 **"@+reused+"** 个。"@
+    }else{
+        "**"@+digits(targets)+"** modules across **"@+digits(total)+"** shards. This release publishes **"@
+            +digits(here)+"** and reuses **"@+reused+"** from earlier releases."@
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out@==caption(report,legacy,label,short@)))]
+fn heading(report: bool, legacy: bool, label: Option<&str>, short: &str) -> String {
+    let product = match (report, legacy) {
+        (true, false) => "Lean module report",
+        (false, false) => "Lean compilation cache",
+        (true, true) => "Lean 模块报告",
+        (false, true) => "Lean 编译缓存",
+    };
+    let mut name = product.to_string();
+    if let Some(v) = label {
+        name.push_str(" · mathlib ");
+        name.push_str(v);
+    }
+    name.push_str(" · ");
+    name.push_str(short);
+    name
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out@==jump(base@,report,bound,legacy)))]
+fn navigation(base: &str, report: bool, bound: bool, legacy: bool) -> String {
+    if !report && bound {
+        return String::new();
+    }
+    let mut text = (if legacy {
+        "[下载最新 Truth 与 DAG]("
+    } else {
+        "[Download the latest Truth snapshot and DAG]("
+    })
+    .to_string();
+    text.push_str(base);
+    text.push_str("/releases/latest)");
+    text
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out@==links(base@,link@,source@,short@,legacy)))]
+fn introduction(base: &str, link: &str, source: &str, short: &str, legacy: bool) -> String {
+    let mut text = (if legacy {
+        "[下载完整索引（index.json）]("
+    } else {
+        "[Download the full index (index.json)]("
+    })
+    .to_string();
+    text.push_str(link);
+    text.push_str(if legacy {
+        ") · [查看源码（"
+    } else {
+        ") · [View source ("
+    });
+    text.push_str(short);
+    text.push_str(if legacy { "）](" } else { ")](" });
+    text.push_str(base);
+    text.push_str("/tree/");
+    text.push_str(source);
+    text.push_str(")\n\n");
+    text
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>requires here<=total,
+    ensures out@==summary(legacy,targets,total,here),
+))]
+fn totals(legacy: bool, targets: usize, total: usize, here: usize) -> String {
+    let history = grouped(total - here);
+    let mut text = (if legacy { "覆盖 **" } else { "**" }).to_string();
+    text.push_str(&grouped(targets));
+    text.push_str(if legacy {
+        "** 个模块，共 **"
+    } else {
+        "** modules across **"
+    });
+    text.push_str(&grouped(total));
+    text.push_str(if legacy {
+        "** 个分片。本版发布 **"
+    } else {
+        "** shards. This release publishes **"
+    });
+    text.push_str(&grouped(here));
+    text.push_str(if legacy {
+        "** 个，复用历史分片 **"
+    } else {
+        "** and reuses **"
+    });
+    text.push_str(&history);
+    text.push_str(if legacy {
+        "** 个。"
+    } else {
+        "** from earlier releases."
+    });
+    text
+}
+
+// promotion_commit and promotion_identity supply the forty-byte source;
+// group_index_shards validates every physical owner before plan_page.
+struct Style<'a> {
+    repo: &'a str,
+    bound: bool,
+    report: bool,
+    legacy: bool,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type Printed=(Text,Text,Text);
+impl Page{
+    spec fn printed(&self)->Printed{(self.title@,self.navigation@,self.content@)}
+}
+spec fn layout<V:Fields>(style:Style,tag:&str,source:&str,n:usize,state:Selection<V>,targets:Option<usize>)
+    ->PageResult<V,Printed>{
+    let base="https://github.com/"@+style.repo@;
+    let link=base+"/releases/download/"@+tag@+"/index.json"@;
+    let short=V::range(source,0,8)@;
+    let legacy=style.legacy;
+    match targets{
+        None=>Err(V::message("missing targets"@)),
+        Some(t)=>match downloads(state.1,base,legacy,link){
+            Err(e)=>Err(e),Ok(table)=>Ok((
+                caption(style.report,legacy,state.0,short),
+                jump(base,style.report,style.bound,legacy),
+                links(base,link,source@,short,legacy)+summary(legacy,t,n,state.1.len() as usize)+table
+                    +sources::<V>(V::ordered(state.2),base,legacy,link)+(if legacy{OLD_END@}else{END@}),
+            ))
+        }
+    }
+}
+spec fn rendered<'a,V:PageIndex<'a>>(index:&'a V,style:Style,checkout:Option<&'a str>)->PageResult<V,Printed>{
+    match required(index,"version"@,"missing version"@){
+        Err(e)=>Err(e),Ok(tag)=>match required(index,"source"@,"missing source"@){
+            Err(e)=>Err(e),Ok(source)=>match index.entries(){
+                None=>Err(V::message("missing shards"@)),
+                Some(rows)=>match scan(rows,tag,0,(checkout,Seq::empty(),Map::empty())){
+                    Err(e)=>Err(e),Ok(s)=>layout(style,tag,source,rows.len() as usize,s,index.targets())
+                }
+            }
+        }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    rendered(index,style,checkout)==match out{Ok(page)=>Ok(page.printed()),Err(e)=>Err(e)},
+))]
+fn render_page<'a, V: PageIndex<'a>>(
+    index: &'a V,
+    style: Style,
+    checkout: Option<&'a str>,
+) -> PageResult<V, Page> {
+    let tag = field(index, "version", "missing version")?;
+    let source = field(index, "source", "missing source")?;
+    let short = V::slice(source, 0, 8);
+    let Some((total, rows)) = index.shards() else {
+        return Err(V::error("missing shards"));
+    };
+    let shards = classify::<V>(rows, total, tag, checkout)?;
+    let legacy = style.legacy;
+    let title = heading(style.report, legacy, shards.label, short);
+    let mut base = "https://github.com/".to_string();
+    base.push_str(style.repo);
+    let mut link = base.clone();
+    link.push_str("/releases/download/");
+    link.push_str(tag);
+    link.push_str("/index.json");
+    let navigation = navigation(&base, style.report, style.bound, legacy);
+    let mut content = introduction(&base, &link, source, short, legacy);
+    let Some(targets) = index.target_count() else {
+        return Err(V::error("missing targets"));
+    };
+    content.push_str(&totals(legacy, targets, total, shards.downloads.len()));
+    content.push_str(&download_table(&shards.downloads, &base, legacy, &link)?);
+    let history = V::sort(shards.sources);
+    content.push_str(&source_table::<V>(&history, &base, legacy, &link));
+    content.push_str(if legacy { OLD_END } else { END });
+    Ok(Page {
+        title,
+        navigation,
+        content,
+    })
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
     use serde_json::Value;
-    use std::{collections::BTreeMap, error::Error, fmt::Write, fs, path::Path};
+    use std::{error::Error, fs, path::Path};
 
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -468,168 +1130,99 @@ pub mod runtime {
         Ok(lock.and_then(|(rev, input)| release_label(&rev, input, index["mathlib"] == rev)))
     }
 
-    // Callers have checked the root and each owner against the source-tag grammar.
+    impl Fields for Value {
+        type Error = Box<dyn Error>;
+        // verus-boundary e29680ffe243fa81e430662529b4f1603d751b024f2c6dda8d61fa8278b641b8 Box the static page diagnostic through the native Error conversion.
+        fn error(s: &'static str) -> Self::Error {
+            s.into()
+        }
+        // verus-boundary 96940a8571106bae0318df5e1f5ef2f033f36193eab5cf5a22fab1c65b09c737 Borrow the named JSON string, preserving non-string absence.
+        fn text(&self, k: &str) -> Option<&str> {
+            self[k].as_str()
+        }
+        // verus-boundary 311f291d3d597bafa62db99dfe685d90a099273dd066ad050e4a1c8864eee0cc Observe JSON key presence even for a literal null.
+        fn has(&self, k: &str) -> bool {
+            self.get(k).is_some()
+        }
+        // verus-boundary 6c322571084c9a31aa2084eac134894a42f15514737f2fb714e3561671657aac Read the native unsigned archive byte count.
+        fn byte_size(&self) -> Option<u64> {
+            self["bytes"].as_u64()
+        }
+        // verus-boundary b12536b58e17d3309a7972b4e7a3b34579f3c82bff544d522c73997ce6dad2db Read the length of the native JSON members array.
+        fn member_count(&self) -> Option<usize> {
+            self["members"].as_array().map(Vec::len)
+        }
+        // verus-boundary 30fe2dc7565abdbe28685ca5f420a598b30ecdeb907f9161893b8fb90a2a3bb7 Read the length of the native targets object.
+        fn target_count(&self) -> Option<usize> {
+            self["targets"].as_object().map(serde_json::Map::len)
+        }
+        // verus-boundary fa769d8545fa0a4291b9705eb7a4b80fcae8bea323308087942e33787dfe9f47 Strip one exact suffix with the standard string operation, retaining an unmatched input.
+        fn trim<'a>(s: &'a str, suffix: &str) -> &'a str {
+            s.strip_suffix(suffix).unwrap_or(s)
+        }
+        // verus-boundary a30611af8a1281f39b9a6e4f85dc96c905c4e3ba3f066e500c3715c30bea96b4 Forward the borrowed stem to the existing native version_fields projection.
+        fn split(s: &str) -> Version<'_> {
+            version_fields(s)
+        }
+        // verus-boundary 09ba0a6fef12bb59553effcf5c5283583e4b4252dac3a09fde2e7e3e0c34e638 Borrow the suffix at the first physical part delimiter.
+        fn part_number(s: &str) -> Option<&str> {
+            s.split_once("-part-").map(|(_, p)| p)
+        }
+        // verus-boundary 41436c49da141ce7e4e30da398960110a694db374e78ab0f98bca4a8ca3fc1ef Use the original floating point MiB formatting and integer parser with their native errors.
+        fn mib(n: u64) -> Result<(usize, String)> {
+            let size = n as f64 / 1048576.0;
+            let formatted = format!("{size:.2}");
+            let (whole, fraction) = formatted.split_once('.').ok_or("invalid compressed size")?;
+            Ok((whole.parse()?, fraction.to_string()))
+        }
+        // verus-boundary 6d25b881a77c03120eb01dd2a749a57583826dd2d67ba3847c32689f6eb70483 Native byte range on source and owner strings prevalidated by module promotion.
+        fn slice(s: &str, i: usize, j: usize) -> &str {
+            &s[i..j]
+        }
+        // verus-boundary 942cd9bfecc9c537875721794a8b066e45a510d111feb614ba770091c68c9848 Construct the empty borrowed-key native map.
+        fn empty<'a>() -> Sources<'a> {
+            Sources::new()
+        }
+        // verus-boundary 8a49279d0928406bfadd08e4c1093840c5abdd8f6cb530bd0c165321edac8772 Copy the count and first offset for a borrowed owner from the native map.
+        fn lookup(m: &Sources, key: &str) -> Option<(usize, usize)> {
+            m.get(key).copied()
+        }
+        // verus-boundary 77c653a3d2dca233283e4abf6088399e6bd615323e223d44f68de9d95d9fe57d Insert the count and first offset supplied by classify under the borrowed owner.
+        fn store<'a>(m: &mut Sources<'a>, key: &'a str, v: (usize, usize)) {
+            m.insert(key, v);
+        }
+        // verus-boundary c5a1a82d247f400b6c1cd8df30e3f2b6d8aa9636c9dc1cdb79a5bb71dc0cc711 Collect the native map and sort by the verified descending count and ascending first offset.
+        fn sort(counts: Sources<'_>) -> Vec<Source<'_>> {
+            let mut sources: Vec<_> = counts.into_iter().collect();
+            sources.sort_unstable_by_key(|(_, (count, first))| source_rank(*count, *first));
+            sources
+        }
+    }
+
+    impl<'a> PageIndex<'a> for Value {
+        type Rows = serde_json::map::Iter<'a>;
+        // verus-boundary 6ccc9d1d22574be86b922409faf9d461a4efc34aedfbf3732727977e524a7415 Open the native shards object once and retain its size and original traversal order.
+        fn shards(&'a self) -> Option<(usize, Self::Rows)> {
+            self["shards"].as_object().map(|m| (m.len(), m.iter()))
+        }
+        // verus-boundary 5d31a19ea19503d6195ee772cb1be6a83556f31f33b1600b0b99f7d356138ab9 Borrow the next native shard key and value without collecting a second index.
+        fn next(it: &mut Self::Rows) -> Option<(&'a str, &'a Value)> {
+            it.next().map(|(k, v)| (k.as_str(), v))
+        }
+    }
+
+    // verus-boundary 32d4042387de43ef17832bf2358cc57844f035a07ab9134b1715ce3b4ad9f8b3 Bind the original build-time repository and override presence to the verified page renderer.
     fn render(index: &Value, report: bool, checkout: Option<&str>, old: bool) -> Result<Page> {
-        let tag = index["version"].as_str().ok_or("missing version")?;
-        let source = index["source"].as_str().ok_or("missing source")?;
-        let short = &source[..8];
-        let mut release = checkout;
-        let mut current = Vec::new();
-        let mut reused = BTreeMap::new();
-        let shards = index["shards"].as_object().ok_or("missing shards")?;
-        let prefix = format!("{tag}-part-");
-        for (i, (name, row)) in shards.iter().enumerate() {
-            let owner = row["version"].as_str().ok_or("missing shard tag")?;
-            if owner == tag || owner.starts_with(&prefix) {
-                current.push(row)
-            } else {
-                reused.entry(owner).or_insert((0usize, i)).0 += 1;
-            }
-            let key = if row.get("assembly").is_some() {
-                "key"
-            } else {
-                "asset"
-            };
-            let file = row[key].as_str().ok_or("missing shard file")?;
-            let file = file.strip_suffix("-report").unwrap_or(file);
-            let candidate = file
-                .strip_suffix(&format!("-{name}.tar.gz"))
-                .unwrap_or(file);
-            if version(&version_fields(candidate)) {
-                release = Some(candidate)
-            }
-        }
-        let product = match (report, old) {
-            (true, false) => "Lean module report",
-            (false, false) => "Lean compilation cache",
-            (true, true) => "Lean 模块报告",
-            (false, true) => "Lean 编译缓存",
-        };
-        let mathlib = release
-            .map(|v| format!(" · mathlib {v}"))
-            .unwrap_or_default();
-        let title = format!("{product}{mathlib} · {short}");
-        let base = format!("https://github.com/{}", crate::publication_policy::REPO);
-        let link = format!("{base}/releases/download/{tag}/index.json");
-        let (truth, download, tree) = if old {
-            (
-                "下载最新 Truth 与 DAG",
-                "下载完整索引（index.json）",
-                "查看源码",
-            )
-        } else {
-            (
-                "Download the latest Truth snapshot and DAG",
-                "Download the full index (index.json)",
-                "View source ",
-            )
-        };
-        let navigation = if !report && option_env!("LEAN_CACHE_REPOSITORY").is_some() {
-            String::new()
-        } else {
-            format!("[{truth}]({base}/releases/latest)")
-        };
-        let source_link = if old {
-            format!("{tree}（{short}）")
-        } else {
-            format!("{tree}({short})")
-        };
-        let mut content =
-            format!("[{download}]({link}) · [{source_link}]({base}/tree/{source})\n\n");
-        let targets = grouped(index["targets"].as_object().ok_or("missing targets")?.len());
-        let total = grouped(shards.len());
-        let here = grouped(current.len());
-        let history = grouped(shards.len() - current.len());
-        if old {
-            write!(
-                content,
-                "覆盖 **{targets}** 个模块，共 **{total}** 个分片。本版发布 **{here}** 个，复用历史分片 **{history}** 个。"
-            )?;
-        } else {
-            write!(
-                content,
-                "**{targets}** modules across **{total}** shards. This release publishes **{here}** and reuses **{history}** from earlier releases."
-            )?;
-        }
-        if !current.is_empty() {
-            content.push_str(if old {
-                "\n\n### 本版下载\n\n| 文件 | 模块数 | 压缩大小 |"
-            } else {
-                "\n\n### Downloads for this release\n\n| File | Modules | Compressed size |"
-            });
-            content.push_str("\n| --- | ---: | ---: |");
-            let shown = visible(current.len(), 32);
-            for row in &current[..shown] {
-                let asset = row["asset"].as_str().ok_or("missing asset")?;
-                let owner = row["version"].as_str().ok_or("missing owner")?;
-                let size = row["bytes"].as_u64().ok_or("missing size")? as f64 / 1048576.0;
-                let formatted = format!("{size:.2}");
-                let (whole, fraction) =
-                    formatted.split_once('.').ok_or("invalid compressed size")?;
-                let size = grouped(whole.parse()?);
-                let count = grouped(row["members"].as_array().ok_or("missing members")?.len());
-                write!(
-                    content,
-                    "\n| [{asset}]({base}/releases/download/{owner}/{}) | {count} | {size}.{fraction} MiB |",
-                    quote(asset)
-                )?;
-            }
-            if current.len() > shown {
-                let n = grouped(current.len() - shown);
-                if old {
-                    write!(
-                        content,
-                        "\n\n其余 {n} 个本版分片可通过[完整索引]({link})定位。"
-                    )?
-                } else {
-                    write!(
-                        content,
-                        "\n\nSee the [full index]({link}) for the remaining {n} shards."
-                    )?
-                }
-            }
-        }
-        if !reused.is_empty() {
-            content.push_str(if old {
-                "\n\n### 历史分片来源\n\n| Release | 复用分片数 |"
-            } else {
-                "\n\n### Sources of reused shards\n\n| Release | Reused shards |"
-            });
-            content.push_str("\n| --- | ---: |");
-            let mut sources: Vec<_> = reused.into_iter().collect();
-            sources.sort_unstable_by_key(|(_, (count, order))| (std::cmp::Reverse(*count), *order));
-            let shown = visible(sources.len(), 16);
-            for (owner, (n, _)) in &sources[..shown] {
-                let part = owner
-                    .split_once("-part-")
-                    .map(|(_, p)| format!(" / part {p}"))
-                    .unwrap_or_default();
-                write!(
-                    content,
-                    "\n| [{}{part}]({base}/releases/tag/{owner}) | {} |",
-                    &owner[13..21],
-                    grouped(*n)
-                )?;
-            }
-            if sources.len() > shown {
-                let n = grouped(sources.len() - shown);
-                if old {
-                    write!(content, "\n\n其余 {n} 个来源见[完整索引]({link})。")?
-                } else {
-                    write!(
-                        content,
-                        "\n\nSee the [full index]({link}) for the remaining {n} source releases."
-                    )?
-                }
-            }
-        }
-        content.push_str(if old{"\n\n按模块下载时，在索引中查 `targets[模块].shard`，再用 `shards[分片].version` 和 `.asset` 定位文件。"}
-            else{"\n\nTo download a module, find `targets[module].shard` in the index. Use `shards[shard].version` and `.asset` to locate its file."});
-        Ok(Page {
-            title,
-            navigation,
-            content,
-        })
+        render_page(
+            index,
+            Style {
+                repo: crate::publication_policy::REPO,
+                bound: option_env!("LEAN_CACHE_REPOSITORY").is_some(),
+                report,
+                legacy: old,
+            },
+            checkout,
+        )
     }
 
     #[cfg(test)]
@@ -798,6 +1391,261 @@ pub mod runtime {
                 content: content.into(),
             };
             assert_eq!(p.body(), expected);
+        }
+    }
+
+    #[cfg(test)]
+    fn page_index(report: bool) -> Value {
+        let source = "0123456789abcdefabcd".repeat(2);
+        let tag = format!(
+            "lean-modules-{source}{}",
+            if report { "-report" } else { "" }
+        );
+        serde_json::json!({"source":source,"version":tag,"kind":if report{"report"}else{"compiler"},"shards":{},"targets":{}})
+    }
+    #[cfg(test)]
+    fn page_row(owner: &str, asset: &str) -> Value {
+        serde_json::json!({"version":owner,"asset":asset,"bytes":1_400_000_000,"members":["A","B"]})
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn page_checks_header_then_each_shard_before_targets() {
+        use serde_json::json;
+        let good = page_index(false);
+        let mut index = json!({});
+        let fails = |index: &Value| render(index, false, None, false).err().unwrap().to_string();
+        assert_eq!(fails(&index), "missing version");
+        index["version"] = good["version"].clone();
+        assert_eq!(fails(&index), "missing source");
+        index["source"] = good["source"].clone();
+        assert_eq!(fails(&index), "missing shards");
+        index["shards"] = json!({"x":{},"y":{}});
+        assert_eq!(fails(&index), "missing shard tag");
+        index["shards"]["x"]["version"] = index["version"].clone();
+        assert_eq!(fails(&index), "missing shard file");
+        index["shards"]["x"]["asset"] = json!("x");
+        assert_eq!(fails(&index), "missing shard tag");
+        index["shards"]["y"] = page_row(index["version"].as_str().unwrap(), "y");
+        assert_eq!(fails(&index), "missing targets");
+        index["targets"] = json!({});
+        assert_eq!(fails(&index), "missing size");
+    }
+    #[cfg(test)]
+    #[test]
+    fn page_uses_keys_even_for_null_assembly_and_preserves_checkout_on_no_match() {
+        use serde_json::json;
+        let mut index = page_index(true);
+        let mut row = page_row(index["version"].as_str().unwrap(), "v9.9.9-x.tar.gz-report");
+        for assembly in [json!(null), json!(false), json!({})] {
+            row["assembly"] = assembly;
+            index["shards"]["x"] = row.clone();
+            assert_eq!(
+                render(&index, true, None, false).err().unwrap().to_string(),
+                "missing shard file"
+            );
+            index["shards"]["x"]["key"] = json!("v1.2.3-wrong.tar.gz_report");
+            let p = render(&index, true, Some("checkout"), false).unwrap();
+            assert_eq!(p.title, "Lean module report · mathlib checkout · 01234567");
+            assert!(p.content.contains("[v9.9.9-x.tar.gz-report]"));
+        }
+        index["shards"]["x"]
+            .as_object_mut()
+            .unwrap()
+            .remove("assembly");
+        assert_eq!(
+            render(&index, true, None, false).unwrap().title,
+            "Lean module report · mathlib v9.9.9 · 01234567"
+        );
+    }
+    #[cfg(test)]
+    #[test]
+    fn page_last_recognized_release_wins_across_current_and_reused_rows() {
+        use serde_json::json;
+        let mut index = page_index(true);
+        let history = format!("lean-modules-{}-report", "f".repeat(40));
+        let tag = index["version"].as_str().unwrap().to_string();
+        index["shards"]["a"] = page_row(&tag, "v2.3.4-a.tar.gz-report");
+        index["shards"]["b"] =
+            json!({"version":history,"assembly":null,"key":"v1.0.1-rc.2-b.tar.gz-report"});
+        index["shards"]["c"] = page_row(&tag, "v3.4-c.tar.gz-report");
+        let page = render(&index, true, Some("ignored"), true).unwrap();
+        assert_eq!(page.title, "Lean 模块报告 · mathlib v1.0.1-rc.2 · 01234567");
+        assert!(
+            page.content
+                .contains("本版发布 **2** 个，复用历史分片 **1** 个。")
+        );
+        index["shards"]["c"]["asset"] = json!("v4.5.6-report");
+        assert_eq!(
+            render(&index, true, None, false).unwrap().title,
+            "Lean module report · mathlib v4.5.6 · 01234567"
+        );
+    }
+    #[cfg(test)]
+    #[test]
+    fn page_downloads_preserve_order_owners_counts_escaping_and_mib_rounding() {
+        use serde_json::json;
+        let mut index = page_index(false);
+        let tag = index["version"].as_str().unwrap().to_string();
+        let part = format!("{tag}-part-10");
+        index["shards"]["a"] = page_row(&part, "x /π+");
+        index["shards"]["b"] = page_row(&tag, "simple");
+        index["shards"]["b"]["bytes"] = json!(1048575);
+        index["targets"] = Value::Object((0..1001).map(|i| (i.to_string(), json!(null))).collect());
+        let p = render(&index, false, None, false).unwrap();
+        assert!(p.content.contains(
+            "**1,001** modules across **2** shards. This release publishes **2** and reuses **0**"
+        ));
+        let repo = option_env!("LEAN_CACHE_REPOSITORY").unwrap_or("the-omega-institute/trureturing");
+        let base = format!("https://github.com/{repo}/releases/download/");
+        assert!(p.content.contains(&format!("\n| [x /π+]({base}{part}/x%20/%CF%80%2B) | 2 | 1,335.14 MiB |\n| [simple]({base}{tag}/simple) | 2 | 1.00 MiB |")));
+        assert!(!p.content.contains("Sources of reused shards"));
+    }
+    #[cfg(test)]
+    #[test]
+    fn page_download_metadata_errors_stop_at_the_first_visible_row() {
+        use serde_json::json;
+        let mut row = json!({});
+        for (k, v, e) in [
+            ("asset", json!("x"), "missing asset"),
+            ("version", json!("v"), "missing owner"),
+            ("bytes", json!(0), "missing size"),
+            ("members", json!([]), "missing members"),
+        ] {
+            assert_eq!(download_line(&row, "base").unwrap_err().to_string(), e);
+            row[k] = v;
+        }
+        assert!(
+            download_line(&row, "base")
+                .unwrap()
+                .ends_with("| 0 | 0.00 MiB |")
+        );
+        let mut index = page_index(false);
+        let tag = index["version"].clone();
+        index["shards"] = json!({"a":{"version":tag,"asset":"x","bytes":0},
+            "b":{"version":tag,"assembly":false,"key":"x"}});
+        assert_eq!(
+            render(&index, false, None, false)
+                .err()
+                .unwrap()
+                .to_string(),
+            "missing members"
+        );
+        index["shards"]["a"]["members"] = json!([]);
+        assert_eq!(
+            render(&index, false, None, false)
+                .err()
+                .unwrap()
+                .to_string(),
+            "missing asset"
+        );
+    }
+    #[cfg(test)]
+    #[test]
+    fn page_current_limit_skips_only_display_fields_after_row_32() {
+        use serde_json::json;
+        let mut index = page_index(false);
+        let tag = index["version"].as_str().unwrap().to_string();
+        for i in 0..32 {
+            index["shards"][format!("{i:02}")] = page_row(&tag, &format!("file{i}"));
+        }
+        let first = render(&index, false, None, false).unwrap();
+        assert!(!first.content.contains("remaining"));
+        index["shards"]["32"] = json!({"version":tag,"assembly":null,"key":"v1.2.3-32.tar.gz"});
+        let p = render(&index, false, None, false).unwrap();
+        assert_eq!(
+            p.title,
+            "Lean compilation cache · mathlib v1.2.3 · 01234567"
+        );
+        assert_eq!(p.content.matches("\n| [file").count(), 32);
+        assert!(p.content.contains("for the remaining 1 shards."));
+        index["shards"]["32"]["key"] = json!(null);
+        assert_eq!(
+            render(&index, false, None, false)
+                .err()
+                .unwrap()
+                .to_string(),
+            "missing shard file"
+        );
+    }
+    #[cfg(test)]
+    #[test]
+    fn page_history_ranks_counts_then_first_seen_and_limits_to_16_owners() {
+        use serde_json::json;
+        let mut index = page_index(false);
+        for i in 0..17 {
+            let owner = format!(
+                "lean-modules-{:08x}{}-part-{}",
+                17 - i,
+                "a".repeat(32),
+                i + 1
+            );
+            index["shards"][format!("{i:02}")] = json!({"version":owner,"asset":"file"});
+        }
+        index["shards"]["17"] = index["shards"]["03"].clone();
+        index["shards"]["18"] = index["shards"]["00"].clone();
+        index["shards"]["19"] = index["shards"]["16"].clone();
+        index["shards"]["20"] = index["shards"]["16"].clone();
+        let p = render(&index, false, None, false).unwrap();
+        assert!(!p.content.contains("Downloads for this release"));
+        let lines: Vec<_> = p.content.lines().filter(|s| s.starts_with("| [")).collect();
+        assert_eq!(lines.len(), 16);
+        for (j, i) in [16, 0, 3, 1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+            .into_iter()
+            .enumerate()
+        {
+            assert!(
+                lines[j].starts_with(&format!("| [{:08x} / part {}](", 17 - i, i + 1)),
+                "{}",
+                lines[j]
+            );
+            assert!(lines[j].ends_with(match j {
+                0 => " | 3 |",
+                1 | 2 => " | 2 |",
+                _ => " | 1 |",
+            }));
+        }
+        assert!(p.content.contains("for the remaining 1 source releases."));
+        index["shards"].as_object_mut().unwrap().remove("15");
+        assert!(
+            !render(&index, false, None, true)
+                .unwrap()
+                .body()
+                .contains("个来源见")
+        );
+    }
+    #[cfg(test)]
+    #[test]
+    fn page_headers_route_truth_by_product_and_build_binding() {
+        let repo = option_env!("LEAN_CACHE_REPOSITORY").unwrap_or("the-omega-institute/trureturing");
+        for (report, old, product) in [
+            (false, false, "Lean compilation cache"),
+            (false, true, "Lean 编译缓存"),
+            (true, false, "Lean module report"),
+            (true, true, "Lean 模块报告"),
+        ] {
+            let index = page_index(report);
+            let p = render(&index, report, None, old).unwrap();
+            assert_eq!(p.title, format!("{product} · 01234567"));
+            let show = report || option_env!("LEAN_CACHE_REPOSITORY").is_none();
+            assert_eq!(p.navigation.contains("Truth"), show);
+            assert_eq!(
+                p.body()
+                    .matches(&format!("https://github.com/{repo}/"))
+                    .count(),
+                if show { 3 } else { 2 }
+            );
+            assert!(p.content.contains(if old {
+                "查看源码（01234567）"
+            } else {
+                "View source (01234567)"
+            }));
+            assert!(!p.content.contains("###"));
+            assert!(p.content.ends_with(if old {
+                "定位文件。"
+            } else {
+                "to locate its file."
+            }));
         }
     }
 }
