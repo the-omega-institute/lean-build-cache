@@ -627,23 +627,24 @@ fn compiler_settings<V: Settings>(
 
 // Only the trusted build may select the format for the two compiler readers.
 #[cfg(not(verus_keep_ghost))]
-const COMPILER_INCLUDE_PACKAGE_VERSION: bool = match option_env!("LEAN_CACHE_COMPILER_KEY_FORMAT") {
-    None => false,
-    Some(format) => {
-        assert!(
-            matches!(format.as_bytes(), b"include-package-version"),
-            "invalid LEAN_CACHE_COMPILER_KEY_FORMAT",
-        );
-        assert!(
-            matches!(
-                (option_env!("LEAN_CACHE_REPOSITORY"), option_env!("LEAN_CACHE_BRANCH")),
-                (Some(repo), Some(branch)) if !repo.is_empty() && !branch.is_empty()
-            ),
-            "LEAN_CACHE_COMPILER_KEY_FORMAT requires an explicitly bound repository and branch",
-        );
-        true
-    }
-};
+pub(crate) const COMPILER_INCLUDE_PACKAGE_VERSION: bool =
+    match option_env!("LEAN_CACHE_COMPILER_KEY_FORMAT") {
+        None => false,
+        Some(format) => {
+            assert!(
+                matches!(format.as_bytes(), b"include-package-version"),
+                "invalid LEAN_CACHE_COMPILER_KEY_FORMAT",
+            );
+            assert!(
+                matches!(
+                    (option_env!("LEAN_CACHE_REPOSITORY"), option_env!("LEAN_CACHE_BRANCH")),
+                    (Some(repo), Some(branch)) if !repo.is_empty() && !branch.is_empty()
+                ),
+                "LEAN_CACHE_COMPILER_KEY_FORMAT requires an explicitly bound repository and branch",
+            );
+            true
+        }
+    };
 
 #[cfg(not(verus_keep_ghost))]
 // verus-boundary b8d32e6f54cf8e030dab1c5be7ce0d80bc6b34562ff025b1c706038faeada417 Pass the build-time format to the verified compiler projection.

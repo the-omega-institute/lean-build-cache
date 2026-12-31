@@ -194,11 +194,20 @@ fn tag_matches(
 // Name, origin, release tag and locked revision, in lock name order.
 type Pin = (String, String, String, String);
 
+// Compare the version separately. Historical readers include it in every
+// module key, so they must never replay a checkout with a different version.
 #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
-    out == if same_fields && pins.len()>0 { Some(pins) } else { None },
+    out == if same_fields && (!include_version || same_version) && pins.len()>0 {
+        Some(pins)
+    } else { None },
 ))]
-fn candidate(pins: Vec<Pin>, same_fields: bool) -> Option<Vec<Pin>> {
-    if same_fields && !pins.is_empty() {
+fn candidate(
+    pins: Vec<Pin>,
+    same_fields: bool,
+    same_version: bool,
+    include_version: bool,
+) -> Option<Vec<Pin>> {
+    if same_fields && (!include_version || same_version) && !pins.is_empty() {
         Some(pins)
     } else {
         None
@@ -405,7 +414,7 @@ pub(crate) mod runtime {
         }
     }
 
-    // verus-boundary 36c1a530d2870481b23852b92c4a606f999b2648e7906552d4ed53e5efc70de6 Decode every differing lock row in name order and its declaration at the original index. Compare all residual JSON after removing only each checked pair of spelling fields.
+    // verus-boundary c1334712a306b82095d85ff6b8eea414ef8b76ba03aa036a3ca47c2654ada7d0 Decode every differing lock row in name order and its declaration at the original index. Observe top-level package version equality separately from residual JSON after removing the checked pin spellings.
     fn change(mut a: Pair, mut b: Pair) -> Option<Vec<Pin>> {
         crate::compiler_keys::runtime::order_alias_lock(&mut a.1)?;
         crate::compiler_keys::runtime::order_alias_lock(&mut b.1)?;
@@ -456,7 +465,14 @@ pub(crate) mod runtime {
             new.as_object_mut()?.remove("rev");
             pins.push((name, url, tag, rev));
         }
-        candidate(pins, a == b)
+        let before = a.0.as_object_mut()?.remove("version");
+        let after = b.0.as_object_mut()?.remove("version");
+        candidate(
+            pins,
+            a == b,
+            before == after,
+            crate::module_settings::COMPILER_INCLUDE_PACKAGE_VERSION,
+        )
     }
 
     // verus-boundary 84db1e19e22c86848422fbcafb1b228f14be7a92ea3dd839d56f4cbd6117a4e9 Read index flags over the same paths as input_status. Missing workspace or Git observations yield None.
@@ -586,6 +602,33 @@ pub(crate) mod runtime {
             ));
             assert_eq!(change(locked.clone(), both.clone()), Some(pins.clone()));
             assert_eq!(change(both.clone(), locked.clone()), Some(pins.clone()));
+            // The trusted historical key format retains the root package version.
+            let historical = option_env!("LEAN_CACHE_COMPILER_KEY_FORMAT").is_some();
+            let expected = (!historical).then(|| pins.clone());
+            let mut versioned = locked.clone();
+            versioned.0["version"] = json!("0.1.0");
+            assert_eq!(change(versioned.clone(), both.clone()), expected);
+            assert_eq!(change(both.clone(), versioned.clone()), expected);
+            let mut updated = both.clone();
+            updated.0["version"] = json!("0.2.0");
+            assert_eq!(change(versioned.clone(), updated.clone()), expected);
+            updated.0["version"] = json!("0.1.0");
+            assert_eq!(
+                change(versioned.clone(), updated.clone()),
+                Some(pins.clone())
+            );
+            for include in [false, true] {
+                assert_eq!(
+                    candidate(pins.clone(), true, false, include),
+                    (!include).then(|| pins.clone())
+                );
+                assert!(candidate(pins.clone(), false, true, include).is_none());
+                assert!(candidate(vec![], true, true, include).is_none());
+            }
+            updated.0["lean_lib"] = json!([{"name":"Core","version":"nested"}]);
+            assert!(change(versioned.clone(), updated).is_none());
+            versioned.1["version"] = json!("1.3.0");
+            assert!(change(versioned, both.clone()).is_none());
             assert!(all_confirmed(&pins, &[sha.clone(), "b".repeat(40)]));
             assert!(!all_confirmed(&pins, &["b".repeat(40), sha.clone()]));
             assert!(!all_confirmed(&pins, &[sha.clone(), "c".repeat(40)]));
