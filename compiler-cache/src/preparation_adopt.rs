@@ -665,40 +665,337 @@ pub mod runtime {
         Ok(ACCEPTED)
     }
 
-    #[cfg(not(verus_keep_ghost))]
-    pub fn run(args: &[OsString]) -> Outcome<bool> {
-        let mut child = Command::new("python3")
-            .args(["-I", "-B", "-c", transport()])
-            .arg(env::current_exe()?)
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()?;
-        let mut input = child.stdin.take().unwrap();
-        let output = child.stdout.take().unwrap();
-        let exchange = (|| -> Outcome<()> {
-            for line in BufReader::new(output).lines() {
-                let frame: Value = serde_json::from_str(&line?)?;
-                if let Some(log) = frame["log"].as_str() {
-                    print!("{log}");
-                    std::io::stdout().flush()?;
-                    continue;
-                }
-                let facts = frame
-                    .get("observation")
-                    .ok_or("invalid preparation observation")?;
-                let reply = match admit(&mut Native, facts) {
-                    Ok(status) => json!({"status":status}),
-                    Err(error) => json!({"error":error.to_string()}),
+    const INVALID_FRAME: &str = "invalid preparation observation";
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    trait Wire:Sized{
+        type Error;
+        spec fn rendered(error:Self::Error)->String;
+        spec fn displayed(self,line:Seq<char>)->Self;
+        spec fn flushed(self)->(Self,Result<(),Self::Error>);
+        spec fn sent(self,key:Seq<char>,message:Seq<char>)->(Self,Result<(),Self::Error>);
+        fn describe(error:&Self::Error)->(msg:String) ensures msg==Self::rendered(*error);
+        fn display(&mut self,line:&str) ensures *final(self)==old(self).displayed(line@);
+        fn flush_log(&mut self)->(r:Result<(),Self::Error>) ensures (*final(self),r)==old(self).flushed();
+        fn send(&mut self,key:&str,message:&str)->(r:Result<(),Self::Error>)
+            ensures (*final(self),r)==old(self).sent(key@,message@);
+    }
+    spec fn answered<H:Host,W:Wire<Error=H::Error>>(io:H,w:W,frame:&H::V)->(H,W,Result<(),H::Error>){
+        match frame.property("log"@){
+            Some(log)=>{
+                let (end,result)=w.displayed(log@).flushed();
+                (io,end,result)
+            },
+            None=>if !frame.present("observation"@){
+                (io,w,Err(H::message(INVALID_FRAME)))
+            }else{
+                let (next,decision)=admitted(io,&frame.at("observation"@));
+                let (end,result)=match decision{
+                    Ok(status)=>w.sent("status"@,status@),
+                    Err(error)=>w.sent("error"@,W::rendered(error)@),
                 };
-                crate::observer_io::send(&mut input, &reply)?;
+                (next,end,result)
             }
-            Ok(())
-        })();
-        drop(input);
-        let completed = child.wait()?;
-        exchange?;
-        Ok(completed.success())
+        }
+    }
+    }
+    #[cfg(not(verus_keep_ghost))]
+    trait Wire {
+        type Error;
+        fn describe(error: &Self::Error) -> String;
+        fn display(&mut self, line: &str);
+        fn flush_log(&mut self) -> Result<(), Self::Error>;
+        fn send(&mut self, key: &str, message: &str) -> Result<(), Self::Error>;
+    }
+    #[cfg(not(verus_keep_ghost))]
+    struct Stream<W> {
+        input: W,
+    }
+    #[cfg(not(verus_keep_ghost))]
+    impl<W: Write> Wire for Stream<W> {
+        type Error = Box<dyn Error>;
+        // verus-boundary 8c792d1a715be6fb8bfd8ec447470efea171eda07aa78d3f3c9a920938fc408a Render the supplied native error through Display.
+        fn describe(error: &Self::Error) -> String {
+            error.to_string()
+        }
+        // verus-boundary a3d8215d0706fdaceefdcc9e7f3fbdd5a108558a81b25104113249675a46325e Print the exact log string without adding a newline.
+        fn display(&mut self, line: &str) {
+            print!("{line}");
+        }
+        // verus-boundary 3973a7f7a5147b59245332f87e12cee5ecc08d0090a2b8da929269ce52fcbcad Flush native stdout and preserve any I/O failure.
+        fn flush_log(&mut self) -> Outcome<()> {
+            Ok(std::io::stdout().flush()?)
+        }
+        // verus-boundary 751a923173199ffff0f47afe269bae82e90f70546056f1bb6bfb442051171dd0 Construct one native JSON member from the given key and string and pass it to observer_io::send.
+        fn send(&mut self, key: &str, message: &str) -> Outcome<()> {
+            crate::observer_io::send(&mut self.input, &json!({(key):message}))
+        }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+        (*final(io),*final(w),r)==answered(*old(io),*old(w),frame),
+    ))]
+    fn answer<H: Host, W: Wire<Error = H::Error>>(
+        io: &mut H,
+        w: &mut W,
+        frame: &H::V,
+    ) -> Result<(), H::Error> {
+        if let Some(log) = frame.string("log") {
+            w.display(log);
+            return w.flush_log();
+        }
+        if !frame.has("observation") {
+            return Err(H::reject(INVALID_FRAME));
+        }
+        match admit(io, frame.field("observation")) {
+            Ok(status) => w.send("status", status),
+            Err(error) => w.send("error", W::describe(&error).as_str()),
+        }
+    }
+
+    // As with the observer process, termination assumes a finite output stream.
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    trait Reader:Sized{
+        type V:Frame;
+        type Error;
+        spec fn remaining(self)->nat;
+        spec fn read(self)->(Self,Result<Option<String>,Self::Error>);
+        spec fn decoded(line:Seq<char>)->Result<Self::V,Self::Error>;
+        fn line(&mut self)->(r:Result<Option<String>,Self::Error>)
+            ensures (*final(self),r)==old(self).read(),
+                r is Ok && r->Ok_0 is Some ==> final(self).remaining()<old(self).remaining();
+        fn decode(line:&str)->(r:Result<Self::V,Self::Error>) ensures r==Self::decoded(line@);
+    }
+    spec fn exchanged<H:Host,W:Wire<Error=H::Error>,R:Reader<V=H::V,Error=H::Error>>
+        (io:H,w:W,lines:R)->(H,W,R,Result<(),H::Error>) decreases lines.remaining()
+    {
+        let (next,row)=lines.read();
+        match row{
+            Err(e)=>(io,w,next,Err(e)),
+            Ok(None)=>(io,w,next,Ok(())),
+            Ok(Some(line))=>match R::decoded(line@){
+                Err(e)=>(io,w,next,Err(e)),
+                Ok(frame)=>{
+                    let (end,out,result)=answered(io,w,&frame);
+                    match result{
+                        Err(e)=>(end,out,next,Err(e)),
+                        Ok(())=>if next.remaining()<lines.remaining(){
+                            exchanged(end,out,next)
+                        }else{arbitrary()},
+                    }
+                }
+            }
+        }
+    }
+    }
+    #[cfg(not(verus_keep_ghost))]
+    trait Reader {
+        type V: Frame;
+        type Error;
+        fn line(&mut self) -> Result<Option<String>, Self::Error>;
+        fn decode(line: &str) -> Result<Self::V, Self::Error>;
+    }
+    #[cfg(not(verus_keep_ghost))]
+    struct Lines<R>(R);
+    #[cfg(not(verus_keep_ghost))]
+    impl<R: Iterator<Item = std::io::Result<String>>> Reader for Lines<R> {
+        type V = Value;
+        type Error = Box<dyn Error>;
+        // verus-boundary ffdbe5214b4535d494b83b5cfe55e9ed8200573a3cc3a059c89dbdbaea01569d Read one item of the finite native line iterator, preserving I/O errors and distinguishing EOF. A successful line consumes one item.
+        fn line(&mut self) -> Outcome<Option<String>> {
+            Ok(self.0.next().transpose()?)
+        }
+        // verus-boundary 7386c36c69c87e10ed3143da811d6d58df6b756cda5750a6c88d041c5f97d8eb Parse one native JSON line with serde_json and preserve the first decoder error.
+        fn decode(line: &str) -> Outcome<Value> {
+            Ok(serde_json::from_str(line)?)
+        }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+        (*final(io),*final(w),*final(lines),r)==exchanged(*old(io),*old(w),*old(lines)),
+    ))]
+    fn exchange<H: Host, W: Wire<Error = H::Error>, R: Reader<V = H::V, Error = H::Error>>(
+        io: &mut H,
+        w: &mut W,
+        lines: &mut R,
+    ) -> Result<(), H::Error> {
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant exchanged(*io,*w,*lines)==exchanged(*old(io),*old(w),*old(lines)),
+            decreases lines.remaining(),
+        ))]
+        loop {
+            let Some(line) = lines.line()? else {
+                return Ok(());
+            };
+            let frame = R::decode(&line)?;
+            answer(io, w, &frame)?;
+        }
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    trait Process:Sized {
+        type Input;
+        type Output;
+        type Error;
+        spec fn closed_output(self,output:Self::Output)->Self;
+        spec fn closed_input(self,input:Self::Input)->Self;
+        spec fn waited(self)->(Self,Result<bool,Self::Error>);
+        fn close_output(&mut self,output:Self::Output) ensures *final(self)==old(self).closed_output(output);
+        fn close_input(&mut self,input:Self::Input) ensures *final(self)==old(self).closed_input(input);
+        fn wait_for_observer(&mut self)->(r:Result<bool,Self::Error>)
+            ensures (*final(self),r)==old(self).waited();
+    }
+    spec fn finished<C:Process>(child:C,output:C::Output,input:C::Input,result:Result<(),C::Error>)->(C,Result<bool,C::Error>){
+        let (done,status)=child.closed_output(output).closed_input(input).waited();
+        (done,match status{
+            Err(e)=>Err(e),
+            Ok(ok)=>match result{
+                Err(e)=>Err(e),
+                Ok(())=>Ok(ok),
+            }
+        })
+    }
+    }
+    #[cfg(not(verus_keep_ghost))]
+    trait Process {
+        type Input;
+        type Output;
+        type Error;
+        fn close_output(&mut self, output: Self::Output);
+        fn close_input(&mut self, input: Self::Input);
+        fn wait_for_observer(&mut self) -> Result<bool, Self::Error>;
+    }
+    #[cfg(not(verus_keep_ghost))]
+    impl Process for std::process::Child {
+        type Input = Stream<std::process::ChildStdin>;
+        type Output = Lines<std::io::Lines<BufReader<std::process::ChildStdout>>>;
+        type Error = Box<dyn Error>;
+        // verus-boundary 66aeb7244826fabff94ee2b383d2e8b7f5a4301c32e4644b333e44f99df65d2f Drop the buffered native child stdout iterator.
+        fn close_output(&mut self, output: Self::Output) {
+            drop(output);
+        }
+        // verus-boundary 2867f007e1f0cf0c5b4ce3af4871c508fae0f3f395d4429b4d9ba130d05c65ba Drop the native child stdin stream.
+        fn close_input(&mut self, input: Self::Input) {
+            drop(input);
+        }
+        // verus-boundary 993d3143034ac7a28c33554d40f5c3d1937d1263e03450f1248253c65826d6c4 Wait for the native child and project its success bit, preserving any wait error.
+        fn wait_for_observer(&mut self) -> Outcome<bool> {
+            Ok(self.wait()?.success())
+        }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+        (*final(child),r)==finished(*old(child),output,input,result),
+    ))]
+    fn finish<C: Process>(
+        child: &mut C,
+        output: C::Output,
+        input: C::Input,
+        result: Result<(), C::Error>,
+    ) -> Result<bool, C::Error> {
+        child.close_output(output);
+        child.close_input(input);
+        let success = child.wait_for_observer()?;
+        result?;
+        Ok(success)
+    }
+
+    struct Session<C: Process> {
+        child: C,
+        input: C::Input,
+        output: C::Output,
+    }
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    trait Launcher:Host {
+        type Path;
+        type Child:Process<Error=Self::Error>;
+        spec fn executable(self)->(Self,Result<Self::Path,Self::Error>);
+        spec fn spawned(self,program:Seq<char>,flags:[&str;3],exe:Self::Path,args:Seq<Self::Path>)->(Self,Result<Session<Self::Child>,Self::Error>);
+        fn current_exe(&mut self)->(r:Result<Self::Path,Self::Error>) ensures (*final(self),r)==old(self).executable();
+        fn spawn(&mut self,program:&str,flags:[&str;3],exe:Self::Path,args:&[Self::Path])->(r:Result<Session<Self::Child>,Self::Error>)
+            ensures (*final(self),r)==old(self).spawned(program@,flags,exe,args@);
+    }
+    spec fn executed<D:Launcher>(io:D,args:&[D::Path])->(D,Result<bool,D::Error>)
+        where <D::Child as Process>::Input:Wire<Error=D::Error>,<D::Child as Process>::Output:Reader<Error=D::Error,V=D::V>
+    {
+        match io.executable(){
+            (next,Err(e))=>(next,Err(e)),
+            (next,Ok(exe))=>match next.spawned("python3"@,["-I","-B","-c"],exe,args@){
+                (start,Err(e))=>(start,Err(e)),
+                (start,Ok(session))=>{
+                    let (end,input,output,result)=exchanged(start,session.input,session.output);
+                    (end,finished(session.child,output,input,result).1)
+                }
+            }
+        }
+    }
+    }
+    #[cfg(not(verus_keep_ghost))]
+    trait Launcher: Host {
+        type Path;
+        type Child: Process<Error = Self::Error>;
+        fn current_exe(&mut self) -> Result<Self::Path, Self::Error>;
+        fn spawn(
+            &mut self,
+            program: &str,
+            flags: [&str; 3],
+            exe: Self::Path,
+            args: &[Self::Path],
+        ) -> Result<Session<Self::Child>, Self::Error>;
+    }
+    #[cfg(not(verus_keep_ghost))]
+    impl Launcher for Native {
+        type Path = OsString;
+        type Child = std::process::Child;
+        // verus-boundary 8317f75959c7d045c45285dba559d9bf54f6e0b46407e2b072a5356d02f50de3 Obtain the current native executable path or propagate the system error.
+        fn current_exe(&mut self) -> Outcome<OsString> {
+            Ok(env::current_exe()?.into_os_string())
+        }
+        // verus-boundary d5ef863949f23dd4e82bedd54263ece3af9782a15cef0f7d8482220cc38b9785 Spawn the registered embedded transport with the supplied program, flags, executable and original arguments. Successful piped spawn provides both child handles.
+        fn spawn(
+            &mut self,
+            program: &str,
+            flags: [&str; 3],
+            exe: OsString,
+            args: &[OsString],
+        ) -> Outcome<Session<Self::Child>> {
+            let mut child = Command::new(program)
+                .args(flags)
+                .arg(transport())
+                .arg(exe)
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()?;
+            let input = Stream {
+                input: child.stdin.take().unwrap(),
+            };
+            let output = Lines(BufReader::new(child.stdout.take().unwrap()).lines());
+            Ok(Session {
+                child,
+                input,
+                output,
+            })
+        }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+        (*final(io),r)==executed(*old(io),args),
+    ))]
+    fn execute<D: Launcher>(io: &mut D, args: &[D::Path]) -> Result<bool, D::Error>
+    where
+        <D::Child as Process>::Input: Wire<Error = D::Error>,
+        <D::Child as Process>::Output: Reader<Error = D::Error, V = D::V>,
+    {
+        let exe = io.current_exe()?;
+        let mut session = io.spawn("python3", ["-I", "-B", "-c"], exe, args)?;
+        let result = exchange(io, &mut session.input, &mut session.output);
+        finish(&mut session.child, session.output, session.input, result)
+    }
+
+    #[cfg(not(verus_keep_ghost))]
+    // verus-boundary bc6b6ec56c239422a9491c5ba14a5eb0f1374036f237d9e2d34c2e07e2c1ccf9 Pass the native argument slice unchanged to the verified execute function with the native host.
+    pub fn run(args: &[OsString]) -> Outcome<bool> {
+        execute(&mut Native, args)
     }
     #[cfg(test)]
     mod tests {
@@ -1147,6 +1444,311 @@ pub mod runtime {
             );
             assert_eq!(admit(&mut mock, &json!({"operation":false})), Err(UNKNOWN));
             assert!(mock.seen.is_empty());
+        }
+        #[derive(Default)]
+        struct Frames {
+            events: Vec<String>,
+            fail: bool,
+        }
+        impl Wire for Frames {
+            type Error = &'static str;
+            fn describe(e: &Self::Error) -> String {
+                e.to_string()
+            }
+            fn display(&mut self, line: &str) {
+                self.events.push(format!("log {line}"))
+            }
+            fn flush_log(&mut self) -> Check {
+                self.events.push("flush".into());
+                require(!self.fail, "flush failed")
+            }
+            fn send(&mut self, key: &str, msg: &str) -> Check {
+                self.events.push(format!("{key} {msg}"));
+                require(!self.fail, "send failed")
+            }
+        }
+        #[test]
+        fn log_wins_over_observation_flushes_immediately_and_does_not_read_host_state() {
+            let mut io = Mock::default();
+            let mut w = Frames {
+                fail: true,
+                ..Frames::default()
+            };
+            assert_eq!(
+                answer(
+                    &mut io,
+                    &mut w,
+                    &json!({"log":"a\n","observation":{"operation":"pr"}})
+                ),
+                Err("flush failed")
+            );
+            assert!(io.seen.is_empty());
+            assert_eq!(w.events, ["log a\n", "flush"]);
+            assert_eq!(
+                answer(&mut io, &mut w, &json!({"log":false})),
+                Err("invalid preparation observation")
+            );
+            assert_eq!(
+                answer(&mut io, &mut w, &json!({"log":false,"observation":null})),
+                Err("send failed")
+            );
+        }
+        #[test]
+        fn rejected_observation_is_a_reply_and_does_not_suppress_the_next_status() {
+            let mut w = Stream { input: vec![] };
+            let mut good = runs();
+            good["operation"] = json!("producer");
+            let mut pending = artifact_facts();
+            pending["operation"] = json!("artifact");
+            for value in [Value::Null, good, pending] {
+                answer(&mut Native, &mut w, &json!({"observation":value})).unwrap();
+            }
+            assert_eq!(w.input,b"{\"error\":\"unknown preparation observation\"}\n{\"status\":\"accepted\"}\n{\"status\":\"not-ready\"}\n");
+        }
+        #[test]
+        fn eof_is_normal_and_the_final_unterminated_frame_is_answered_after_a_rejection() {
+            let mut w = Stream { input: Vec::new() };
+            exchange(&mut Native, &mut w, &mut Lines(std::io::empty().lines())).unwrap();
+            assert!(w.input.is_empty());
+            let mut good = runs();
+            good["operation"] = json!("producer");
+            let data = format!(
+                "{{\"observation\":null}}\r\n{}",
+                json!({"observation":good})
+            );
+            exchange(&mut Native, &mut w, &mut Lines(data.as_bytes().lines())).unwrap();
+            assert_eq!(
+                w.input,
+                b"{\"error\":\"unknown preparation observation\"}\n{\"status\":\"accepted\"}\n"
+            );
+        }
+        #[test]
+        fn exchange_stops_on_the_first_read_decode_frame_or_send_error() {
+            for (first, diagnostic) in [
+                (
+                    Err(std::io::Error::other("failed to read")),
+                    "failed to read",
+                ),
+                (Ok("{".into()), "EOF while parsing an object"),
+                (Ok("null".into()), "invalid preparation observation"),
+            ] {
+                let mut w = Stream { input: Vec::new() };
+                let mut lines = Lines([first, Ok("later".to_string())].into_iter());
+                let err = exchange(&mut Native, &mut w, &mut lines).unwrap_err();
+                assert!(err.to_string().starts_with(diagnostic), "{err}");
+                assert_eq!(lines.line().unwrap().as_deref(), Some("later"));
+                assert!(w.input.is_empty());
+            }
+            let mut w = Stream { input: &mut [][..] };
+            let mut lines = Lines(
+                [
+                    Ok("{\"observation\":null}".to_string()),
+                    Ok("later".to_string()),
+                ]
+                .into_iter(),
+            );
+            let err = exchange(&mut Native, &mut w, &mut lines).unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<serde_json::Error>()
+                    .unwrap()
+                    .io_error_kind(),
+                Some(std::io::ErrorKind::WriteZero)
+            );
+            assert_eq!(lines.line().unwrap().as_deref(), Some("later"));
+        }
+        struct Observer {
+            events: Vec<&'static str>,
+            status: Result<bool, &'static str>,
+        }
+        impl Process for Observer {
+            type Input = &'static str;
+            type Output = &'static str;
+            type Error = &'static str;
+            fn close_output(&mut self, value: Self::Output) {
+                self.events.push(value);
+            }
+            fn close_input(&mut self, value: Self::Input) {
+                self.events.push(value);
+            }
+            fn wait_for_observer(&mut self) -> Result<bool, Self::Error> {
+                self.events.push("wait");
+                self.status
+            }
+        }
+        #[test]
+        fn finish_closes_output_then_input_and_returns_both_exit_states() {
+            for status in [Ok(false), Ok(true), Err("wait failed")] {
+                let mut child = Observer {
+                    events: Vec::new(),
+                    status,
+                };
+                assert_eq!(finish(&mut child, "stdout", "stdin", Ok(())), status);
+                assert_eq!(child.events, ["stdout", "stdin", "wait"]);
+            }
+        }
+        #[test]
+        fn wait_error_precedes_exchange_error_which_precedes_unsuccessful_exit() {
+            for (status, error) in [
+                (Ok(false), "wire"),
+                (Ok(true), "wire"),
+                (Err("wait failed"), "wait failed"),
+            ] {
+                let mut child = Observer {
+                    events: Vec::new(),
+                    status,
+                };
+                assert_eq!(
+                    finish(&mut child, "stdout", "stdin", Err("wire")),
+                    Err(error)
+                );
+                assert_eq!(child.events, ["stdout", "stdin", "wait"]);
+            }
+        }
+        struct MockLines(std::vec::IntoIter<String>);
+        impl Reader for MockLines {
+            type V = Value;
+            type Error = &'static str;
+            fn line(&mut self) -> Result<Option<String>, Self::Error> {
+                Ok(self.0.next())
+            }
+            fn decode(line: &str) -> Result<Value, Self::Error> {
+                serde_json::from_str(line).map_err(|_| "decode failed")
+            }
+        }
+        struct MockChild {
+            closed: Vec<&'static str>,
+            expect_reply: bool,
+            success: bool,
+        }
+        impl Process for MockChild {
+            type Input = Frames;
+            type Output = MockLines;
+            type Error = &'static str;
+            fn close_output(&mut self, lines: MockLines) {
+                assert_eq!(lines.0.len(), 0);
+                self.closed.push("output");
+            }
+            fn close_input(&mut self, w: Frames) {
+                if self.expect_reply {
+                    assert_eq!(
+                        w.events,
+                        ["error unknown preparation observation", "status accepted"]
+                    );
+                } else {
+                    assert!(w.events.is_empty());
+                }
+                self.closed.push("input");
+            }
+            fn wait_for_observer(&mut self) -> Result<bool, Self::Error> {
+                assert_eq!(self.closed, ["output", "input"]);
+                Ok(self.success)
+            }
+        }
+        #[derive(Default)]
+        struct Launch {
+            args: Vec<OsString>,
+            events: Vec<&'static str>,
+            fail: &'static str,
+        }
+        impl Host for Launch {
+            type V = Value;
+            type Error = &'static str;
+            fn variable(&mut self, _: &str) -> Result<String, Self::Error> {
+                unreachable!()
+            }
+            fn reject(msg: &'static str) -> Self::Error {
+                msg
+            }
+            fn validate(&mut self, _: &Value) -> Check {
+                unreachable!()
+            }
+        }
+        impl Launcher for Launch {
+            type Path = OsString;
+            type Child = MockChild;
+            fn current_exe(&mut self) -> Result<OsString, Self::Error> {
+                self.events.push("exe");
+                require(self.fail != "exe", "exe failed")?;
+                Ok("/path with spaces/publisher".into())
+            }
+            fn spawn(
+                &mut self,
+                program: &str,
+                flags: [&str; 3],
+                exe: OsString,
+                args: &[OsString],
+            ) -> Result<Session<MockChild>, Self::Error> {
+                self.events.push("spawn");
+                assert_eq!(program, "python3");
+                assert_eq!(flags, ["-I", "-B", "-c"]);
+                assert_eq!(exe, "/path with spaces/publisher");
+                self.args = args.to_vec();
+                require(self.fail != "spawn", "spawn failed")?;
+                let mut good = runs();
+                good["operation"] = json!("producer");
+                let replies = self.fail != "bad frame";
+                let rows = if replies {
+                    vec![
+                        json!({"observation":null}).to_string(),
+                        json!({"observation":good}).to_string(),
+                    ]
+                } else {
+                    vec!["{".to_string()]
+                };
+                Ok(Session {
+                    child: MockChild {
+                        closed: Vec::new(),
+                        expect_reply: replies,
+                        success: self.fail.is_empty(),
+                    },
+                    input: Frames::default(),
+                    output: MockLines(rows.into_iter()),
+                })
+            }
+        }
+        #[test]
+        fn execute_preserves_the_isolated_invocation_and_all_original_arguments() {
+            let mut io = Launch::default();
+            let mut args = vec![
+                OsString::from(""),
+                "a b".into(),
+                "--".into(),
+                "x".into(),
+                "x".into(),
+            ];
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStringExt;
+                args.push(OsString::from_vec(vec![0xff]));
+            }
+            assert_eq!(execute(&mut io, &args), Ok(true));
+            assert_eq!(io.args, args);
+            assert_eq!(io.events, ["exe", "spawn"]);
+        }
+        #[test]
+        fn execute_stops_on_executable_or_spawn_failure_without_exchanging() {
+            for (fail, events, error) in [
+                ("exe", vec!["exe"], "exe failed"),
+                ("spawn", vec!["exe", "spawn"], "spawn failed"),
+            ] {
+                let mut io = Launch {
+                    fail,
+                    ..Launch::default()
+                };
+                assert_eq!(execute(&mut io, &[]), Err(error));
+                assert_eq!(io.events, events);
+            }
+        }
+        #[test]
+        fn execute_reaps_after_a_bad_frame_and_only_an_intact_exchange_can_return_false() {
+            for (fail, result) in [("bad frame", Err("decode failed")), ("exit", Ok(false))] {
+                let mut io = Launch {
+                    fail,
+                    ..Launch::default()
+                };
+                assert_eq!(execute(&mut io, &[]), result);
+                assert_eq!(io.events, ["exe", "spawn"]);
+            }
         }
     }
 }
