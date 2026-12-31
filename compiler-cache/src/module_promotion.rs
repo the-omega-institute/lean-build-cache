@@ -15629,6 +15629,293 @@ fn output_baseline<E, I: BaselineSink<E>>(io: &mut I, input: Result<Option<Vec<u
     }
 }
 
+// The companion is reconstructed from the report's own groups. Group
+// membership retains target iteration order, including nonadjacent rows.
+type ReportGroups<'a> = std::collections::BTreeMap<&'a str, Vec<&'a str>>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait CompanionRow<'a>:ManifestValue+Selection<'a>+SplitCleanup {
+    fn target_group(groups:&mut ReportGroups<'a>,shard:&'a str,name:&'a str)
+        ensures final(groups).deep_view()==add_member(old(groups).deep_view(),shard@,name@);
+    fn remaining_entries(it:&Self::Cursor)->(n:usize) ensures n==Self::unread(it).len();
+}
+spec fn fixed_groups<V:ReleaseRow>(targets:ManifestRows<V>,groups:Grouped)->RestoreResult<V,Grouped>
+    decreases targets.len()
+{
+    if targets.len()==0{Ok(groups)}
+    else{match targets[0].1.at("shard"@).as_name(){
+        None=>Err(V::diagnostic("invalid shard"@)),
+        Some(s)=>fixed_groups(targets.drop_first(),add_member(groups,s@,targets[0].0@)),
+    }}
+}
+spec fn companion_groups<'a,V:CompanionRow<'a>>(report:&'a V)->RestoreResult<V,Grouped>{
+    match report.at("targets"@).selected_rows(){
+        None=>Err(V::diagnostic("missing report targets"@)),
+        Some(rows)=>fixed_groups(rows,Map::empty()),
+    }
+}
+spec fn same_physical_row<V:ReleaseRow>(row:&V,expected:&V)->bool{
+    &&& row.at("key"@).equal_json(expected.at("key"@))
+    &&& row.at("asset"@).equal_json(expected.at("asset"@))
+    &&& row.at("artifact_kind"@).equal_json(expected.at("artifact_kind"@))
+    &&& row.at("members"@).equal_json(expected.at("members"@))
+    &&& row.at("fingerprint"@).equal_json(expected.at("fingerprint"@))
+}
+spec fn all_physical_rows<V:ReleaseRow>(shards:&V,left:ManifestRows<V>)->bool decreases left.len(){
+    left.len()==0 || (shards.item(left[0].0@).is_some()
+        && same_physical_row(shards.at(left[0].0@),left[0].1)
+        && all_physical_rows(shards,left.drop_first()))
+}
+spec fn paired_layout<'a,V:CompanionRow<'a>>(shards:&'a V,layout:&'a V)->RestoreResult<V,bool>{
+    match shards.selected_rows(){
+        None=>Err(V::diagnostic("missing report shards"@)),
+        Some(rows)=>match layout.selected_rows(){
+            None=>Err(V::diagnostic("missing report layout"@)),
+            Some(expected)=>Ok(expected.len()==rows.len() && all_physical_rows(shards,expected)),
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait CompanionRow<'a>: ManifestValue + Selection<'a> + SplitCleanup {
+    fn target_group(groups: &mut ReportGroups<'a>, shard: &'a str, name: &'a str);
+    fn remaining_entries(it: &Self::Cursor) -> usize;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    companion_groups(report)==match out {Ok(g)=>Ok(g.deep_view()),Err(e)=>Err(e)},
+))]
+fn fixed_report_groups<'a, V: CompanionRow<'a>>(report: &'a V) -> RestoreResult<V, ReportGroups<'a>> {
+    let mut groups = ReportGroups::new();
+    let Some(mut rows) = report.get_field("targets").selected_entries() else {
+        return Err(V::problem("missing report targets"));
+    };
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        vstd::std_specs::btree::lemma_btree_map_deepview_dom(groups);
+        assert(groups.deep_view().dom()==Set::<PathText>::empty());
+        assert(groups.deep_view()==Map::empty());
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant companion_groups(report)==fixed_groups(V::unread(&rows),groups.deep_view()),
+        decreases V::unread(&rows).len(),
+    ))]
+    loop {
+        #[cfg(verus_keep_ghost)]
+        proof! {reveal_with_fuel(fixed_groups,2);}
+        let Some((name, row)) = V::next_selected(&mut rows) else { return Ok(groups) };
+        let Some(shard) = row.text_field("shard") else { return Err(V::problem("invalid shard")) };
+        V::target_group(&mut groups, shard, name.as_str());
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==paired_layout(shards,layout)))]
+fn same_report_layout<'a, V: CompanionRow<'a>>(
+    shards: &'a V, layout: &'a V,
+) -> RestoreResult<V, bool> {
+    let Some(rows) = shards.selected_entries() else {
+        return Err(V::problem("missing report shards"));
+    };
+    let Some(mut expected) = layout.selected_entries() else {
+        return Err(V::problem("missing report layout"));
+    };
+    if V::remaining_entries(&expected) != V::remaining_entries(&rows) {
+        return Ok(false);
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant paired_layout(shards,layout)==Ok(all_physical_rows(shards,V::unread(&expected))),
+        decreases V::unread(&expected).len(),
+    ))]
+    loop {
+        #[cfg(verus_keep_ghost)]
+        proof! {reveal_with_fuel(all_physical_rows,2);}
+        let Some((group, planned)) = V::next_selected(&mut expected) else { return Ok(true) };
+        if !shards.has_field(group.as_str()) {
+            return Ok(false);
+        }
+        let row = shards.get_field(group.as_str());
+        if !row.same_field(planned, "key") || !row.same_field(planned, "asset")
+            || !row.same_field(planned, "artifact_kind") || !row.same_field(planned, "members")
+            || !row.same_field(planned, "fingerprint")
+        {
+            return Ok(false);
+        }
+    }
+}
+
+struct FixedReport<'a, V> {
+    source: &'a V,
+    compiler: &'a V,
+    kind: &'a str,
+    targets: &'a V,
+    groups: ReportGroups<'a>,
+    mathlib: &'a V,
+    mathlib_version: &'a V,
+    capacity: u64,
+    workers: u64,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait PairReader<V:ReleaseRow>:UnitPlanIo<V>{
+    type Version;
+    spec fn compiled(self,kind:PathText,version:&Self::Version)->(Self,RestoreResult<V,Option<Vec<u8>>>);
+    spec fn companion(self,kind:PathText,tag:PathText)->(Self,RestoreResult<V,Option<Vec<u8>>>);
+    spec fn bound(self,source:&V,compiler:&V,kind:PathText,targets:&V,groups:Grouped,
+        mathlib:&V,version:&V,capacity:u64,workers:u64)->(Self,RestoreResult<V,V>);
+    fn compiler_bytes(&mut self,kind:&str,version:&Self::Version)->(r:RestoreResult<V,Option<Vec<u8>>>)
+        ensures (*final(self),r)==old(self).compiled(kind@,version);
+    fn companion_bytes(&mut self,kind:&str,tag:String)->(r:RestoreResult<V,Option<Vec<u8>>>)
+        ensures (*final(self),r)==old(self).companion(kind@,tag@);
+    fn bind_fixed(&mut self,input:FixedReport<V>)->(r:RestoreResult<V,V>)
+        ensures (*final(self),r)==old(self).bound(input.source,input.compiler,input.kind@,input.targets,
+            input.groups.deep_view(),input.mathlib,input.mathlib_version,input.capacity,input.workers);
+}
+
+spec fn paired_indices<'a,V:CompanionRow<'a>>(compiler:&V,report:&'a V,bound:&'a V)
+    ->RestoreResult<V,Option<V>>{
+    match paired_layout(report.at("shards"@),bound.at("shards"@)){
+        Err(e)=>Err(e),
+        Ok(layout)=>if {
+            &&& report.at("compiler_version"@).equal_json(compiler.at("version"@))
+            &&& report.at("source"@).equal_json(compiler.at("source"@))
+            &&& report.at("mathlib"@).equal_json(compiler.at("mathlib"@))
+            &&& layout
+        }{Ok(Some(*report))}
+        else{Err(V::diagnostic("report publication differs from paired compiler release"@))},
+    }
+}
+
+type PairRead<V,I> = (I,RestoreResult<V,Option<V>>);
+
+spec fn rebound_report<V:for<'a> CompanionRow<'a>,I:PairReader<V>>(io:I,compiler:&V,report:V)
+    ->PairRead<V,I>{
+    match publication_base(&report,"report"){
+        Err(e)=>(io,Err(e)),
+        Ok(())=>match companion_groups(&report){
+            Err(e)=>(io,Err(e)),
+            Ok(groups)=>match io.bound(report.at("source"@),compiler,"report"@,report.at("targets"@),
+                groups,report.at("mathlib"@),report.at("mathlib"@),u64::MAX,1){
+                (a,Err(e))=>(a,Err(e)),
+                (a,Ok(bound))=>(a,paired_indices(compiler,&report,&bound)),
+            }
+        }
+    }
+}
+spec fn companion_read<V:for<'a> CompanionRow<'a>,I:PairReader<V>>(io:I,compiler:&V)
+    ->PairRead<V,I>{
+    match publication_base(compiler,"compiler"){
+        Err(e)=>(io,Err(e)),
+        Ok(())=>match compiler.at("version"@).as_name(){
+            None=>(io,Err(V::diagnostic("invalid version"@))),
+            Some(tag)=>match io.companion("report"@,tag@+"-report"@){
+                (a,Err(e))=>(a,Err(e)),
+                (a,Ok(None))=>(a,Ok(None)),
+                (a,Ok(Some(data)))=>match a.decoded(data@){
+                    (b,Err(e))=>(b,Err(e)),
+                    (b,Ok(report))=>rebound_report(b,compiler,report),
+                }
+            }
+        }
+    }
+}
+spec fn requested_pair<V:for<'a> CompanionRow<'a>,I:PairReader<V>>(io:I,version:&I::Version)
+    ->PairRead<V,I>{
+    match io.compiled("compiler"@,version){
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok(None))=>(a,Ok(None)),
+        (a,Ok(Some(data)))=>match a.decoded(data@){
+            (b,Err(e))=>(b,Err(e)),
+            (b,Ok(compiler))=>companion_read(b,&compiler),
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait PairReader<V: ReleaseRow>: UnitPlanIo<V> {
+    type Version;
+    fn compiler_bytes(&mut self, kind: &str, version: &Self::Version) -> RestoreResult<V, Option<Vec<u8>>>;
+    fn companion_bytes(&mut self, kind: &str, tag: String) -> RestoreResult<V, Option<Vec<u8>>>;
+    fn bind_fixed(&mut self, input: FixedReport<V>) -> RestoreResult<V, V>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(io),r)==rebound_report(*old(io),compiler,report),
+))]
+fn check_report_pair<V: for<'a> CompanionRow<'a>, I: PairReader<V>>(
+    io: &mut I, compiler: &V, report: V,
+) -> RestoreResult<V, Option<V>> {
+    check_publication_base(&report, "report")?;
+    let groups = fixed_report_groups(&report)?;
+    // The planner recovers the immutable layout. No scheduling or
+    // capacity decisions are consumed for these already fixed groups.
+    let bound = io.bind_fixed(FixedReport {
+        source: report.get_field("source"),
+        compiler,
+        kind: "report",
+        targets: report.get_field("targets"),
+        groups,
+        mathlib: report.get_field("mathlib"),
+        mathlib_version: report.get_field("mathlib"),
+        capacity: u64::MAX,
+        workers: 1,
+    })?;
+    let matches = same_report_layout(report.get_field("shards"), bound.get_field("shards"))?;
+    if !paired_publication(
+        report.get_field("compiler_version").matches_list(compiler.get_field("version")),
+        report.same_field(compiler, "source"),
+        report.same_field(compiler, "mathlib"),
+        matches,
+    ) {
+        return Err(V::problem("report publication differs from paired compiler release"));
+    }
+    Ok(Some(report))
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(io),r)==companion_read(*old(io),compiler),
+))]
+fn lookup_companion<V: for<'a> CompanionRow<'a>, I: PairReader<V>>(
+    io: &mut I, compiler: &V,
+) -> RestoreResult<V, Option<V>> {
+    check_publication_base(compiler, "compiler")?;
+    let Some(version) = compiler.text_field("version") else { return Err(V::problem("invalid version")) };
+    let mut tag = version.to_string();
+    tag.push_str("-report");
+    let Some(bytes) = io.companion_bytes("report", tag)? else { return Ok(None) };
+    let report = io.decode(&bytes)?;
+    check_report_pair(io, compiler, report)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(io),r)==requested_pair(*old(io),version),
+))]
+fn load_report_pair<V: for<'a> CompanionRow<'a>, I: PairReader<V>>(
+    io: &mut I, version: &I::Version,
+) -> RestoreResult<V, Option<V>> {
+    let Some(bytes) = io.compiler_bytes("compiler", version)? else { return Ok(None) };
+    let compiler = io.decode(&bytes)?;
+    lookup_companion(io, &compiler)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(code=>ensures
+    match result {
+        Ok(Some(v))=>code==0 && final(streams).lines()==old(streams).lines().push(Ok(v)),
+        Ok(None)=>code==2 && final(streams).lines()==old(streams).lines(),
+        Err(e)=>code==1 && final(streams).lines()==old(streams).lines().push(Err(e)),
+    },
+))]
+fn report_pair_line<V, E, C: ArchiveConsole<V, E>>(streams: &mut C, result: Result<Option<V>, E>) -> u8 {
+    match result {
+        Ok(None) => 2,
+        Ok(Some(report)) => archive_line(streams, Ok(report)),
+        Err(e) => archive_line(streams, Err(e)),
+    }
+}
+
 // Both kinds pass through this reader. It does not perform a compiler
 // checkout check or reinterpret the caller's source_only flag.
 struct PartialPlan<'a> {
@@ -17874,69 +18161,317 @@ pub mod runtime {
         Ok(Some((bytes, release)))
     }
 
-    fn report_companion(compiler: &Value) -> Result<Option<Value>> {
-        validate_base(compiler, "compiler")?;
-        let tag = format!("{}-report", field(compiler, "version")?);
-        let Some(bytes) = baseline(&["report".into(), tag.into()])? else {
-            return Ok(None);
-        };
-        let report: Value = serde_json::from_slice(&bytes)?;
-        validate_base(&report, "report")?;
-        // Recover the immutable physical layout from the same planner as the writer.
-        // The group map is fixed, so no scheduling or capacity decisions are consumed.
-        let mut groups = BTreeMap::<&str, Vec<&str>>::new();
-        for (name, row) in report["targets"]
-            .as_object()
-            .ok_or("missing report targets")?
-        {
-            groups.entry(field(row, "shard")?).or_default().push(name);
+    impl<'a> CompanionRow<'a> for Value {
+        // verus-boundary 997faf9ac4d67021064be6376fb3785430b4db424521404b86e869b45a1ff968 Append the borrowed target to its supplied BTreeMap group in call order.
+        fn target_group(groups: &mut ReportGroups<'a>, shard: &'a str, name: &'a str) {
+            groups.entry(shard).or_default().push(name);
         }
-        let bound = crate::shard_plan::runtime::bind_report(json!({
-            "source":report["source"],"compiler_index":compiler,"kind":"report",
-            "targets":report["targets"],"groups":groups,"mathlib":report["mathlib"],
-            "mathlib_version":report["mathlib"],"capacity":u64::MAX,"workers":1
-        }))?;
-        let rows = report["shards"]
-            .as_object()
-            .ok_or("missing report shards")?;
-        let layout = bound["shards"].as_object().ok_or("missing report layout")?;
-        let matches = layout.len() == rows.len()
-            && layout.iter().all(|(group, expected)| {
-                rows.get(group).is_some_and(|row| {
-                    ["key", "asset", "artifact_kind", "members", "fingerprint"]
-                        .iter()
-                        .all(|k| row[*k] == expected[*k])
-                })
-            });
-        if !paired_publication(
-            report["compiler_version"] == compiler["version"],
-            report["source"] == compiler["source"],
-            report["mathlib"] == compiler["mathlib"],
-            matches,
-        ) {
-            return Err("report publication differs from paired compiler release".into());
+        // verus-boundary 0d4687fb1406bbf0cc3f60e5635962beb917e21e328606d04f050040479b997e Return the exact remaining native map iterator length.
+        fn remaining_entries(it: &Self::Cursor) -> usize {
+            it.len()
         }
-        Ok(Some(report))
     }
 
+    impl PairReader<Value> for UnitReceipts {
+        type Version = OsString;
+
+        // verus-boundary 94800afad8dbb66ac38b3ea24262409f40fe5208d7adb71e11fc1b27dab06935 Pass the supplied kind and unchanged OS version to the baseline reader.
+        fn compiler_bytes(&mut self, kind: &str, version: &OsString) -> Result<Option<Vec<u8>>> {
+            baseline(&[kind.into(), version.clone()])
+        }
+        // verus-boundary 1610d904d9c73d7997e5718225678481e8a1393856bd389ab66c9a055b15393f Pass the supplied kind and computed report tag to the baseline reader.
+        fn companion_bytes(&mut self, kind: &str, tag: String) -> Result<Option<Vec<u8>>> {
+            baseline(&[kind.into(), tag.into()])
+        }
+        // verus-boundary 38e7438e1f022f12ecf8ed1f9b86df13d2715f0ae20d55db87475a780e5f0221 Encode the supplied fixed groups and arguments as the original JSON and call the existing bind_report planner.
+        fn bind_fixed(&mut self, input: FixedReport<Value>) -> Result<Value> {
+            crate::shard_plan::runtime::bind_report(json!({
+                "source":input.source, "compiler_index":input.compiler, "kind":input.kind,
+                "targets":input.targets, "groups":input.groups, "mathlib":input.mathlib,
+                "mathlib_version":input.mathlib_version, "capacity":input.capacity, "workers":input.workers
+            }))
+        }
+    }
+
+    // verus-boundary acf3a09319d8c073e79ce5ee436f8aa60b6d8b4484a3c469f608b568ee6a246c Forward the compiler JSON to lookup_companion using the publication reader.
+    fn report_companion(compiler: &Value) -> Result<Option<Value>> {
+        lookup_companion(&mut UnitReceipts, compiler)
+    }
+
+    struct ReportPairStreams;
+
+    impl ArchiveConsole<Value, Box<dyn Error>> for ReportPairStreams {
+        // verus-boundary 93b070b3522a5f184e293d97d356dcce3b792beb8bdfc78454cebdbbdf30b120 Use the native JSON line printer for the supplied report.
+        fn stdout(&mut self, value: Value) {
+            ArchiveStreams.stdout(value);
+        }
+        // verus-boundary 3dd865ee4d356bf2c1e6fd847514e281516af26b284236d358611f7fd74dfb61 Print the published report companion prefix and original error as a stderr line.
+        fn stderr(&mut self, error: Box<dyn Error>) {
+            eprintln!("published report companion: {error}");
+        }
+    }
+
+    // verus-boundary 740288e86739b7acd22a2a4e149ba8b527cd055940f1ae61ba72d3ceb89641b4 Bind the raw OS version and report console to load_report_pair and report_pair_line and convert the returned status to ExitCode.
     pub fn read_report_pair(version: &OsString) -> ExitCode {
-        let read = || -> Result<Option<Value>> {
-            let Some(bytes) = baseline(&["compiler".into(), version.clone()])? else {
-                return Ok(None);
-            };
-            report_companion(&serde_json::from_slice(&bytes)?)
-        };
-        match read() {
-            Ok(Some(report)) => {
-                println!("{report}");
-                ExitCode::SUCCESS
-            }
-            Ok(None) => ExitCode::from(2),
-            Err(error) => {
-                eprintln!("published report companion: {error}");
-                ExitCode::FAILURE
+        ExitCode::from(report_pair_line(
+            &mut ReportPairStreams,
+            load_report_pair(&mut UnitReceipts, version),
+        ))
+    }
+
+    #[cfg(test)]
+    struct PairProbe {
+        trace: ArchiveProbe,
+        compiler: Option<Vec<u8>>,
+        report: Option<Vec<u8>>,
+        layout: Value,
+        version: OsString,
+    }
+    #[cfg(test)]
+    impl PairProbe {
+        fn inputs() -> (Value, Value) {
+            let source = "a".repeat(40);
+            let version = format!("lean-modules-{source}");
+            let compiler = json!({"schema":"lean-module-shards-v1","version":version,"source":source,"mathlib":"M","targets":{},"shards":{}});
+            let report = json!({"schema":"lean-module-shards-v1","kind":"report","version":format!("{version}-report"),
+            "source":source,"mathlib":"M","compiler_version":version,
+            "targets":{"A":{"shard":"x"},"B":{"shard":"y"},"Ω":{"shard":"x"}},
+            "shards":{"x":{"key":"k","asset":"a","artifact_kind":"report","members":["A","Ω"],"fingerprint":"f"},"y":{}}});
+            (compiler, report)
+        }
+        fn new() -> Self {
+            use std::os::unix::ffi::OsStringExt;
+            let (c, r) = Self::inputs();
+            Self {
+                trace: ArchiveProbe::default(),
+                compiler: Some(c.to_string().into_bytes()),
+                report: Some(r.to_string().into_bytes()),
+                layout: json!({"shards":r["shards"]}),
+                version: OsString::from_vec(vec![0xff, b'x']),
             }
         }
+        fn run(&mut self) -> Result<Option<Value>> {
+            let version = self.version.clone();
+            load_report_pair(self, &version)
+        }
+    }
+    #[cfg(test)]
+    impl UnitPlanIo<Value> for PairProbe {
+        type Path = std::ffi::OsStr;
+        fn read(&mut self, _: &Self::Path) -> Result<Vec<u8>> {
+            panic!()
+        }
+        fn decode(&mut self, bytes: &[u8]) -> Result<Value> {
+            self.trace
+                .hit(if self.trace.calls.last() == Some(&"compiler") {
+                    "decode compiler"
+                } else {
+                    "decode report"
+                })?;
+            UnitReceipts.decode(bytes)
+        }
+        fn check_source(&mut self, _: &str) -> Result<()> {
+            panic!()
+        }
+        fn list(&mut self, _: &str) -> Result<Value> {
+            panic!()
+        }
+    }
+    #[cfg(test)]
+    impl PairReader<Value> for PairProbe {
+        type Version = OsString;
+        fn compiler_bytes(&mut self, kind: &str, version: &OsString) -> Result<Option<Vec<u8>>> {
+            assert_eq!(kind, "compiler");
+            assert_eq!(version, &self.version);
+            self.trace.hit("compiler")?;
+            Ok(self.compiler.take())
+        }
+        fn companion_bytes(&mut self, kind: &str, tag: String) -> Result<Option<Vec<u8>>> {
+            assert_eq!(kind, "report");
+            assert_eq!(tag, format!("lean-modules-{}-report", "a".repeat(40)));
+            self.trace.hit("report")?;
+            Ok(self.report.take())
+        }
+        fn bind_fixed(&mut self, input: FixedReport<Value>) -> Result<Value> {
+            self.trace.hit("bind")?;
+            let (c, r) = Self::inputs();
+            assert_eq!(input.source, &r["source"]);
+            assert_eq!(input.compiler["version"], c["version"]);
+            assert_eq!(input.compiler["targets"], c["targets"]);
+            assert_eq!(input.kind, "report");
+            assert_eq!(input.targets, &r["targets"]);
+            assert_eq!(
+                input.groups,
+                BTreeMap::from([("x", vec!["A", "Ω"]), ("y", vec!["B"])])
+            );
+            assert_eq!(input.mathlib, &r["mathlib"]);
+            assert_eq!(input.mathlib_version, &r["mathlib"]);
+            assert_eq!((input.capacity, input.workers), (u64::MAX, 1));
+            Ok(self.layout.clone())
+        }
+    }
+    #[test]
+    fn worker_archive_pair_fixed_groups_and_first_error() -> Result<()> {
+        let steps = [
+            "compiler",
+            "decode compiler",
+            "report",
+            "decode report",
+            "bind",
+        ];
+        let mut io = PairProbe::new();
+        assert_eq!(io.run()?, Some(PairProbe::inputs().1));
+        assert_eq!(io.trace.calls, steps);
+        for (i, step) in steps.iter().enumerate() {
+            let mut io = PairProbe::new();
+            io.trace.fail = Some(step);
+            assert_eq!(io.run().unwrap_err().to_string(), *step);
+            assert_eq!(io.trace.calls, steps[..=i]);
+        }
+        let (c, mut r) = PairProbe::inputs();
+        let mut io = PairProbe::new();
+        io.trace.fail = Some("report");
+        assert_eq!(
+            lookup_companion(&mut io, &Value::Null)
+                .unwrap_err()
+                .to_string(),
+            "invalid version"
+        );
+        assert_eq!(
+            lookup_companion(&mut io, &json!({}))
+                .unwrap_err()
+                .to_string(),
+            "invalid source"
+        );
+        assert!(io.trace.calls.is_empty());
+        r["targets"]["B"]["shard"] = Value::Null;
+        for (v, reason) in [
+            (Value::Null, "missing report targets"),
+            (json!({}), "invalid source"),
+            (r, "invalid shard"),
+        ] {
+            let mut io = PairProbe::new();
+            io.report = Some(serde_json::to_vec(&v)?);
+            io.trace.fail = Some("bind");
+            assert_eq!(
+                lookup_companion(&mut io, &c).unwrap_err().to_string(),
+                reason
+            );
+            assert_eq!(io.trace.calls, ["report", "decode report"]);
+        }
+        Ok(())
+    }
+    #[test]
+    fn worker_archive_pair_shard_names_fields_and_null() -> Result<()> {
+        let (c, r) = PairProbe::inputs();
+        let shards = &r["shards"];
+        assert!(same_report_layout(&json!({}), &json!({}))?);
+        assert_eq!(
+            same_report_layout(&Value::Null, &Value::Null)
+                .unwrap_err()
+                .to_string(),
+            "missing report shards"
+        );
+        assert_eq!(
+            same_report_layout(shards, &Value::Null)
+                .unwrap_err()
+                .to_string(),
+            "missing report layout"
+        );
+        let mut v = shards.clone();
+        v["y"] = json!({"asset":null,"extra":1});
+        assert!(same_report_layout(shards, &v)?);
+        v["x"]["members"] = json!(["Ω", "A"]);
+        assert!(!same_report_layout(shards, &v)?);
+        let mut extra = shards.clone();
+        extra["z"] = Value::Null;
+        assert!(!same_report_layout(&extra, shards)?);
+        assert!(!same_report_layout(
+            shards,
+            &json!({"x":shards["x"],"z":{}})
+        )?);
+        for field in ["key", "asset", "artifact_kind", "members", "fingerprint"] {
+            let mut io = PairProbe::new();
+            io.layout["shards"]["x"][field] = Value::Null;
+            assert_eq!(
+                check_report_pair(&mut io, &c, r.clone())
+                    .unwrap_err()
+                    .to_string(),
+                "report publication differs from paired compiler release"
+            );
+            assert_eq!(io.trace.calls, ["bind"]);
+        }
+        Ok(())
+    }
+    #[test]
+    fn worker_archive_pair_identity_and_planner_priority() -> Result<()> {
+        let (c, mut r) = PairProbe::inputs();
+        let mut io = PairProbe::new();
+        io.layout = Value::Null;
+        r["compiler_version"] = Value::Null;
+        assert_eq!(
+            check_report_pair(&mut io, &c, r.clone())
+                .unwrap_err()
+                .to_string(),
+            "missing report layout"
+        );
+        let mut io = PairProbe::new();
+        assert_eq!(
+            check_report_pair(&mut io, &c, r).unwrap_err().to_string(),
+            "report publication differs from paired compiler release"
+        );
+        let (_, r) = PairProbe::inputs();
+        let mut io = PairProbe::new();
+        let mut changed = c.clone();
+        changed["source"] = json!("b".repeat(40));
+        changed["mathlib"] = json!(0);
+        assert_eq!(
+            lookup_companion(&mut io, &changed).unwrap_err().to_string(),
+            "invalid publication base"
+        );
+        assert!(io.trace.calls.is_empty());
+        for field in ["source", "mathlib"] {
+            let mut changed = c.clone();
+            changed[field] = json!(7);
+            let mut probe = PairProbe::new();
+            probe.layout = json!({"shards":r["shards"]});
+            assert_eq!(
+                check_report_pair(&mut probe, &changed, r.clone())
+                    .unwrap_err()
+                    .to_string(),
+                "report publication differs from paired compiler release"
+            );
+        }
+        Ok(())
+    }
+    #[test]
+    fn worker_archive_pair_two_misses_and_status() {
+        let mut lines = ArchiveLines::default();
+        for compiler in [true, false] {
+            let mut io = PairProbe::new();
+            if compiler {
+                io.compiler = None
+            } else {
+                io.report = None
+            }
+            assert_eq!(report_pair_line(&mut lines, io.run()), 2);
+            assert!(lines.0.is_empty());
+            assert_eq!(io.trace.calls.len(), if compiler { 1 } else { 3 });
+        }
+        let mut io = PairProbe::new();
+        assert_eq!(report_pair_line(&mut lines, io.run()), 0);
+        assert_eq!(lines.0, [Ok(PairProbe::inputs().1)]);
+        let mut io = PairProbe::new();
+        io.report = Some(b"[".to_vec());
+        let e = serde_json::from_slice::<Value>(b"[")
+            .unwrap_err()
+            .to_string();
+        assert_eq!(report_pair_line(&mut lines, io.run()), 1);
+        assert_eq!(lines.0, [Ok(PairProbe::inputs().1), Err(e)]);
+        assert_eq!(
+            io.trace.calls,
+            ["compiler", "decode compiler", "report", "decode report"]
+        );
     }
 
     fn seed_environment(index: &Value, release: &Value, environment: &Value) -> Result<bool> {
