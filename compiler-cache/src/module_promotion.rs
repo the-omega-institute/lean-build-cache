@@ -25230,6 +25230,11 @@ pub mod runtime {
         }
     }
 
+    // verus-boundary e50bc637140f2595787f962cb09091087e5f0be947159f1742bbec78e91a5b3c Borrow the number of exact selections from the same pre-install selector, without fetching any archive or admitting a seed.
+    pub(crate) fn exact_count(index: &Value, checkout: &Value) -> Result<usize> {
+        Ok(pick_checkout_targets(index, checkout, false, false)?.exact.len())
+    }
+
     // Both readers use the original published key, physical shard and
     // installation checks. Exact compiler recovery never requests Lake seeds.
     // verus-boundary 3508d0b3edd56db70ebfd295c3171c99748ae4a0967370a01a82e6310e923fce Bind the existing publication and report installers to recover_checkout.

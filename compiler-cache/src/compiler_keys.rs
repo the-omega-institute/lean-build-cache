@@ -1042,6 +1042,31 @@ pub mod runtime {
         true
     }
 
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>
+        requires observe.requires(()),
+        ensures
+            if !git_root(true,ps@) { out==Ok::<(),&str>(()) }
+            else { (out==Ok::<(),&str>(()) && observe.ensures((),true)) ||
+                (out==Err::<(),&str>("incomplete Git package checkout") && observe.ensures((),false)) },
+    ))]
+    fn require_git_checkout<V: KeyData, F: FnOnce() -> bool>(
+        ps: &[V], observe: F,
+    ) -> std::result::Result<(), &'static str> {
+        if needs_git_lock(true, ps) && !observe() {
+            return Err("incomplete Git package checkout");
+        }
+        Ok(())
+    }
+
+    #[cfg(not(verus_keep_ghost))]
+    // verus-boundary 37227c80eb2eb85d68a53eac14a76a2d0f32d9be45221ec07fbeda859204bcb5 Read the live lock, using its own package array for both partition selection and the physical checkout observer.
+    pub(crate) fn verify_git_checkout() -> Result<()> {
+        let lock: Value = serde_json::from_slice(&fs::read("lake-manifest.json")?)?;
+        let rows = lock.lake_rows("packages")?;
+        require_git_checkout(rows, || crate::compiler_alias::runtime::ready(&lock, rows))?;
+        Ok(())
+    }
+
     #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
         out==git_digest(manifest,ps@,executable,config),
     ))]
@@ -4370,9 +4395,17 @@ pub mod runtime {
     }
 
     #[cfg(not(verus_keep_ghost))]
-    // verus-boundary abc74aa7418fd385e98021ff6b3be9604b612c38ff93c567cadf16452cb579b8 Forward the supplied native roots to keyed_targets in non-planning mode and drop only the auxiliary directory.
+    // verus-boundary bbadb6f0a98cab292ba7ccb3e6eab86e585a0f4dc9a4d4e2fb502bb0169f1906 Forward the supplied native roots to keyed_targets in non-planning mode and drop only the auxiliary directory.
     pub(crate) fn targets(args: &[OsString]) -> Result<Value> {
-        keyed_targets(args, false, &mut Native).map(|(data, _)| data)
+        keyed_targets(args, false, &mut KeyReader(None)).map(|(data, _)| data)
+    }
+
+    #[cfg(not(verus_keep_ghost))]
+    // verus-boundary 0d3aa538acef0f4df7a0d9bde3dcfa1f9cb8b3863aaf45b73a17bd59ba6173a6 Supply the checked root spelling to the ordinary key pipeline. A missing historical observation is not a reason to change the original selection.
+    pub(crate) fn replay_targets(args: &[OsString], source: &str) -> Option<Value> {
+        let pair = crate::compiler_alias::runtime::inputs(source)?;
+        let mut reader = KeyReader(Some(pair));
+        keyed_targets(args, false, &mut reader).ok().map(|(data, _)| data)
     }
 
     #[cfg(verus_keep_ghost)]
@@ -5089,12 +5122,24 @@ pub mod runtime {
     #[cfg(not(verus_keep_ghost))]
     struct Native;
     #[cfg(not(verus_keep_ghost))]
-    impl KeySource<Value> for Native {
+    struct KeyReader(Option<(Value, Value)>);
+
+    #[cfg(not(verus_keep_ghost))]
+    impl KeySource<Value> for KeyReader {
         type Arg = OsString;
         type Path = std::path::PathBuf;
-        // verus-boundary f59aa4b4e914e205065bf30e347b85659a347b0379031cb4d0ea2427fdd16b18 Forward the existing environment observation for this checkout.
+        // verus-boundary 3c092c1e122e55b2c7d0197589556e2758480095906eb32dc5d4c3ace3dcd914 Read the actual local toolchain, OS and processor. For a complete-lock partition, reuse git_partition and environment_partitions on the checked equivalent inputs.
         fn environment(&mut self) -> KeyResult<Value, Env> {
-            current_environment()
+            let mut env = current_environment()?;
+            if let Some((config, manifest)) = &self.0 {
+                let rows = manifest.lake_rows("packages")?;
+                if let Some(pin) = git_partition(true, manifest, rows, || Ok((false, config.clone())))? {
+                    let os = std::env::consts::OS;
+                    let system = if os == "macos" { "darwin" } else { os };
+                    env.1 = crate::environment_partitions(&pin, system, std::env::consts::ARCH);
+                }
+            }
+            Ok(env)
         }
         // verus-boundary ac69b52020604c49bf8c69ea0188fb912b06eeec7dcfac3f554b1b516ac09395 Pass the original arguments and planning flag through to source_graph::graph_for.
         fn graph_for(
@@ -5104,12 +5149,19 @@ pub mod runtime {
         ) -> KeyResult<Value, (Value, Self::Path)> {
             crate::source_graph::runtime::graph_for(args, planning)
         }
-        // verus-boundary b435de74a8b8ce28d5bca06dda3a6a45611a31a3d36bd449d33f081bfd4d5b8d Forward a single host package load for the supplied owner and interface directory.
+        // verus-boundary b4f7c8183b88366a2161625ea9c68493c5cd9cda29cd2a4fc91778560326ccd3 Bind only the root owner to its checked TOML and manifest. Load all other packages and certification observations from this checkout.
         fn load(
             &mut self,
             owner: &str,
             interface: &Self::Path,
         ) -> KeyResult<Value, Package<Value>> {
+            if let Some((config, manifest)) = &self.0 {
+                if package_directory(owner, interface.to_str()) == Ok(".")
+                    && known_package(true, config["name"].as_str(), owner)
+                {
+                    return package_from_lock(config.clone(), manifest.clone(), &mut Native);
+                }
+            }
             Package::load(owner, interface)
         }
         // verus-boundary 01e862429b717e026c267cdbe57edacb8a13fbe9526f5774594b02d47e07548a Forward the supplied source path to the registered file_sha observer.
@@ -5268,9 +5320,9 @@ pub mod runtime {
     }
 
     #[cfg(not(verus_keep_ghost))]
-    // verus-boundary 6bc5eaf573e39663ffbe74e3dbec5077289c5e9a3ce541518d603e4305dfe3ac Supply the original empty native arguments, planning mode and checkout observers to keyed_targets.
+    // verus-boundary 90f66f5cd34076fd656857dbbca0537265cc70569986f5970b64e5532cc9fc06 Supply the original empty native arguments, planning mode and checkout observers to keyed_targets.
     pub(crate) fn checkout_targets() -> Result<(Value, std::path::PathBuf)> {
-        keyed_targets(&[], true, &mut Native)
+        keyed_targets(&[], true, &mut KeyReader(None))
     }
 
     #[cfg(verus_keep_ghost)]

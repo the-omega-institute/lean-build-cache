@@ -24,7 +24,7 @@ fn visible(total: usize, limit: usize) -> usize {
 
 // The manifest adapter supplies the original strip_prefix / split_once /
 // split projections. A fourth component suffices to reject a longer stem.
-struct Version<'a> {
+pub(crate) struct Version<'a> {
     prefixed: bool,
     components: [&'a [u8]; 3],
     extra: bool,
@@ -40,7 +40,7 @@ spec fn component(bytes: Seq<u8>, tag: bool) -> bool {
     )
 }
 
-spec fn release(v: &Version) -> bool {
+pub(crate) closed spec fn release(v: &Version) -> bool {
     v.prefixed && (match v.tag { Some(t) => component(t@,true), None => true })
     && !v.extra
     && forall|j:int| 0 <= j < 3 ==> component((#[trigger] v.components@[j])@,false)
@@ -82,7 +82,7 @@ fn version_component(bytes: &[u8], tag: bool) -> bool {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok == release(v)))]
-fn version(v: &Version) -> bool {
+pub(crate) fn version(v: &Version) -> bool {
     if !v.prefixed {
         return false;
     }
@@ -1150,8 +1150,8 @@ pub mod runtime {
 
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-    // verus-boundary 824c631839f6c93523f420425a43c278bf6bb184af48d0f05ee8a0b8ccd26b0b Split the input at its v prefix, first hyphen and dots, reporting any fourth part. version checks the observed bytes and arity.
-    fn version_fields(input: &str) -> Version<'_> {
+    // verus-boundary ae9beedf87a9053d6491781b02c5f5c525c93fb87776b63be9b5a169d716c78b Split the input at its v prefix, first hyphen and dots, reporting any fourth part. version checks the observed bytes and arity.
+    pub(crate) fn version_fields(input: &str) -> Version<'_> {
         let v = input.strip_prefix('v');
         let data = v.unwrap_or_default();
         let (stem, tag) = data

@@ -3060,6 +3060,35 @@
       }
     },
     {
+      "path": "compiler-cache/src/compiler_alias.rs",
+      "owner": "compiler-cache",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/compiler_keys.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/module_shard.rs"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:compiler-cache-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "compiler-cache/src/bin/trureturing-compiler-publication.rs",
+            "operation": "verify.compiler-cache-publication"
+          }
+        ]
+      }
+    },
+    {
       "path": "compiler-cache/src/compiler_keys.rs",
       "owner": "compiler-cache",
       "surface": "product",
