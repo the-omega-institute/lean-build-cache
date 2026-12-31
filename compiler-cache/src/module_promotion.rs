@@ -15572,6 +15572,63 @@ fn discover_publication<V: DiscoveryText + for<'b> GitLines<'b>, I: DiscoveryIo<
     search_branch::<V, I>(io, &work, &endpoint, branch, tags, report)
 }
 
+// The published lookup supplies both objects. Readers take its exact
+// bytes even when the release is null or the data is empty.
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    r==match published {
+        Err(e)=>Err(e),
+        Ok(None)=>Ok(None),
+        Ok(Some((bytes,_)))=>Ok(Some(bytes)),
+    },
+))]
+fn baseline_bytes<V, E>(published: Result<Option<(Vec<u8>, V)>, E>) -> Result<Option<Vec<u8>>, E> {
+    match published? {
+        Some((bytes, _)) => Ok(Some(bytes)),
+        None => Ok(None),
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait BaselineSink<E>:ReceiptSink<E> {
+    spec fn diagnosed(self,prefix:Seq<char>,e:E)->Self;
+    fn diagnostic(&mut self,prefix:&str,e:E)
+        ensures *final(self)==old(self).diagnosed(prefix@,e);
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait BaselineSink<E>: ReceiptSink<E> {
+    fn diagnostic(&mut self, prefix: &str, e: E);
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(code=>ensures
+    (*final(io),code)==match input {
+        Ok(None)=>(*old(io),2u8),
+        Err(e)=>(old(io).diagnosed("published index: "@,e),1u8),
+        Ok(Some(data))=>match old(io).written(data@){
+            (a,Ok(()))=>(a,0u8),
+            (a,Err(e))=>(a.diagnosed("published index output: "@,e),1u8),
+        },
+    },
+))]
+fn output_baseline<E, I: BaselineSink<E>>(io: &mut I, input: Result<Option<Vec<u8>>, E>) -> u8 {
+    match input {
+        Ok(Some(data)) => match io.write(&data) {
+            Ok(()) => 0,
+            Err(e) => {
+                io.diagnostic("published index output: ", e);
+                1
+            }
+        },
+        Ok(None) => 2,
+        Err(e) => {
+            io.diagnostic("published index: ", e);
+            1
+        }
+    }
+}
+
 // Both kinds pass through this reader. It does not perform a compiler
 // checkout check or reinterpret the caller's source_only flag.
 struct PartialPlan<'a> {
@@ -17777,8 +17834,9 @@ pub mod runtime {
         Ok(())
     }
 
+    // verus-boundary 46464e2ba40e34bfcca904c37ca0e195e989344649c18722c7ec21238ded368d Forward the unchanged native arguments to published_baseline and project its result with baseline_bytes.
     pub(crate) fn baseline(args: &[OsString]) -> Result<Option<Vec<u8>>> {
-        Ok(published_baseline(args)?.map(|(bytes, _)| bytes))
+        baseline_bytes(published_baseline(args))
     }
 
     fn published_baseline(args: &[OsString]) -> Result<Option<(Vec<u8>, Value)>> {
@@ -19221,22 +19279,80 @@ pub mod runtime {
         }
     }
 
+    impl BaselineSink<Box<dyn Error>> for ArchiveStreams {
+        // verus-boundary 355aeae39594b70cf21163002ee0f90767fa80eb4e47b7ed03f5f887c42396ae Print the selected diagnostic prefix and error with the original stderr newline.
+        fn diagnostic(&mut self, prefix: &str, e: Box<dyn Error>) {
+            eprintln!("{prefix}{e}");
+        }
+    }
+
+    // verus-boundary 2622d9ab2661c12f05fc042df845bc17140be6d97246fd96db89b8097c6df3bc Supply baseline and the original locked stream adapter to output_baseline and convert its status to ExitCode.
     pub fn read_baseline(args: &[OsString]) -> ExitCode {
-        use std::io::Write;
-        match baseline(args) {
-            Ok(Some(data)) => match std::io::stdout().lock().write_all(&data) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(e) => {
-                    eprintln!("published index output: {e}");
-                    ExitCode::FAILURE
+        ExitCode::from(output_baseline(&mut ArchiveStreams, baseline(args)))
+    }
+
+    #[test]
+    fn worker_archive_baseline_bytes_and_missing() {
+        let read = baseline_bytes::<Value, &str>;
+        assert_eq!(read(Err("first")), Err("first"));
+        assert_eq!(read(Ok(None)), Ok(None));
+        for (bytes, row) in [
+            (vec![], Value::Null),
+            (vec![0, 255, 13, 10], json!({"assets":[]})),
+            (b" { }".to_vec(), json!(false)),
+        ] {
+            assert_eq!(read(Ok(Some((bytes.clone(), row)))), Ok(Some(bytes)));
+        }
+    }
+    #[test]
+    fn worker_archive_baseline_raw_output_and_diagnostics() {
+        #[derive(Default)]
+        struct Sink {
+            writes: Vec<Vec<u8>>,
+            errors: Vec<String>,
+            prefix: Vec<u8>,
+            broken: bool,
+        }
+        impl ReceiptSink<&'static str> for Sink {
+            fn write(&mut self, bytes: &[u8]) -> ::std::result::Result<(), &'static str> {
+                self.writes.push(bytes.to_vec());
+                if self.broken {
+                    self.prefix.extend(bytes.iter().take(2));
+                    return Err("pipe");
                 }
-            },
-            Ok(None) => ExitCode::from(2),
-            Err(e) => {
-                eprintln!("published index: {e}");
-                ExitCode::FAILURE
+                Ok(())
+            }
+            fn error(&mut self, _: &'static str) {
+                panic!("missing diagnostic prefix")
             }
         }
+        impl BaselineSink<&'static str> for Sink {
+            fn diagnostic(&mut self, prefix: &str, e: &'static str) {
+                self.errors.push(format!("{prefix}{e}\n"))
+            }
+        }
+        let mut sink = Sink::default();
+        assert_eq!(output_baseline(&mut sink, Ok(None)), 2);
+        assert!(sink.writes.is_empty() && sink.errors.is_empty());
+        assert_eq!(output_baseline(&mut sink, Err("invalid version")), 1);
+        assert_eq!(sink.errors, ["published index: invalid version\n"]);
+        assert!(sink.writes.is_empty());
+        let data = vec![0, 255, 32, 10];
+        assert_eq!(output_baseline(&mut sink, Ok(Some(vec![]))), 0);
+        assert_eq!(output_baseline(&mut sink, Ok(Some(data.clone()))), 0);
+        assert_eq!(sink.writes, [vec![], data.clone()]);
+        assert_eq!(sink.errors.len(), 1);
+        sink.broken = true;
+        assert_eq!(output_baseline(&mut sink, Ok(Some(data.clone()))), 1);
+        assert_eq!(sink.writes, [vec![], data.clone(), data.clone()]);
+        assert_eq!(sink.prefix, data[..2]);
+        assert_eq!(
+            sink.errors,
+            [
+                "published index: invalid version\n",
+                "published index output: pipe\n"
+            ]
+        );
     }
 
     impl ReportAncestry<Value> for UnitReceipts {
