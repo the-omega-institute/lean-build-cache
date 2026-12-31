@@ -1175,9 +1175,11 @@ pub(crate) mod runtime {
     }
     impl Inputs<Value> for Native {
         type Interface = PathBuf;
-        // verus-boundary 9276ef9262e4fbc8ef48db4d9f89dff1c2235590aa8077a14d41b40948863cd7 Forward both the target document and the checkout interface path unchanged.
+        // verus-boundary d704b9e36ef21487dd2d8c1c08ce7fae72c4245f09ca81eec8bcf9bec6f96ae3 Forward the target document and checkout path, attaching only this call's graph diagnostic to a native failure.
         fn targets(&mut self) -> Result<(Value, PathBuf)> {
-            crate::compiler_keys::runtime::checkout_targets()
+            let mut diagnostic = None;
+            let result = crate::compiler_keys::runtime::checkout_targets_with_diagnostic(&mut diagnostic);
+            crate::graph_summary::runtime::attach(result, diagnostic)
         }
         // verus-boundary 8b357dbef0b4335bb6c0c2a70c2b0a4063c6092d1f8f1a65fe2a8deb189828e3 Send the single requested kind to the existing baseline reader as an OS string.
         fn base(&mut self, kind: &str) -> Result<Option<Vec<u8>>> {
@@ -1398,26 +1400,27 @@ pub(crate) mod runtime {
         compiler_job(None)
     }
 
-    // verus-boundary 9dbcff95ee6c0830d477f66024f388bdce095c56475b3a1e09dc559aa79c748d Write the original checkout JSON or diagnostic and exit status for this CLI call.
+    // verus-boundary 900afe84d33a22b72e8d0c8d626134229307adf6abcd6742a733ff03d6538eef Bind the original checkout streams to the verified exit decision and append only propagated graph evidence.
     fn compiler_job(missed: Option<String>) -> ExitCode {
-        match checkout(missed) {
-            Ok(result) => {
-                println!("{result}");
-                ExitCode::SUCCESS
-            }
-            Err(e) => {
-                eprintln!("compiler checkout: {e}");
-                ExitCode::FAILURE
-            }
-        }
+        ExitCode::from(crate::compiler_workers::finish(
+            checkout(missed),
+            |result| println!("{result}"),
+            |error| {
+                eprintln!("compiler checkout: {error}");
+                crate::graph_summary::runtime::record_failure(error.as_ref());
+            },
+        ))
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
+        use crate::compiler_schedule::runtime::GraphDiagnostic;
+        use crate::graph_summary::runtime::{diagnostic, with_diagnostic};
         struct Host {
             calls: Vec<&'static str>,
             fail: Option<&'static str>,
+            first_diagnostic: Option<GraphDiagnostic>,
             plan_bytes: Option<Vec<u8>>,
             result: Value,
             layout: Option<Vec<u8>>,
@@ -1438,6 +1441,7 @@ pub(crate) mod runtime {
                 Self {
                     calls: vec![],
                     fail: None,
+                    first_diagnostic: None,
                     plan_bytes: Some(b" plan ".to_vec()),
                     result: json!({"lanes":[["A"]],"shards":{"A":{"name":"A"},"B":{}}}),
                     layout: Some(vec![0, 255]),
@@ -1457,7 +1461,11 @@ pub(crate) mod runtime {
             fn step(&mut self, name: &'static str) -> Result<()> {
                 self.calls.push(name);
                 if self.fail == Some(name) {
-                    return Err(name.into());
+                    let error = name.into();
+                    return Err(match self.first_diagnostic.take() {
+                        Some(detail) => with_diagnostic(error, detail),
+                        None => error,
+                    });
                 }
                 Ok(())
             }
@@ -1881,6 +1889,26 @@ pub(crate) mod runtime {
                         .to_string(),
                     failure
                 );
+                assert_eq!(h.calls, ["select", "schedule"][..n]);
+                assert_eq!(request["plan"], Value::Null);
+
+                let mut h = Host::new();
+                h.fail = Some(failure);
+                let detail = match failure {
+                    "select" => GraphDiagnostic::MissingEdge { importer: "A".into(), dependency: "B".into() },
+                    _ => GraphDiagnostic::Cycle { path: ["B", "C", "B"].map(String::from).to_vec() },
+                };
+                h.first_diagnostic = Some(detail);
+                let mut request = h.request.clone();
+                let error = schedule(&mut h, &mut request, &modules, 2).unwrap_err();
+                assert_eq!(error.to_string(), failure);
+                assert!(match (failure, diagnostic(error.as_ref())) {
+                    ("select", Some(GraphDiagnostic::MissingEdge { importer, dependency })) =>
+                        importer == "A" && dependency == "B",
+                    ("schedule", Some(GraphDiagnostic::Cycle { path })) =>
+                        path == &["B", "C", "B"].map(String::from).to_vec(),
+                    _ => false,
+                });
                 assert_eq!(h.calls, ["select", "schedule"][..n]);
                 assert_eq!(request["plan"], Value::Null);
             }

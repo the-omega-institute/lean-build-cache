@@ -75,6 +75,12 @@ pub mod runtime {
     type Children<'a> = BTreeMap<&'a String, Vec<&'a String>>;
     type ScheduleResult<T> = std::result::Result<T, &'static str>;
 
+    #[cfg_attr(not(verus_keep_ghost), derive(Debug, PartialEq, Eq))]
+    pub(crate) enum GraphDiagnostic {
+        MissingEdge { importer: String, dependency: String },
+        Cycle { path: Vec<String> },
+    }
+
     #[cfg(verus_keep_ghost)]
     use vstd::{
         assert_sets_equal_internal, map::assert_maps_equal_internal, std_specs::iter::IteratorSpec,
@@ -165,6 +171,13 @@ pub mod runtime {
     #[cfg_attr(verus_keep_ghost,verus_spec(out =>
         ensures deps.len()==deps.deep_view().len(), out.is_ok() == deps.deep_view().subset_of(graph.deep_view().dom()),
             out.is_err() ==> out == Err::<(),&str>("unknown compiler dependency"),
+            out.is_err() ==> match *final(diagnostic) {
+                Some(GraphDiagnostic::MissingEdge{importer,dependency}) =>
+                    importer@==key@ && deps.deep_view().contains(dependency@)
+                        && !graph.deep_view().contains_key(dependency@),
+                _ => false,
+            },
+            out.is_ok() ==> *final(diagnostic)==*old(diagnostic),
             out.is_ok() ==> forall|p:Name| #[trigger] kids(final(children).deep_view(),p) ==
                 if deps.deep_view().contains(p) {kids(old(children).deep_view(),p).push(key@)}
                 else {kids(old(children).deep_view(),p)},
@@ -174,10 +187,12 @@ pub mod runtime {
         key: &'a String,
         deps: &'a Names,
         children: &mut Children<'a>,
+        diagnostic: &mut Option<GraphDiagnostic>,
     ) -> ScheduleResult<()> {
         let mut it = T::keys(deps);
         #[cfg_attr(verus_keep_ghost,verus_spec(
             invariant deps.len()==deps.deep_view().len(),unique(it.remaining()), names_of(it.remaining()).subset_of(deps.deep_view()),
+                *diagnostic==*old(diagnostic),
                 deps.deep_view().difference(names_of(it.remaining())).subset_of(graph.deep_view().dom()),
                 forall|p:Name| #[trigger] kids(children.deep_view(),p) ==
                     if deps.deep_view().contains(p) && !names_of(it.remaining()).contains(p) {
@@ -198,6 +213,10 @@ pub mod runtime {
                 assert(deps.deep_view().contains(dep@));
             }
             if !T::has(graph, dep) {
+                *diagnostic = Some(GraphDiagnostic::MissingEdge {
+                    importer: key.clone(),
+                    dependency: dep.clone(),
+                });
                 return Err("unknown compiler dependency");
             }
             #[cfg(verus_keep_ghost)]
@@ -219,10 +238,15 @@ pub mod runtime {
     #[cfg_attr(verus_keep_ghost,verus_spec(out =>
         ensures out.is_ok() == valid(graph.deep_view(),graph.deep_view().dom()),
             out.is_err() ==> out == Err::<(Counts,Children,Names),&str>("unknown compiler dependency"),
+            out.is_err() ==> missing_edge(graph.deep_view(),*final(diagnostic)),
+            out.is_ok() ==> *final(diagnostic)==*old(diagnostic),
             out.is_ok() ==> initialized(graph.deep_view(),Map::empty(),out->Ok_0.0.deep_view(),out->Ok_0.1.deep_view(),out->Ok_0.2.deep_view()),
             graph.deep_view().len()==graph.len(),
     ))]
-    fn index<T: ScheduleOps>(graph: &Graph) -> ScheduleResult<(Counts<'_>, Children<'_>, Names)> {
+    fn index<'a, T: ScheduleOps>(
+        graph: &'a Graph,
+        diagnostic: &mut Option<GraphDiagnostic>,
+    ) -> ScheduleResult<(Counts<'a>, Children<'a>, Names)> {
         let mut counts = Counts::new();
         let mut children = Children::new();
         let mut ready = Names::new();
@@ -237,6 +261,7 @@ pub mod runtime {
         }
         #[cfg_attr(verus_keep_ghost,verus_spec(
             invariant graph.deep_view().len()==graph.len(),distinct_rows(rows.remaining()),
+                *diagnostic==*old(diagnostic),
                 initialized(graph.deep_view(),rows_of(rows.remaining()),counts.deep_view(),children.deep_view(),ready.deep_view()),
             decreases rows.remaining().len(),
         ))]
@@ -262,7 +287,7 @@ pub mod runtime {
             if deps.len() == 0 {
                 T::insert(&mut ready, key);
             }
-            if let Err(error) = connect::<T>(graph, key, deps, &mut children) {
+            if let Err(error) = connect::<T>(graph, key, deps, &mut children, diagnostic) {
                 #[cfg(verus_keep_ghost)]
                 proof! {assert(!valid(graph.deep_view(),graph.deep_view().dom()));}
                 return Err(error);
@@ -483,6 +508,60 @@ pub mod runtime {
 
     #[cfg(verus_keep_ghost)]
     verus! {
+    pub(crate) open spec fn missing_edge(g:Edges, diagnostic:Option<GraphDiagnostic>)->bool {
+        match diagnostic {
+            Some(GraphDiagnostic::MissingEdge{importer,dependency}) =>
+                g.contains_key(importer@) && g[importer@].contains(dependency@)
+                    && !g.contains_key(dependency@),
+            _ => false,
+        }
+    }
+
+    spec fn walk(g:Edges, path:Seq<Name>)->bool {
+        forall|i:int| 0<=i && i+1<path.len() ==>
+            g.contains_key(#[trigger] path[i]) && g[path[i]].contains(path[i+1])
+    }
+
+    pub(crate) closed spec fn closed_cycle(g:Edges, path:Seq<Name>)->bool {
+        path.len()>=2 && path.first()==path.last() && walk(g,path)
+    }
+
+    spec fn blocked(g:Edges,c:Degrees)->bool {
+        &&& c.dom()==g.dom()
+        &&& exists|n:Name| #[trigger] g.contains_key(n) && c[n]>0
+        &&& forall|n:Name| #[trigger] g.contains_key(n) && c[n]>0 ==>
+            exists|p:Name| #[trigger] g[n].contains(p) && g.contains_key(p) && c[p]>0
+    }
+
+    proof fn blocked_at_empty_frontier(g:Edges,seen:Set<Name>,c:Degrees)
+        requires wave(g,seen,c,Set::empty()), valid(g,g.dom()), seen!=g.dom(),
+        ensures blocked(g,c),
+    {
+        if !(exists|n:Name| #[trigger] g.contains_key(n) && !seen.contains(n)) {
+            vstd::assert_sets_equal!(seen,g.dom());
+        }
+        let n=choose|n:Name| g.contains_key(n) && !seen.contains(n);
+        assert(!frontier(g,seen).contains(n));
+        assert(!g[n].subset_of(seen));
+        let p=choose|p:Name| g[n].contains(p) && !seen.contains(p);
+        assert(g[n].difference(seen).contains(p));
+        if c[n]==0 {g[n].difference(seen).lemma_len0_is_empty();}
+        assert(exists|k:Name| #[trigger] g.contains_key(k) && c[k]>0);
+        assert forall|k:Name| #[trigger] g.contains_key(k) && c[k]>0 implies
+            exists|p:Name| #[trigger] g[k].contains(p) && g.contains_key(p) && c[p]>0 by {
+            if g[k].subset_of(seen) {
+                vstd::assert_sets_equal!(g[k].difference(seen),Set::<Name>::empty());
+            }
+            let p=choose|p:Name| g[k].contains(p) && !seen.contains(p);
+            assert(g.contains_key(p));
+            assert(!frontier(g,seen).contains(p));
+            assert(!g[p].subset_of(seen));
+            let q=choose|q:Name| g[p].contains(q) && !seen.contains(q);
+            assert(g[p].difference(seen).contains(q));
+            if c[p]==0 {g[p].difference(seen).lemma_len0_is_empty();}
+        }
+    }
+
     pub(crate) closed spec fn result_for(g:Edges,out:ScheduleResult<Vec<Names>>)->bool {
         if !valid(g,g.dom()) {out == Err::<Vec<Names>,&str>("unknown compiler dependency")}
         else {
@@ -506,15 +585,252 @@ pub mod runtime {
         vstd::set_lib::lemma_set_disjoint_lens(done(ls),level);
         vstd::set_lib::lemma_len_subset(done(ls).union(level),g.dom());
     }
+
+    proof fn completed_fronts(g:Edges,levels:Vec<Names>)
+        requires valid(g,g.dom()),layered(g,levels.deep_view()),
+            done(levels.deep_view()).subset_of(g.dom()),done(levels.deep_view()).len()==g.len(),
+        ensures result_for(g,Ok::<Vec<Names>,&str>(levels)),
+            forall|i:int| 0<=i<levels.len() ==> (#[trigger] levels@[i]).deep_view().subset_of(g.dom()),
+    {
+        vstd::set_lib::lemma_subset_equality(done(levels.deep_view()),g.dom());
+        assert forall|i:int| 0<=i<levels.len() implies
+            (#[trigger] levels@[i]).deep_view().subset_of(g.dom()) by {
+            prefix(g,levels.deep_view(),i);
+            assert(levels.deep_view()[i]==levels@[i].deep_view());
+        }
+    }
+
+    proof fn unfinished_fronts(g:Edges,levels:Layers,c:Degrees)
+        requires valid(g,g.dom()),layered(g,levels),done(levels)!=g.dom(),
+            wave(g,done(levels),c,Set::empty()),
+        ensures result_for(g,Err::<Vec<Names>,&str>("cyclic compiler schedule")),blocked(g,c),
+    {
+        blocked_at_empty_frontier(g,done(levels),c);
+    }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>
+        requires counts.deep_view().dom()==graph.deep_view().dom(),
+        ensures
+        match out {
+            Some(n)=>graph.deep_view().contains_key(n@) && counts.deep_view()[n@]>0,
+            None=>forall|n:Name| #[trigger] graph.deep_view().contains_key(n) ==> counts.deep_view()[n]==0,
+        },
+    ))]
+    fn first_blocked<'a, T: ScheduleOps>(graph: &'a Graph, counts: &Counts) -> Option<&'a String> {
+        let mut rows = T::entries(graph);
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant
+                counts.deep_view().dom()==graph.deep_view().dom(),
+                rows_of(rows.remaining()).dom().subset_of(graph.deep_view().dom()),
+                forall|n:Name| #[trigger] graph.deep_view().contains_key(n) && counts.deep_view()[n]>0
+                    ==> rows_of(rows.remaining()).contains_key(n),
+            decreases rows.remaining().len(),
+        ))]
+        loop {
+            #[cfg(verus_keep_ghost)]
+            let before: Ghost<RowList> = verus_exec_expr!(Ghost(rows.remaining()));
+            let Some((name, _)) = rows.next() else {
+                return None;
+            };
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(rows_of(before@)==rows_of(rows.remaining()).insert(name@,before@[0].1.deep_view()));
+                assert(graph.deep_view().contains_key(name@));
+                assert(rows_of(rows.remaining()).dom().subset_of(rows_of(before@).dom()));
+            }
+            if T::ordinal(counts, name) != 0 {
+                return Some(name);
+            }
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>
+        requires deps.deep_view().subset_of(counts.deep_view().dom()),
+        ensures
+        match out {
+            Some(p)=>deps.deep_view().contains(p@) && counts.deep_view()[p@]>0,
+            None=>forall|p:Name| #[trigger] deps.deep_view().contains(p) ==> counts.deep_view()[p]==0,
+        },
+    ))]
+    fn blocked_parent<'a, T: ScheduleOps>(deps: &'a Names, counts: &Counts) -> Option<&'a String> {
+        let mut parents = T::keys(deps);
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant names_of(parents.remaining()).subset_of(deps.deep_view()),
+                deps.deep_view().subset_of(counts.deep_view().dom()),
+                forall|p:Name| #[trigger] deps.deep_view().contains(p) && counts.deep_view()[p]>0
+                    ==> names_of(parents.remaining()).contains(p),
+            decreases parents.remaining().len(),
+        ))]
+        loop {
+            #[cfg(verus_keep_ghost)]
+            let before: Ghost<Seq<&String>> = verus_exec_expr!(Ghost(parents.remaining()));
+            let Some(parent) = parents.next() else {
+                return None;
+            };
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(names_of(before@)==names_of(parents.remaining()).insert(parent@));
+                assert(deps.deep_view().contains(parent@));
+            }
+            if T::ordinal(counts, parent) != 0 {
+                return Some(parent);
+            }
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>
+        requires start<path.len(),
+        ensures
+        out.deep_view()==path.deep_view().skip(start as int).push(path.deep_view()[start as int]),
+    ))]
+    fn close_path(path: &[&String], start: usize) -> Vec<String> {
+        let mut cycle = Vec::new();
+        let mut i = start;
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant start<=i<=path.len(),
+                cycle.deep_view()==path.deep_view().subrange(start as int,i as int),
+            decreases path.len()-i,
+        ))]
+        while i < path.len() {
+            #[cfg(verus_keep_ghost)]
+            let prior: Ghost<Seq<Name>> = verus_exec_expr!(Ghost(cycle.deep_view()));
+            cycle.push(String::clone(path[i]));
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                vstd::assert_seqs_equal!(cycle.deep_view(),prior@.push(path.deep_view()[i as int]));
+                vstd::assert_seqs_equal!(cycle.deep_view(),path.deep_view().subrange(start as int,i+1));
+            }
+            i += 1;
+        }
+        let first = String::clone(path[start]);
+        #[cfg(verus_keep_ghost)]
+        let prior: Ghost<Seq<Name>> = verus_exec_expr!(Ghost(cycle.deep_view()));
+        cycle.push(first);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            vstd::assert_seqs_equal!(prior@,path.deep_view().skip(start as int));
+            vstd::assert_seqs_equal!(cycle.deep_view(),prior@.push(path.deep_view()[start as int]));
+        }
+        cycle
+    }
+
+    // Walk only unscheduled dependencies from the existing counts. Emit the
+    // repeated suffix, excluding any prefix merely blocked by that cycle.
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>
+        requires valid(graph.deep_view(),graph.deep_view().dom()), blocked(graph.deep_view(),counts.deep_view()),
+        ensures
+        match out {
+            Some(path)=>closed_cycle(graph.deep_view(),path.deep_view()),
+            None=>false,
+        },
+    ))]
+    fn cycle_path<T: ScheduleOps>(graph: &Graph, counts: &Counts) -> Option<Vec<String>> {
+        let mut current = first_blocked::<T>(graph, counts)?;
+        let mut path = Vec::<&String>::new();
+        let mut positions = Counts::new();
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            vstd::std_specs::btree::lemma_btree_map_deepview_dom(*graph);
+            vstd::std_specs::btree::lemma_btree_map_deepview_dom(positions);
+            assert(positions.deep_view().dom().is_empty());
+        }
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant valid(graph.deep_view(),graph.deep_view().dom()),
+                blocked(graph.deep_view(),counts.deep_view()),
+                graph.deep_view().contains_key(current@),counts.deep_view()[current@]>0,
+                positions.deep_view().dom().subset_of(graph.deep_view().dom()),
+                forall|n:Name| #[trigger] positions.deep_view().contains_key(n) ==>
+                    positions.deep_view()[n]<path.len() && path.deep_view()[positions.deep_view()[n] as int]==n,
+                walk(graph.deep_view(),path.deep_view().push(current@)),
+            decreases graph.deep_view().dom().difference(positions.deep_view().dom()).len(),
+        ))]
+        loop {
+            if let Some(start) = T::owner_index(&positions, current) {
+                let cycle = close_path(&path, start);
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    let p=path.deep_view();
+                    let c=cycle.deep_view();
+                    let full=p.push(current@);
+                    assert(p[start as int]==current@);
+                    assert(walk(graph.deep_view(),full));
+                    assert(c.len()>=2 && c.first()==c.last());
+                    assert forall|i:int| 0<=i && i+1<c.len() implies
+                        (#[trigger] c[i])==full[(start as int)+i] && c[i+1]==full[(start as int)+i+1] by {
+                        if i+1==c.len()-1 {assert(full.last()==current@);}
+                    }
+                    assert forall|i:int| 0<=i && i+1<c.len() implies
+                        graph.deep_view().contains_key(#[trigger] c[i])
+                        && graph.deep_view()[c[i]].contains(c[i+1]) by {
+                        let at=(start as int)+i;
+                        assert(0<=at && at+1<full.len());
+                        assert(c[i]==full[at] && c[i+1]==full[at+1]);
+                    }
+                    assert(walk(graph.deep_view(),c));
+                }
+                return Some(cycle);
+            }
+            #[cfg(verus_keep_ghost)]
+            let prior: Ghost<(Seq<Name>,Degrees)> =
+                verus_exec_expr!(Ghost((path.deep_view(),positions.deep_view())));
+            T::set_count(&mut positions, current, path.len());
+            path.push(current);
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                let g=graph.deep_view();
+                assert(g.dom().contains(current@));
+                assert(g[current@].subset_of(counts.deep_view().dom()));
+                assert(exists|p:Name| #[trigger] g[current@].contains(p) && g.contains_key(p) && counts.deep_view()[p]>0);
+            }
+            let parent = blocked_parent::<T>(T::parents(graph, current), counts)?;
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                let p=path.deep_view();
+                let g=graph.deep_view();
+                vstd::assert_seqs_equal!(p,prior@.0.push(current@));
+                assert(g[current@].contains(parent@));
+                assert forall|n:Name| #[trigger] positions.deep_view().contains_key(n) implies
+                    positions.deep_view()[n]<p.len() && p[positions.deep_view()[n] as int]==n by {
+                    if n==current@ {
+                        assert(positions.deep_view()[n]==prior@.0.len());
+                    } else {
+                        assert(prior@.1.contains_key(n));
+                        assert(p[positions.deep_view()[n] as int]==prior@.0[prior@.1[n] as int]);
+                    }
+                }
+                assert forall|i:int| 0<=i && i+1<p.push(parent@).len() implies
+                    g.contains_key(#[trigger] p.push(parent@)[i]) &&
+                        g[p.push(parent@)[i]].contains(p.push(parent@)[i+1]) by {
+                    if i+1<p.len() {assert(walk(g,p));}
+                    else {assert(p.last()==current@);}
+                }
+                let remaining=g.dom().difference(prior@.1.dom());
+                assert(remaining.contains(current@));
+                vstd::assert_sets_equal!(g.dom().difference(positions.deep_view().dom()),remaining.remove(current@));
+            }
+            current = parent;
+        }
     }
 
     #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
         result_for(graph.deep_view(),out),
+        out is Ok ==> *final(diagnostic)==*old(diagnostic),
+        out == Err::<Vec<Names>,&str>("unknown compiler dependency") ==>
+            missing_edge(graph.deep_view(),*final(diagnostic)),
+        out == Err::<Vec<Names>,&str>("cyclic compiler schedule") ==>
+            match *final(diagnostic) {
+                Some(GraphDiagnostic::Cycle{path})=>closed_cycle(graph.deep_view(),path.deep_view()),
+                _=>false,
+            },
         out matches Ok(levels) ==> forall|i:int| 0<=i<levels.len() ==>
             (#[trigger] levels@[i]).deep_view().subset_of(graph.deep_view().dom()),
     ))]
-    pub(crate) fn fronts<T: ScheduleOps>(graph: &Graph) -> ScheduleResult<Vec<Names>> {
-        let (mut counts, children, mut ready) = index::<T>(graph)?;
+    pub(crate) fn fronts<T: ScheduleOps>(
+        graph: &Graph,
+        diagnostic: &mut Option<GraphDiagnostic>,
+    ) -> ScheduleResult<Vec<Names>> {
+        let (mut counts, children, mut ready) = index::<T>(graph, diagnostic)?;
         let mut levels: Vec<Names> = Vec::new();
         let mut visited: usize = 0;
         #[cfg(verus_keep_ghost)]
@@ -523,6 +839,7 @@ pub mod runtime {
         }
         #[cfg_attr(verus_keep_ghost,verus_spec(
             invariant
+                *diagnostic==*old(diagnostic),
                 graph.deep_view().len()==graph.len(),valid(graph.deep_view(),graph.deep_view().dom()),
                 visited==done(levels.deep_view()).len(),visited<=graph.len(),
                 layered(graph.deep_view(),levels.deep_view()),
@@ -601,17 +918,16 @@ pub mod runtime {
             proof! {
                 assert(layered(graph.deep_view(),levels.deep_view()));
                 assert(done(levels.deep_view()) != graph.deep_view().dom());
+                unfinished_fronts(graph.deep_view(),levels.deep_view(),counts.deep_view());
+            }
+            if let Some(path) = cycle_path::<T>(graph, &counts) {
+                *diagnostic = Some(GraphDiagnostic::Cycle { path });
             }
             return Err("cyclic compiler schedule");
         }
         #[cfg(verus_keep_ghost)]
         proof! {
-            vstd::set_lib::lemma_subset_equality(done(levels.deep_view()),graph.deep_view().dom());
-            assert forall|i:int| 0<=i<levels.len() implies
-                (#[trigger] levels@[i]).deep_view().subset_of(graph.deep_view().dom()) by {
-                prefix(graph.deep_view(),levels.deep_view(),i);
-                assert(levels.deep_view()[i]==levels@[i].deep_view());
-            }
+            completed_fronts(graph.deep_view(),levels);
         }
         Ok(levels)
     }
@@ -1688,6 +2004,7 @@ pub mod runtime {
     #[cfg_attr(verus_keep_ghost,verus_spec(out =>
         requires sel.cold.deep_view().subset_of(parents.deep_view().dom()),
         ensures grouped::<T,V>(sel,parents,workers,out),
+            out is Ok ==> *final(diagnostic)==*old(diagnostic),
             out is Ok ==> separate(out->Ok_0.deep_view()) && done(out->Ok_0.deep_view())==sel.cold.deep_view()
                 && one_owner(out->Ok_0.deep_view(),sel.cold.deep_view()),
     ))]
@@ -1695,11 +2012,12 @@ pub mod runtime {
         sel: &Selection<V>,
         parents: &Graph,
         workers: usize,
+        diagnostic: &mut Option<GraphDiagnostic>,
     ) -> ScheduleResult<Vec<Names>> {
         let foundation = T::intersect(&sel.foundation, &sel.cold);
         let anchor = T::first(&foundation);
         let edges = edges::<T>(&sel.cold, parents, &foundation, anchor);
-        let levels = fronts::<T>(&edges);
+        let levels = fronts::<T>(&edges, diagnostic);
         #[cfg(verus_keep_ghost)]
         proof! {
             assert(result_for(edges.deep_view(),levels));
@@ -2824,11 +3142,13 @@ pub mod runtime {
 
     #[cfg_attr(verus_keep_ghost,verus_spec(out =>
         ensures prepared_result::<T,V>(sel,modules,workers,out),
+            out is Ok ==> *final(diagnostic)==*old(diagnostic),
     ))]
     fn prepare<'a, T: ScheduleOps, V: PlanValue>(
         sel: &'a Selection<V>,
         modules: &BTreeMap<String, V>,
         workers: usize,
+        diagnostic: &mut Option<GraphDiagnostic>,
     ) -> std::result::Result<Prepared<'a, V>, V::Fault> {
         let (targets, mathlib, names) = match inputs::<T, V>(sel, modules, workers) {
             Err(e) => return Err(V::fault(e)),
@@ -2840,7 +3160,7 @@ pub mod runtime {
             assert forall |e:&'static str| !#[trigger] input_result::<T,V>(sel,modules,workers,Err::<Inputs<V>,&str>(e)) by {}
         }
         let ordinal = T::ordinals(&names);
-        let levels = match fronts::<T>(&sel.graph) {
+        let levels = match fronts::<T>(&sel.graph, diagnostic) {
             Err(e) => return Err(V::fault(e)),
             Ok(value) => value,
         };
@@ -2861,7 +3181,7 @@ pub mod runtime {
             return Err(V::fault("compiler foundation differs from closure"));
         }
         let basis_context = V::basis_fingerprint(&foundation, &state.identities)?;
-        let groups = match groups::<T, V>(sel, &state.parents, workers) {
+        let groups = match groups::<T, V>(sel, &state.parents, workers, diagnostic) {
             Ok(value) => value,
             Err(e) => return Err(V::fault(e)),
         };
@@ -3588,24 +3908,46 @@ pub mod runtime {
         }
     }
     }
-    #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures decoded(selection,modules,workers,out)))]
-    pub(crate) fn scheduled<E, V: PlanValue<Fault = E>>(
+    #[cfg(not(verus_keep_ghost))]
+    // verus-boundary ac3ebfb4b341e5300a1089e2d4c1babc3ca57f4d28f7909262bbdecda995f90b Use the original checked scheduler with one request-local diagnostic and attach it to the preserved native failure.
+    pub(crate) fn scheduled(
+        selection: Value,
+        modules: &Value,
+        workers: usize,
+    ) -> Result<Value> {
+        let mut diagnostic = None;
+        let result = scheduled_with_diagnostic(selection, modules, workers, &mut diagnostic);
+        crate::graph_summary::runtime::attach(result, diagnostic)
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+        decoded(selection,modules,workers,out),
+        out is Ok ==> *final(diagnostic)==*old(diagnostic),
+    ))]
+    pub(crate) fn scheduled_with_diagnostic<E, V: PlanValue<Fault = E>>(
         selection: V,
         modules: &V,
         workers: usize,
+        diagnostic: &mut Option<GraphDiagnostic>,
     ) -> std::result::Result<V, E> {
-        schedule(Request {
+        schedule_with_diagnostic(Request {
             selection: selection.decode_selection()?,
             modules: modules.decode_modules()?,
             workers,
-        })
+        }, diagnostic)
     }
 
-    #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures schedule_result(&req,out)))]
-    fn schedule<V: PlanValue>(req: Request<V>) -> std::result::Result<V, V::Fault> {
+    #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+        schedule_result(&req,out),
+        out is Ok ==> *final(diagnostic)==*old(diagnostic),
+    ))]
+    fn schedule_with_diagnostic<V: PlanValue>(
+        req: Request<V>,
+        diagnostic: &mut Option<GraphDiagnostic>,
+    ) -> std::result::Result<V, V::Fault> {
         let sel = &req.selection;
         let modules = &req.modules;
-        let p = prepare::<V::Ops, V>(sel, modules, req.workers)?;
+        let p = prepare::<V::Ops, V>(sel, modules, req.workers, diagnostic)?;
         #[cfg(verus_keep_ghost)]
         proof! {
             assert(expected_shape::<V::Ops,V>(sel,modules,req.workers,&p));
@@ -3791,9 +4133,10 @@ pub mod runtime {
         fn stdout(&mut self, plan: Value) {
             println!("{plan}");
         }
-        // verus-boundary 506c6cebfb2072e76f82881daa42ec31bf82a54617bd76b8fb765cf2c2be7ccf Print the original schedule diagnostic prefix and error to stderr.
+        // verus-boundary 1035fe9f34d02c9bb278792b540723514a66e001560dd7a0962e77a18c24720b Print the original schedule stderr and append evidence only from the same failure.
         fn stderr(&mut self, error: Box<dyn Error>) {
             eprintln!("compiler schedule: {error}");
+            crate::graph_summary::runtime::record_failure(error.as_ref());
         }
     }
 
@@ -3821,9 +4164,14 @@ pub mod runtime {
     }
 
     #[cfg(not(verus_keep_ghost))]
-    // verus-boundary 7bd283c495e92ba54c5cc8f85807118060c80ecef43b0c8aa990abb23bbefc27 Bind OS file input to the schedule command and convert the verified emit result into the OS exit code.
+    // verus-boundary ccd52ab24ba29aa5fe117cea664fa4ecf65d8c8f75e2856b9389f97aa1e2a297 Keep the original read and emit order and attach the checked scheduler diagnostic to its error.
     pub fn run(path: &OsStr) -> ExitCode {
-        ExitCode::from(emit(read(path).and_then(schedule), &mut ()))
+        let result = read(path).and_then(|request| {
+            let mut diagnostic = None;
+            let result = schedule_with_diagnostic(request, &mut diagnostic);
+            crate::graph_summary::runtime::attach(result, diagnostic)
+        });
+        ExitCode::from(emit(result, &mut ()))
     }
 
     #[cfg(test)]
@@ -4106,11 +4454,15 @@ pub mod runtime {
                 if why == invalid {
                     bad["graph"]["A"] = json!(["unknown"]);
                 }
+                let mut diagnostic = None;
+                assert_eq!(scheduled(bad.clone(), &modules, 1).unwrap_err().to_string(), why, "{path}");
                 assert_eq!(
-                    scheduled(bad, &modules, 1).unwrap_err().to_string(),
+                    scheduled_with_diagnostic(bad, &modules, 1, &mut diagnostic)
+                        .unwrap_err().to_string(),
                     why,
                     "{path}"
                 );
+                assert_eq!(diagnostic, None, "{path}");
             }
             assert_eq!(
                 scheduled(sel.clone(), &json!({"A":{}}), 1)
@@ -4147,14 +4499,23 @@ pub mod runtime {
             sel["seeds"]["owners"]["A"] = json!(false);
             let mut bad = sel.clone();
             bad["graph"]["A"] = json!(["B"]);
+            let mut diagnostic = None;
+            assert_eq!(scheduled(bad.clone(), &modules, 1).unwrap_err().to_string(), "cyclic compiler schedule");
             assert_eq!(
-                scheduled(bad, &modules, 1).unwrap_err().to_string(),
+                scheduled_with_diagnostic(bad, &modules, 1, &mut diagnostic).unwrap_err().to_string(),
                 "cyclic compiler schedule"
             );
+            assert_eq!(diagnostic, Some(GraphDiagnostic::Cycle {
+                path: ["A", "B", "A"].map(String::from).to_vec(),
+            }));
+            diagnostic = None;
+            assert_eq!(scheduled(sel.clone(), &modules, 1).unwrap_err().to_string(), "invalid seed address");
             assert_eq!(
-                scheduled(sel.clone(), &modules, 1).unwrap_err().to_string(),
+                scheduled_with_diagnostic(sel.clone(), &modules, 1, &mut diagnostic)
+                    .unwrap_err().to_string(),
                 "invalid seed address"
             );
+            assert_eq!(diagnostic, None);
             sel["seeds"]["owners"]["A"] = json!("r");
             assert_eq!(
                 scheduled(sel.clone(), &modules, 1).unwrap_err().to_string(),
@@ -4192,7 +4553,7 @@ pub mod runtime {
 
         fn layers(rows: Value) -> std::result::Result<Vec<Names>, String> {
             let graph: Graph = serde_json::from_value(rows).unwrap();
-            fronts::<Graph>(&graph).map_err(|e| e.to_string())
+            fronts::<Graph>(&graph, &mut None).map_err(|e| e.to_string())
         }
 
         #[test]
@@ -4209,6 +4570,32 @@ pub mod runtime {
                 layers(json!({"A":["A"],"B":["missing"]})).unwrap_err(),
                 "unknown compiler dependency"
             );
+            let mut graph: Graph = serde_json::from_value(json!({
+                "A":["B"],"B":["C"],"C":["B"],"D":[],"Y":["other"],"Z":["aMissing","zMissing"]
+            })).unwrap();
+            let mut diagnostic = None;
+            assert_eq!(fronts::<Graph>(&graph, &mut diagnostic), Err("unknown compiler dependency"));
+            assert_eq!(diagnostic, Some(GraphDiagnostic::MissingEdge {
+                importer: "Y".into(), dependency: "other".into(),
+            }));
+            graph.remove("Y");
+            diagnostic = None;
+            assert_eq!(fronts::<Graph>(&graph, &mut diagnostic), Err("unknown compiler dependency"));
+            assert_eq!(diagnostic, Some(GraphDiagnostic::MissingEdge {
+                importer: "Z".into(), dependency: "aMissing".into(),
+            }));
+            graph.remove("Z");
+            diagnostic = None;
+            assert_eq!(fronts::<Graph>(&graph, &mut diagnostic), Err("cyclic compiler schedule"));
+            assert_eq!(diagnostic, Some(GraphDiagnostic::Cycle {
+                path: ["B", "C", "B"].map(String::from).to_vec(),
+            }));
+            graph.insert("C".into(), Names::new());
+            diagnostic = None;
+            assert_eq!(fronts::<Graph>(&graph, &mut diagnostic), Ok(vec![
+                names(&["C", "D"]), names(&["B"]), names(&["A"]),
+            ]));
+            assert_eq!(diagnostic, None);
         }
 
         fn grouped(parents: &Graph, foundation: Names, workers: usize) -> Vec<Names> {
@@ -4220,7 +4607,7 @@ pub mod runtime {
                 foundation,
                 basis: Names::new(),
             };
-            groups::<Graph, _>(&sel, parents, workers).unwrap()
+            groups::<Graph, _>(&sel, parents, workers, &mut None).unwrap()
         }
 
         #[test]
