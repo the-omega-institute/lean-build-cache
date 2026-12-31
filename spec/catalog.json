@@ -173,6 +173,24 @@
       ]
     },
     {
+      "id": "cache/generated-compiler-product",
+      "title": "Stage and restore an exact generated compiler product",
+      "behavior": "A registered generator and its consumer exchange one exact product under a producer source and effective input digest through the host's trusted publication.",
+      "acceptance": [
+        "Stage exactly the declared regular files with their content and executable modes. Emit an archive and its source, request and file receipt together.",
+        "Bind restore to the caller's independently obtained receipt digest and exact request. Reject missing, extra, corrupted, linked or differently addressed archive members.",
+        "Pass a private validated directory to the actual consumer. Publish it only after successful consumer exit and unchanged authoritative files. Preserve any previous destination."
+      ],
+      "requires": [
+        "template/default-rust-proofs",
+        "template/default-file-registration",
+        "cache/compiler-promotion"
+      ],
+      "evidence": [
+        "https://github.com/the-omega-institute/lean-build-cache/issues/48"
+      ]
+    },
+    {
       "id": "cache/compiler-publication-package",
       "title": "Run the original compiler publication package in a protected Lake workspace",
       "behavior": "A trusted workflow builds the imported publisher and coordinator at one revision. The publisher binds writes to the configured repository, protected branch and workflow, then hands a source-pinned plan and scoped receipts to the assigned workers.",

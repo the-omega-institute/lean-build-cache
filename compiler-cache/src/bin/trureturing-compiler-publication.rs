@@ -67,6 +67,8 @@ mod compiler_receipts;
 
 #[path = "../compiler_archive.rs"]
 mod compiler_archive;
+#[path = "../generated_product.rs"]
+mod generated_product;
 #[path = "../compiler_checkout.rs"]
 mod compiler_checkout;
 #[path = "../plan_action.rs"]
@@ -2661,6 +2663,7 @@ enum Invocation<'a, A> {
     Context(&'a A, &'a A),
     ReportDigest(&'a [A]),
     Approved(&'a A, &'a A),
+    GeneratedProduct(&'a [A], bool),
     PackageSeed(&'a [A]),
     RestoreSeed(&'a [A]),
     Custom(&'a [A], bool, bool),
@@ -2958,6 +2961,7 @@ spec fn preparation_route<'a, A>(name: &str, a: &'a [A], rest: &'a [A]) -> Route
     else if name@ == "preparation-context"@ && a.len() == 3 { Some(Invocation::Context(&a[1], &a[2])) }
     else if name@ == "report-index-digest"@ { Some(Invocation::ReportDigest(rest)) }
     else if name@ == "--match-approved-producer"@ && a.len() == 3 { Some(Invocation::Approved(&a[1], &a[2])) }
+    else if name@ == "stage-generated-product"@ || name@ == "restore-generated-product"@ { Some(Invocation::GeneratedProduct(rest, name@ == "restore-generated-product"@)) }
     else if name@ == "--package-lake-seed"@ { Some(Invocation::PackageSeed(rest)) }
     else if name@ == "restore-lake-seed"@ { Some(Invocation::RestoreSeed(rest)) }
     else if name@ == "publish-candidate-v4"@ { Some(Invocation::Custom(rest, false, true)) }
@@ -2980,6 +2984,7 @@ fn preparation_command<'a, A>(name: &str, a: &'a [A], rest: &'a [A]) -> Route<'a
     else if a.len() == 3 && name == "preparation-context" { Some(Context(&a[1], &a[2])) }
     else if name == "report-index-digest" { Some(ReportDigest(rest)) }
     else if a.len() == 3 && name == "--match-approved-producer" { Some(Approved(&a[1], &a[2])) }
+    else if name == "stage-generated-product" || name == "restore-generated-product" { Some(GeneratedProduct(rest, name == "restore-generated-product")) }
     else if name == "--package-lake-seed" { Some(PackageSeed(rest)) }
     else if name == "restore-lake-seed" { Some(RestoreSeed(rest)) }
     else if name == "publish-candidate-v4" { Some(Custom(rest, false, true)) }
@@ -3140,7 +3145,7 @@ fn approval_exit(requested: &[u8], observed: &[u8]) -> u8 {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary d8e9c57b67ec523633b2cbc92c5c2c22da85ab72417e8b15d088b5279de705d7 Forward each typed invocation to its native handler and bind OS paths, standard streams and ExitCode.
+// verus-boundary cb169b14157fa2df09ed7766b826845e9098d3a4b371003bc6792f2f535bd403 Forward each typed invocation to its native handler and bind OS paths, standard streams and ExitCode.
 fn invoke(command: Invocation<'_, OsString>) -> ExitCode {
     use Invocation::*;
     match command {
@@ -3240,6 +3245,7 @@ fn invoke(command: Invocation<'_, OsString>) -> ExitCode {
             |()| (),
             |error| eprintln!("Lake seed packaging: {error}"),
         )),
+        GeneratedProduct(args, restoring) => generated_product::runtime::run(args, restoring),
         RestoreSeed(args) => lake_seed::runtime::run(args),
         Custom(args, sequence, candidate) => custom_v4::runtime::run(args, sequence, candidate),
         Preflight(args, policy) => public_preflight::runtime::run(args, policy),
@@ -4894,5 +4900,45 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+mod generated_product_tests {
+    use super::*;
+
+    #[test]
+    fn generated_product_publisher_stages_two_declared_files() {
+        let fixture = std::env::temp_dir().join(format!("generated-products-{}", uuid::Uuid::new_v4()));
+        let product = fixture.join("product");
+        let output = fixture.join("stage");
+        let request = fixture.join("request.json");
+        fs::create_dir_all(product.join("lib")).unwrap();
+        fs::create_dir(product.join("native")).unwrap();
+        fs::write(product.join("lib/interface.bin"), b"translated declaration").unwrap();
+        fs::write(product.join("native/module.o"), b"generated object").unwrap();
+        fs::write(&request, br#"{
+            "source":"0123456789abcdef0123456789abcdef01234567",
+            "input_sha256":"4141414141414141414141414141414141414141414141414141414141414141",
+            "files":["lib/interface.bin","native/module.o"]
+        }"#).unwrap();
+        let args = [
+            OsString::from("stage-generated-product"),
+            request.into_os_string(),
+            product.into_os_string(),
+            output.clone().into_os_string(),
+        ];
+        let status = invoke(invocation::<Value, PublicationFiles>(&args));
+        let receipt = fs::read(output.join("receipt.json"));
+        let payload = output.join("payload.tar.gz").is_file();
+        fs::remove_dir_all(fixture).unwrap();
+
+        assert_eq!(status, ExitCode::SUCCESS);
+        assert!(payload);
+        let receipt: Value = serde_json::from_slice(&receipt.unwrap()).unwrap();
+        assert_eq!(receipt["files"][0]["path"], "lib/interface.bin");
+        assert_eq!(receipt["files"][0]["bytes"], 22);
+        assert_eq!(receipt["files"][1]["path"], "native/module.o");
+        assert_eq!(receipt["files"][1]["bytes"], 16);
     }
 }
