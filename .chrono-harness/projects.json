@@ -1303,6 +1303,8 @@
             "--bin",
             "trureturing-compiler-publication",
             "--",
+            "generated_product::runtime::tests::",
+            "generated_product_tests::",
             "compiler_pin::",
             "pin_selection::",
             "pin_transport::",

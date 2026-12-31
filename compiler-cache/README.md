@@ -68,6 +68,36 @@ The report writer receives `report_sha256` through `GITHUB_OUTPUT`. A retry that
 
 Verus checks admission against the workflow, source identity and tag, the shard confirmation decisions, and the rules for upload, empty reservation recovery and readback. Git and GitHub responses, filesystem and JSON operations, hashing and cache transport are trusted inputs. The caller still resolves split layouts and compiler assembly receipts.
 
+## Exact generated compiler products
+
+Use the publisher with a producer-owned output directory for compiler products
+created by a generator outside Lake's target graph. The registered host
+supplies a JSON request with the full lowercase Git commit `source`, the
+lowercase SHA-256 `input_sha256` of its effective generator inputs, and the
+complete `files` list of paths relative to the product directory.
+
+```sh
+trureturing-compiler-publication stage-generated-product REQUEST PRODUCT BUNDLE
+trureturing-compiler-publication restore-generated-product REQUEST BUNDLE RECEIPT_SHA256 DESTINATION -- CONSUMER [ARG ...]
+```
+
+Staging requires a new bundle path under an existing directory. It writes
+`payload.tar.gz` and `receipt.json` and prints the lowercase SHA-256 of the
+receipt. Only declared regular files are portable. The archive retains each
+owner-executable bit and omits other permission differences. The protected
+producer publishes the bundle and binds the receipt digest to its source and
+run through the host's approved publication channel. Consumers obtain
+`RECEIPT_SHA256` from that independent record.
+
+Restoration verifies the receipt digest, source, inputs, archive and exact
+file inventory. It invokes the caller's consumer with an absolute private
+stage path appended to the specified arguments and closed stdin. The caller
+can build local derived views during acceptance. The selected directory
+becomes visible at the previously absent destination after the consumer
+exits successfully and the listed files are still intact. I/O errors,
+incomplete outputs, and consumer failures exit 1 without replacing an existing
+destination.
+
 ## Verified module index transfer
 
 `trureturing-compiler-publication promote-module-index [--check-published] compiler|report VERSION` reads the matching `LEAN_COMPILER_VERIFIED_INDEX_SHA256` or `LEAN_REPORT_VERIFIED_INDEX_SHA256`. The protected publisher supplies that digest from verification or report readback. The addressed release and its source tag must match the digest-checked staged index. Reports must also name the corresponding compiler version and share history with the current report. Every physical shard must be available with the declared length and digest.
