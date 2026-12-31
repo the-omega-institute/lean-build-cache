@@ -19108,6 +19108,202 @@ fn read_checkpoint_range<I: CheckpointRangeIo>(
     reader.bytes.copy_buffer(buf)
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn lane_owners<V:ReleaseRow+MemberFile>(
+    names:Seq<V>,group:PathText,index:usize,owners:Seq<usize>,
+)->Seq<usize> decreases names.len(){
+    if names.len()==0{owners}
+    else{
+        let matches=names[0].text() matches Some(text) && text@==group;
+        lane_owners(names.drop_first(),group,index,if matches{owners.push(index)}else{owners})
+    }
+}
+spec fn shard_owners<V:ReleaseRow+MemberFile>(
+    lanes:Seq<V>,group:PathText,index:usize,owners:Seq<usize>,
+)->RestoreResult<V,Seq<usize>> decreases lanes.len(){
+    if lanes.len()==0{Ok(owners)}
+    else{match lanes[0].list(){
+        None=>Err(V::diagnostic("invalid lane"@)),
+        Some(names)=>shard_owners(lanes.drop_first(),group,(index+1) as usize,lane_owners(names@,group,index,owners)),
+    }}
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ensures
+    final(owners)@==lane_owners(names@,group@,index,old(owners)@),
+))]
+fn collect_lane_owners<V: ReleaseRow + MemberFile>(
+    names: &[V], group: &str, index: usize, owners: &mut Vec<usize>,
+) {
+    let mut left = names;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant lane_owners(names@,group@,index,old(owners)@)==lane_owners(left@,group@,index,owners@),
+        decreases left.len(),
+    ))]
+    while !left.is_empty() {
+        #[cfg(verus_keep_ghost)]
+        proof! { reveal_with_fuel(lane_owners,2); }
+        if matches!(left[0].as_text(), Some(name) if name == group) {
+            owners.push(index);
+        }
+        left = &left[1..];
+    }
+}
+
+// The complete list is scanned even after a match. A later malformed lane
+// takes precedence over the assignment diagnostic.
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    match r{Err(e)=>Err(e),Ok(owners)=>Ok(owners@)}==shard_owners(lanes@,group@,0,Seq::empty())
+))]
+fn collect_shard_owners<V: ReleaseRow + MemberFile>(lanes: &[V], group: &str) -> RestoreResult<V, Vec<usize>> {
+    let mut owners = Vec::new();
+    let mut index = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        vstd::assert_seqs_equal!(lanes@.skip(0), lanes@);
+        vstd::assert_seqs_equal!(owners@, Seq::<usize>::empty());
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant index<=lanes.len(), shard_owners(lanes@,group@,0,Seq::empty())
+            ==shard_owners(lanes@.skip(index as int),group@,index,owners@),
+        decreases lanes.len()-index,
+    ))]
+    while index < lanes.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            reveal_with_fuel(shard_owners,2);
+            let suffix=lanes@.skip(index as int);
+            assert(suffix[0]==lanes@[index as int]);
+            assert(suffix.drop_first()==lanes@.skip(index as int+1));
+        }
+        let Some(names) = lanes[index].array() else {
+            return Err(V::problem("invalid lane"));
+        };
+        collect_lane_owners(names, group, index, &mut owners);
+        index += 1;
+    }
+    Ok(owners)
+}
+
+struct ShardPublisherConfig<P> {
+    source: String,
+    version: String,
+    lane: usize,
+    count: usize,
+    stager: P,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait ShardPublisherIo<V:ReleaseRow>:Sized{
+    type Arg;
+    type Path;
+    spec fn worker(self)->(Self,RestoreResult<V,()>);
+    spec fn text(arg:&Self::Arg)->Option<&str>;
+    spec fn number(text:PathText)->RestoreResult<V,usize>;
+    spec fn protected(self,key:PathText)->(Self,Option<Self::Path>);
+    spec fn absolute(path:&Self::Path)->bool;
+    spec fn regular(self,path:&Self::Path)->(Self,bool);
+    fn check_worker(&mut self)->(r:RestoreResult<V,()>) ensures (*final(self),r)==old(self).worker();
+    fn lane_text(arg:&Self::Arg)->(s:Option<&str>) ensures s==Self::text(arg);
+    fn lane_number(text:&str)->(r:RestoreResult<V,usize>) ensures r==Self::number(text@);
+    fn protected_path(&mut self,key:&str)->(p:Option<Self::Path>) ensures (*final(self),p)==old(self).protected(key@);
+    fn absolute_path(path:&Self::Path)->(b:bool) ensures b==Self::absolute(path);
+    fn stager_file(&mut self,path:&Self::Path)->(b:bool) ensures (*final(self),b)==old(self).regular(path);
+}
+
+spec fn shard_publisher_fields<V:ReleaseRow,P>(
+    plan:&V,lane:usize,count:usize,stager:P,
+)->RestoreResult<V,(PathText,PathText,usize,usize,P)> {
+    match plan.at("source"@).as_name(){
+        None=>Err(V::diagnostic("invalid source"@)),
+        Some(source)=>match plan.at("version"@).as_name(){
+            None=>Err(V::diagnostic("invalid version"@)),
+            Some(version)=>Ok((source@,version@,lane,count,stager)),
+        }
+    }
+}
+spec fn shard_publisher_path<V:ReleaseRow,I:ShardPublisherIo<V>>(
+    io:I,plan:&V,lane:usize,count:usize,
+)->(I,RestoreResult<V,(PathText,PathText,usize,usize,I::Path)>){
+    match io.protected("TRURETURING_COMPILER_SHARD_STAGER"@){
+        (a,None)=>(a,Err(V::diagnostic("missing protected shard stager"@))),
+        (a,Some(path))=>if !I::absolute(&path){(a,Err(V::diagnostic("invalid compiler shard stager"@)))}
+            else{match a.regular(&path){
+                (b,false)=>(b,Err(V::diagnostic("invalid compiler shard stager"@))),
+                (b,true)=>(b,shard_publisher_fields(plan,lane,count,path)),
+            }},
+    }
+}
+
+spec fn checked_shard_publisher<V:ReleaseRow+MemberFile,I:ShardPublisherIo<V>>(
+    io:I,plan:&V,group:PathText,arg:&I::Arg,
+)->(I,RestoreResult<V,(PathText,PathText,usize,usize,I::Path)>){
+    match io.worker(){
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok(()))=>match I::text(arg){
+            None=>(a,Err(V::diagnostic("invalid lane"@))),
+            Some(text)=>match I::number(text@){
+                Err(e)=>(a,Err(e)),
+                Ok(lane)=>match plan.at("lanes"@).list(){
+                    None=>(a,Err(V::diagnostic("missing compiler lanes"@))),
+                    Some(lanes)=>match shard_owners(lanes@,group,0,Seq::empty()){
+                        Err(e)=>(a,Err(e)),
+                        Ok(owners)=>if lane<lanes@.len() && owners.contains(lane) && owners.len()==1{
+                            shard_publisher_path(a,plan,lane,lanes@.len() as usize)
+                        }else{(a,Err(V::diagnostic("compiler shard not assigned to this lane"@)))},
+                    },
+                },
+            },
+        },
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait ShardPublisherIo<V: ReleaseRow> {
+    type Arg;
+    type Path;
+    fn check_worker(&mut self) -> RestoreResult<V, ()>;
+    fn lane_text(arg: &Self::Arg) -> Option<&str>;
+    fn lane_number(text: &str) -> RestoreResult<V, usize>;
+    fn protected_path(&mut self, key: &str) -> Option<Self::Path>;
+    fn absolute_path(path: &Self::Path) -> bool;
+    fn stager_file(&mut self, path: &Self::Path) -> bool;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(io),match r{
+        Err(e)=>Err(e), Ok(row)=>Ok((row.source@,row.version@,row.lane,row.count,row.stager)),
+    })==checked_shard_publisher(*old(io),plan,group@,arg),
+))]
+fn make_shard_publisher<V: ReleaseRow + MemberFile, I: ShardPublisherIo<V>>(
+    io: &mut I, plan: &V, group: &str, arg: &I::Arg,
+) -> RestoreResult<V, ShardPublisherConfig<I::Path>> {
+    io.check_worker()?;
+    let Some(text) = I::lane_text(arg) else { return Err(V::problem("invalid lane")); };
+    let lane = I::lane_number(text)?;
+    let Some(lanes) = plan.get_field("lanes").array() else {
+        return Err(V::problem("missing compiler lanes"));
+    };
+    let owners = collect_shard_owners(lanes, group)?;
+    if !owns_shard(lane, lanes.len(), owners.contains(&lane), owners.len() == 1) {
+        return Err(V::problem("compiler shard not assigned to this lane"));
+    }
+    let Some(stager) = io.protected_path("TRURETURING_COMPILER_SHARD_STAGER") else {
+        return Err(V::problem("missing protected shard stager"));
+    };
+    if !I::absolute_path(&stager) || !io.stager_file(&stager) {
+        return Err(V::problem("invalid compiler shard stager"));
+    }
+    let Some(source) = plan.text_field("source") else { return Err(V::problem("invalid source")); };
+    let Some(version) = plan.text_field("version") else { return Err(V::problem("invalid version")); };
+    Ok(ShardPublisherConfig {
+        source: source.to_owned(), version: version.to_owned(), lane, count: lanes.len(), stager,
+    })
+}
+
 // Both kinds pass through this reader. It does not perform a compiler
 // checkout check or reinterpret the caller's source_only flag.
 struct PartialPlan<'a> {
@@ -35632,45 +35828,210 @@ pub mod runtime {
         Ok(())
     }
 
-    struct ShardPublisher {
-        source: String,
-        version: String,
-        lane: usize,
-        count: usize,
-        stager: PathBuf,
+    type ShardPublisher = ShardPublisherConfig<PathBuf>;
+
+    impl ShardPublisherIo<Value> for UnitReceipts {
+        type Arg = OsString;
+        type Path = PathBuf;
+
+        // verus-boundary 6883fdcd4d712c6f6f57afb1168ebd13a87a516fb68b33a888b5333e2ca7f21b Forward the original protected compiler worker authorization result.
+        fn check_worker(&mut self) -> Result<()> {
+            crate::module_publication::runtime::check_compiler_worker()
+        }
+
+        // verus-boundary 0351af0154ccb5b564293eb5432144fce2769ce426345c71f1f4d5a5cae28954 Expose the native argument's Unicode slice or the original missing text.
+        fn lane_text(arg: &OsString) -> Option<&str> {
+            arg.to_str()
+        }
+
+        // verus-boundary 001c67165b3c56762b3919837dd1f438c842345a6563c5b74af02845bf231d9b Parse the lane through the original usize parser and preserve its error.
+        fn lane_number(text: &str) -> Result<usize> {
+            Ok(text.parse::<usize>()?)
+        }
+
+        // verus-boundary d784a3e5f5d539e6d2b7ce14aa746376049a09857cd2f64149df9a21b8851f26 Read the named stager variable as an OS string and retain its original bytes.
+        fn protected_path(&mut self, key: &str) -> Option<PathBuf> {
+            env::var_os(key).map(PathBuf::from)
+        }
+
+        // verus-boundary 6a6f3c0c4834d57bce87ab3affaa9f59e05eb3f57e507cf4997d31e5fb25d352 Expose the native absolute path predicate.
+        fn absolute_path(path: &PathBuf) -> bool {
+            path.is_absolute()
+        }
+
+        // verus-boundary 75139be42f89f4430f390696c67585eaca09623130114adcaca4964140fe6901 Observe whether the native stager path names a file with the original symlink behavior.
+        fn stager_file(&mut self, path: &PathBuf) -> bool {
+            path.is_file()
+        }
     }
 
     impl ShardPublisher {
+        // verus-boundary 71a0db7e13abc7d5f280b19a5730287d4aa38857c9d43878d15621be41b8f340 Bind worker authorization, the OS argument and the protected stager to make_shard_publisher.
         fn new(plan: &Value, group: &str, lane: &OsString) -> Result<Self> {
-            crate::module_publication::runtime::check_compiler_worker()?;
-            let lane = lane.to_str().ok_or("invalid lane")?.parse::<usize>()?;
-            let lanes = plan["lanes"].as_array().ok_or("missing compiler lanes")?;
-            let mut owners = Vec::new();
-            for (index, names) in lanes.iter().enumerate() {
-                for name in names.as_array().ok_or("invalid lane")? {
-                    if name == group {
-                        owners.push(index);
-                    }
-                }
-            }
-            if !owns_shard(lane, lanes.len(), owners.contains(&lane), owners.len() == 1) {
-                return Err("compiler shard not assigned to this lane".into());
-            }
-            let stager = PathBuf::from(
-                env::var_os("TRURETURING_COMPILER_SHARD_STAGER")
-                    .ok_or("missing protected shard stager")?,
-            );
-            if !stager.is_absolute() || !stager.is_file() {
-                return Err("invalid compiler shard stager".into());
-            }
-            Ok(Self {
-                source: field(plan, "source")?.into(),
-                version: field(plan, "version")?.into(),
-                lane,
-                count: lanes.len(),
-                stager,
-            })
+            make_shard_publisher(&mut UnitReceipts, plan, group, lane)
         }
+    }
+
+    #[cfg(test)]
+    #[derive(Default)]
+    struct ShardWriterProbe(ArchiveProbe);
+
+    #[cfg(test)]
+    impl ShardPublisherIo<Value> for ShardWriterProbe {
+        type Arg = OsString;
+        type Path = PathBuf;
+        fn check_worker(&mut self) -> Result<()> {
+            self.0.hit("worker")
+        }
+        fn lane_text(arg: &OsString) -> Option<&str> {
+            arg.to_str()
+        }
+        fn lane_number(text: &str) -> Result<usize> {
+            Ok(text.parse()?)
+        }
+        fn protected_path(&mut self, key: &str) -> Option<PathBuf> {
+            assert_eq!(key, "TRURETURING_COMPILER_SHARD_STAGER");
+            self.0.hit("stager").ok()?;
+            self.0.result.as_ref()?.as_str().map(PathBuf::from)
+        }
+        fn absolute_path(path: &PathBuf) -> bool {
+            path.is_absolute()
+        }
+        fn stager_file(&mut self, path: &PathBuf) -> bool {
+            assert_eq!(path, &PathBuf::from("/worker/stager"));
+            self.0.hit("file").is_ok()
+        }
+    }
+
+    #[test]
+    fn worker_archive_shard_writer_auth_and_lane_errors() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let mut probe = ShardWriterProbe(ArchiveProbe {
+            fail: Some("worker"),
+            ..Default::default()
+        });
+        let bad_arg = OsString::from_vec(vec![0xff]);
+        let run = |io: &mut ShardWriterProbe, plan: &Value, arg: &OsString| {
+            make_shard_publisher(io, plan, "A", arg)
+                .err()
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(run(&mut probe, &Value::Null, &bad_arg), "worker");
+        probe.0.fail = None;
+        assert_eq!(run(&mut probe, &Value::Null, &bad_arg), "invalid lane");
+        let bad_number = "18446744073709551616";
+        assert_eq!(
+            run(&mut probe, &Value::Null, &bad_number.into()),
+            bad_number.parse::<usize>().unwrap_err().to_string()
+        );
+        assert_eq!(
+            run(&mut probe, &Value::Null, &"0".into()),
+            "missing compiler lanes"
+        );
+        for lanes in [
+            json!([["A"], null]),
+            json!([[0], {}]),
+            json!([["A", "A"], false]),
+        ] {
+            assert_eq!(
+                run(&mut probe, &json!({"lanes":lanes}), &"0".into()),
+                "invalid lane"
+            );
+        }
+        for lanes in [
+            json!([]),
+            json!([["A", "A"]]),
+            json!([["A"], ["A"]]),
+            json!([[], ["A"]]),
+        ] {
+            assert_eq!(
+                run(&mut probe, &json!({"lanes":lanes}), &"0".into()),
+                "compiler shard not assigned to this lane"
+            );
+        }
+        assert!(probe.0.calls.iter().all(|&s| s == "worker"));
+    }
+
+    #[test]
+    fn worker_archive_shard_writer_stager_and_identity_order() -> Result<()> {
+        let mut plan = json!({"lanes":[["A",1],["B"]],"source":null,"version":null});
+        let lane = OsString::from("+0");
+        for (path, fail, error, calls) in [
+            (
+                None,
+                None,
+                "missing protected shard stager",
+                &["worker", "stager"][..],
+            ),
+            (
+                Some("stager"),
+                None,
+                "invalid compiler shard stager",
+                &["worker", "stager"],
+            ),
+            (
+                Some("/worker/stager"),
+                Some("file"),
+                "invalid compiler shard stager",
+                &["worker", "stager", "file"],
+            ),
+            (
+                Some("/worker/stager"),
+                None,
+                "invalid source",
+                &["worker", "stager", "file"],
+            ),
+        ] {
+            let mut probe = ShardWriterProbe(ArchiveProbe {
+                result: path.map(|p| json!(p)),
+                fail,
+                ..Default::default()
+            });
+            assert_eq!(
+                make_shard_publisher(&mut probe, &plan, "A", &lane)
+                    .err()
+                    .unwrap()
+                    .to_string(),
+                error
+            );
+            assert_eq!(probe.0.calls, calls);
+        }
+        plan["source"] = json!("head");
+        let mut probe = ShardWriterProbe(ArchiveProbe {
+            result: Some(json!("/worker/stager")),
+            ..Default::default()
+        });
+        assert_eq!(
+            make_shard_publisher(&mut probe, &plan, "A", &lane)
+                .err()
+                .unwrap()
+                .to_string(),
+            "invalid version"
+        );
+        plan["version"] = json!("tag");
+        let config = make_shard_publisher(&mut probe, &plan, "A", &lane)?;
+        assert_eq!(
+            (
+                config.source,
+                config.version,
+                config.lane,
+                config.count,
+                config.stager
+            ),
+            (
+                "head".into(),
+                "tag".into(),
+                0,
+                2,
+                PathBuf::from("/worker/stager")
+            )
+        );
+        Ok(())
+    }
+
+    impl ShardPublisher {
 
         fn stage(
             &self,
