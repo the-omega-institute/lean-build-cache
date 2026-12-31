@@ -981,6 +981,121 @@ fn render_page<'a, V: PageIndex<'a>>(
     })
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait PageRead<V:Fields>:Sized{
+    spec fn checked(self)->(Self,PageResult<V,Option<String>>);
+    spec fn image(self,report:bool,label:Option<Text>,legacy:bool)->(Self,PageResult<V,Page>);
+    fn read(&mut self)->(out:PageResult<V,Option<String>>) ensures
+        (*final(self),out)==old(self).checked();
+    fn draw(&mut self,report:bool,label:Option<&str>,legacy:bool)->(out:PageResult<V,Page>) ensures
+        (*final(self),out)==old(self).image(report,optional(label),legacy);
+}
+spec fn optional(s:Option<&str>)->Option<Text>{
+    match s{None=>None,Some(v)=>Some(v@)}
+}
+spec fn original(name:Option<&str>)->bool{
+    match name{
+        None=>false,
+        Some(t)=>{
+            let b=t.spec_bytes();
+            let c="Lean 编译缓存 · ".spec_bytes();
+            let r="Lean 模块报告 · ".spec_bytes();
+            (b.len()>=c.len() && b.take(c.len() as int)==c) ||
+            (b.len()>=r.len() && b.take(r.len() as int)==r)
+        }
+    }
+}
+spec fn full(p:Page)->Text{
+    if p.navigation@.len()==0 {p.content@}else{p.navigation@+" · "@+p.content@}
+}
+spec fn revision_for<V:Fields>(row:&V,page:Page,prior:Option<Page>)->Option<(Text,Text)>{
+    let name=optional(row.field("name"@));
+    let body=optional(row.field("body"@));
+    let exact=name==Some(page.title@)&&body==Some(full(page));
+    let stored=match prior{None=>false, Some(p)=>name==Some(p.title@) &&
+        (body==Some(full(p)) || body==Some(p.content@))};
+    if exact || stored {None}else{Some((page.title@,full(page)))}
+}
+spec fn planned<V:Fields,I:PageRead<V>>(io:I,row:&V,report:bool)
+    ->(I,PageResult<V,Option<(Text,Text)>>){
+    match io.checked(){
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok(v))=>{
+            let label=match v{None=>None,Some(s)=>Some(s@)};
+            match a.image(report,label,false){
+                (b,Err(e))=>(b,Err(e)),
+                (b,Ok(p))=>if original(row.field("name"@)){
+                    match b.image(report,label,true){
+                        (c,Err(e))=>(c,Err(e)),
+                        (c,Ok(prior))=>(c,Ok(revision_for(row,p,Some(prior)))),
+                    }
+                }else{(b,Ok(revision_for(row,p,None)))}
+            }
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait PageRead<V: Fields> {
+    fn read(&mut self) -> PageResult<V, Option<String>>;
+    fn draw(&mut self, report: bool, label: Option<&str>, legacy: bool) -> PageResult<V, Page>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(yes=>ensures yes==original(name)))]
+fn old_title(name: Option<&str>) -> bool {
+    match name {
+        None => false,
+        Some(s) => begins(s, "Lean 编译缓存 · ") || begins(s, "Lean 模块报告 · "),
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    planned(*old(io),row,report)==(*final(io),match out{
+        Err(e)=>Err(e),Ok(None)=>Ok(None),Ok(Some((name,body)))=>Ok(Some((name@,body@))),
+    }),
+))]
+fn plan_update<V: Fields, I: PageRead<V>>(
+    io: &mut I,
+    row: &V,
+    report: bool,
+) -> PageResult<V, Option<(String, String)>> {
+    let lock = io.read()?;
+    let label = match &lock {
+        None => None,
+        Some(s) => Some(s.as_str()),
+    };
+    let page = io.draw(report, label, false)?;
+    let body = page.body();
+    let name = row.text("name");
+    let prior = if old_title(name) {
+        Some(io.draw(report, label, true)?)
+    } else {
+        None
+    };
+    let stored = row.text("body");
+    let (title, with_link, without_link) = match prior {
+        Some(p) => (
+            name == Some(p.title.as_str()),
+            stored == Some(p.body().as_str()),
+            stored == Some(p.content.as_str()),
+        ),
+        None => (false, false, false),
+    };
+    if keep_page(
+        name == Some(page.title.as_str()),
+        stored == Some(body.as_str()),
+        title,
+        with_link,
+        without_link,
+    ) {
+        Ok(None)
+    } else {
+        Ok(Some((page.title, body)))
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -1309,30 +1424,25 @@ pub mod runtime {
         );
     }
 
+    impl PageRead<Value> for &Value {
+        // verus-boundary a527a6a41073f1e2c3e10a4f47aa57623f01b9f58ad7813b06bb4fe7eeaafd5b Read the original checkout label for this native index.
+        fn read(&mut self) -> Result<Option<String>> {
+            checkout(self)
+        }
+        // verus-boundary 19554e3a8481eedef3eac85f4840a8286201770641549032af163993da069149 Supply this index and the selected edition and checkout label to render.
+        fn draw(&mut self, report: bool, label: Option<&str>, legacy: bool) -> Result<Page> {
+            render(self, report, label, legacy)
+        }
+    }
+
+    // verus-boundary 0ea39f284632f2e7a217d296c0593cdbe1eee65f2af0b580a1f4fbcb9b387e4b Bind the native JSON references to plan_update and return its unchanged result.
     pub(crate) fn update(
         index: &Value,
         release: &Value,
         report: bool,
     ) -> Result<Option<(String, String)>> {
-        let version = checkout(index)?;
-        let page = render(index, report, version.as_deref(), false)?;
-        let body = page.body();
-        let old = if release["name"]
-            .as_str()
-            .is_some_and(|s| s.starts_with("Lean 编译缓存 · ") || s.starts_with("Lean 模块报告 · "))
-        {
-            Some(render(index, report, version.as_deref(), true)?)
-        } else {
-            None
-        };
-        let keep = keep_page(
-            release["name"] == page.title,
-            release["body"] == body,
-            old.as_ref().is_some_and(|p| release["name"] == p.title),
-            old.as_ref().is_some_and(|p| release["body"] == p.body()),
-            old.as_ref().is_some_and(|p| release["body"] == p.content),
-        );
-        Ok((!keep).then_some((page.title, body)))
+        let mut reader = index;
+        plan_update(&mut reader, release, report)
     }
 
     #[cfg(test)]
@@ -1646,6 +1756,186 @@ pub mod runtime {
             } else {
                 "to locate its file."
             }));
+        }
+    }
+
+    #[cfg(test)]
+    struct PageProbe {
+        lock: Option<String>,
+        fail: usize,
+        calls: Vec<String>,
+    }
+    #[cfg(test)]
+    impl PageRead<Value> for PageProbe {
+        fn read(&mut self) -> Result<Option<String>> {
+            self.calls.push("lock".to_string());
+            if self.fail == 1 {
+                return Err("lock failed".into());
+            }
+            Ok(self.lock.clone())
+        }
+        fn draw(&mut self, report: bool, label: Option<&str>, legacy: bool) -> Result<Page> {
+            self.calls.push(format!("{report}:{label:?}:{legacy}"));
+            if self.fail == self.calls.len() {
+                return Err(if legacy {
+                    "legacy failed"
+                } else {
+                    "render failed"
+                }
+                .into());
+            }
+            Ok(Page {
+                title: if legacy {
+                    "Lean 编译缓存 · old"
+                } else {
+                    "new"
+                }
+                .into(),
+                navigation: "nav".into(),
+                content: "x".into(),
+            })
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn page_update_checks_lock_then_current_then_legacy_and_keeps_the_first_error() {
+        use serde_json::json;
+        let row = json!({"name":"Lean 编译缓存 · old","body":"x"});
+        let log = ["lock", "true:Some(\"v2\"):false", "true:Some(\"v2\"):true"];
+        for fail in 1..=3 {
+            let mut io = PageProbe {
+                fail,
+                lock: Some("v2".into()),
+                calls: vec![],
+            };
+            let e = plan_update(&mut io, &row, true).unwrap_err();
+            assert_eq!(
+                e.to_string(),
+                ["lock failed", "render failed", "legacy failed"][fail - 1]
+            );
+            assert_eq!(io.calls, &log[..fail]);
+        }
+    }
+    #[cfg(test)]
+    #[test]
+    fn page_update_requests_only_exact_legacy_prefixes_and_reuses_the_same_label() {
+        use serde_json::json;
+        for (name, legacy) in [
+            (json!("Lean 编译缓存 · "), true),
+            (json!("Lean 模块报告 · unknown"), true),
+            (json!("Lean 模块报告 ·"), false),
+            (json!(" Lean 编译缓存 · old"), false),
+            (json!("Lean 编译缓存"), false),
+            (json!("Lean module report · old"), false),
+            (json!(true), false),
+            (json!(null), false),
+        ] {
+            let mut io = PageProbe {
+                fail: 0,
+                lock: None,
+                calls: vec![],
+            };
+            let patch = plan_update(&mut io, &json!({"name":name}), false).unwrap();
+            assert_eq!(patch, Some(("new".into(), "nav · x".into())));
+            let mut log = vec!["lock", "false:None:false"];
+            if legacy {
+                log.push("false:None:true");
+            }
+            assert_eq!(io.calls, log);
+        }
+    }
+    #[cfg(test)]
+    #[test]
+    fn page_update_keeps_only_matching_pairs_and_legacy_content_without_navigation() {
+        use serde_json::json;
+        for report in [true, false] {
+            let index = page_index(report);
+            let page = render(&index, report, None, false).unwrap();
+            let old = render(&index, report, None, true).unwrap();
+            for (name, body, keep) in [
+                (json!(page.title), json!(page.body()), true),
+                (
+                    json!(page.title),
+                    json!(page.content),
+                    page.navigation.is_empty(),
+                ),
+                (json!(old.title), json!(old.body()), true),
+                (json!(old.title), json!(old.content), true),
+                (json!(old.title), json!(page.body()), false),
+                (json!(page.title), json!(old.content), false),
+                (json!(format!("{} ", old.title)), json!(old.content), false),
+                (json!(old.title), json!(format!("{}\n", old.body())), false),
+                (json!(page.title), json!(null), false),
+                (json!(false), json!(page.body()), false),
+            ] {
+                let patch = update(&index, &json!({"name":name,"body":body}), report).unwrap();
+                assert_eq!(patch, (!keep).then(|| (page.title.clone(), page.body())));
+            }
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn page_report_overflow_uses_the_build_repository_and_preserves_all_three_editions() {
+        use serde_json::json;
+        use sha2::{Digest, Sha256};
+        let source = "a".repeat(40);
+        let tag = format!("lean-modules-{source}-report");
+        let mut shards = json!({});
+        for i in 0..52 {
+            let owner = match i {
+                1 => tag.clone(),
+                0..34 => format!("{tag}-part-2"),
+                _ => format!("lean-modules-{:040x}-report-part-3", i % 17),
+            };
+            shards[i.to_string()] = json!({"members":["A"],"version":owner,"asset":format!("foo x+{i}π"),"bytes":1400000000+i});
+        }
+        shards["1"]["assembly"] = json!(true);
+        shards["1"]["key"] = json!("v4.36.0-rc.1-1.tar.gz-report");
+        let index = json!({"source":source,"version":tag,"shards":shards,"targets":{},"kind":"report"});
+        let page = render(&index, true, Some("v4.33.0"), false).unwrap();
+        let legacy = render(&index, true, Some("v4.33.0"), true).unwrap();
+
+        let original = "https://github.com/the-omega-institute/trureturing/";
+        let repo = option_env!("LEAN_CACHE_REPOSITORY").unwrap_or("the-omega-institute/trureturing");
+        let expected = format!("https://github.com/{repo}/");
+        for (title, body, links, hash) in [
+            (
+                &page.title,
+                page.body(),
+                53,
+                "8c22689eb6687db631d71c7b0f614ab83d8b18242d3cf52726a1030bd6ce5ea2",
+            ),
+            (
+                &legacy.title,
+                legacy.body(),
+                53,
+                "b9af5b1242d2ae49870a9593d4e7fa1c3604a5d285aae52ccde7e392f1752740",
+            ),
+            (
+                &legacy.title,
+                legacy.content.clone(),
+                52,
+                "2d50de06a2441387b90e69fc25451050ca477120899a32139cb49a3db44c7a07",
+            ),
+        ] {
+            assert_eq!(body.matches("https://github.com/").count(), links);
+            assert_eq!(body.matches(&expected).count(), links);
+            assert_eq!(
+                format!(
+                    "{:x}",
+                    Sha256::digest(body.replace(&expected, original).as_bytes())
+                ),
+                hash
+            );
+            let stored = json!({"name":title,"body":body});
+            assert_eq!(update(&index, &stored, true).unwrap(), None);
+            let stale = json!({"name":title,"body":format!("{body} ")});
+            assert_eq!(
+                update(&index, &stale, true).unwrap(),
+                Some((page.title.clone(), page.body()))
+            );
         }
     }
 }
