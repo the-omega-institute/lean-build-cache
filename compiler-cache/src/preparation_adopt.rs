@@ -34,14 +34,14 @@ fn transport() -> &'static str {
 }
 
 pub mod runtime {
+    use super::artifact_matches;
+    use super::producer_matches;
     #[cfg(not(verus_keep_ghost))]
     use super::transport;
     #[cfg(not(verus_keep_ghost))]
-    use super::{artifact_matches, producer_matches};
-    #[cfg(not(verus_keep_ghost))]
     use crate::pr_preparation::runtime::{check_source, same_id};
-    #[cfg(not(verus_keep_ghost))]
-    use crate::pr_preparation::{PrState, pr_state, source_attempt};
+    use crate::pr_preparation::source_attempt;
+    use crate::pr_preparation::{PrState, pr_state};
     use crate::publication_policy::{commit_id, lowercase_hex};
     #[cfg(not(verus_keep_ghost))]
     use serde_json::{Value, json};
@@ -68,6 +68,17 @@ pub mod runtime {
     #[cfg(verus_keep_ghost)]
     verus! {
     trait Frame:Sized{
+        spec fn boolean(self)->Option<bool>;
+        spec fn named(namespace:&str,pr:&str,head:&str)->String;
+        fn flag(&self)->(b:Option<bool>) ensures b==self.boolean();
+        fn unsigned(&self)->(b:bool) ensures b==self.digits().is_some();
+        fn name(namespace:&str,pr:&str,head:&str)->(s:String) ensures s==Self::named(namespace,pr,head);
+
+        spec fn raw(self)->Option<Seq<char>>;
+        spec fn digits(self)->Option<Seq<char>>;
+        fn identified(&self,expected:&str)->(b:bool)
+            ensures b==(self.raw()==Some(expected@)||self.digits()==Some(expected@));
+
         spec fn reference(repo:&str,workflow:&str,target:&str)->String;
         fn workflow(repo:&str,workflow:&str,target:&str)->(s:String) ensures s==Self::reference(repo,workflow,target);
 
@@ -92,6 +103,10 @@ pub mod runtime {
     }
     #[cfg(not(verus_keep_ghost))]
     trait Frame {
+        fn flag(&self) -> Option<bool>;
+        fn unsigned(&self) -> bool;
+        fn name(namespace: &str, pr: &str, head: &str) -> String;
+        fn identified(&self, expected: &str) -> bool;
         fn workflow(repo: &str, workflow: &str, target: &str) -> String;
         fn count(&self) -> Option<usize>;
         fn has(&self, key: &str) -> bool;
@@ -103,6 +118,22 @@ pub mod runtime {
     }
     #[cfg(not(verus_keep_ghost))]
     impl Frame for Value {
+        // verus-boundary 74d2aedb16e63d9d4e8d43ada2b0735508dc335e3f90f3259299258864bbfe25 Project the native JSON boolean without coercion.
+        fn flag(&self) -> Option<bool> {
+            self.as_bool()
+        }
+        // verus-boundary eff023eb26f532e9dc03864cb571529aca92b08bd6a82ac35beb0487a0ca0116 Use the native unsigned JSON number test, with a decimal representation exactly for u64 values.
+        fn unsigned(&self) -> bool {
+            self.is_u64()
+        }
+        // verus-boundary 6f39139f26e6f63d978702a49c597174b17a6a7f9c144726be32c52d753c0681 Format the namespace, PR and head with literal hyphens using native strings.
+        fn name(namespace: &str, pr: &str, head: &str) -> String {
+            format!("{namespace}-{pr}-{head}")
+        }
+        // verus-boundary cea9c20e0c25fe523ba318a20cb35a37fd6a9f42644e9fc4a26222931be4e9d6 Forward to pr_preparation::runtime::same_id for exact string or decimal u64 identity.
+        fn identified(&self, expected: &str) -> bool {
+            same_id(self, expected)
+        }
         // verus-boundary 643be37d145b5c5423008280ecc9359dc26486c9b898b253a1654b502ccae938 Format the native repository, workflow and target as repository/workflow@target.
         fn workflow(repo: &str, workflow: &str, target: &str) -> String {
             format!("{repo}/{workflow}@{target}")
@@ -325,6 +356,8 @@ pub mod runtime {
     trait Host:Sized{
         type V:Frame;
         type Error;
+        spec fn read(self,key:Seq<char>)->(Self,Result<String,Self::Error>);
+        fn variable(&mut self,key:&str)->(r:Result<String,Self::Error>) ensures (*final(self),r)==old(self).read(key@);
         spec fn message(s:&str)->Self::Error;
         spec fn validated(self,value:Self::V)->(Self,Result<(),Self::Error>);
         fn reject(s:&'static str)->(e:Self::Error) ensures e==Self::message(s);
@@ -350,6 +383,7 @@ pub mod runtime {
 
     #[cfg(not(verus_keep_ghost))]
     trait Host {
+        fn variable(&mut self, key: &str) -> Result<String, Self::Error>;
         type V: Frame;
         type Error;
         fn reject(s: &'static str) -> Self::Error;
@@ -359,6 +393,10 @@ pub mod runtime {
     struct Native;
     #[cfg(not(verus_keep_ghost))]
     impl Host for Native {
+        // verus-boundary 63846f142fe9f2116d7f46db21f0399ee8b36fce3661f22aee6ab3895ee93a71 Read the requested Unicode environment value or propagate its native lookup error.
+        fn variable(&mut self, key: &str) -> Outcome<String> {
+            Ok(env::var(key)?)
+        }
         type V = Value;
         type Error = Box<dyn Error>;
         // verus-boundary bec3c97e11864712af9ae8494e866e1c7e0a088d885ca8e79ebecd21c6d5328f Convert the original static diagnostic to a boxed native error.
@@ -391,97 +429,240 @@ pub mod runtime {
         Ok(())
     }
 
-    #[cfg(not(verus_keep_ghost))]
-    fn admit(facts: &Value) -> Outcome<&'static str> {
-        let source = &facts["source"];
-        let rt = &facts["runtime"];
-        let branch = text(source, "target_ref")
-            .strip_prefix("refs/heads/")
-            .unwrap_or("");
-        match text(facts, "operation") {
-            "identity" => identity(&mut Native, &facts["value"], &facts["context"])?,
-            "producer" => {
-                let run = &facts["producer"];
-                require(
-                    producer_matches(
-                        same_id(&run["id"], text(rt, "run")),
-                        same_id(&run["run_attempt"], text(rt, "attempt")),
-                        run["event"] == "workflow_dispatch",
-                        run["path"] == WORKFLOW,
-                        run["head_sha"] == rt["sha"],
-                        run["head_branch"] == branch,
-                    ),
-                    "preparation producer attempt identity differs",
-                )?;
-            }
-            "artifact" => {
-                let detail = &facts["detail"];
-                let namespace = if facts["sharded"] == true {
-                    "lean-pr-preparation-shards-v1"
-                } else {
-                    "lean-pr-preparation"
-                };
-                let name = format!(
-                    "{namespace}-{}-{}",
-                    text(source, "pr"),
-                    text(source, "head")
-                );
-                require(
-                    artifact_matches(
-                        detail["id"].is_u64() && detail["id"] == facts["artifact"]["id"],
-                        detail["name"] == name,
-                        detail["expired"] == false,
-                        same_id(&detail["workflow_run"]["id"], text(rt, "run")),
-                        detail["workflow_run"]["head_sha"] == rt["sha"],
-                    ),
-                    "artifact is expired or does not bind the producer run",
-                )?;
-                if facts["producer"]["status"] != "completed"
-                    || facts["producer"]["conclusion"] != "success"
-                {
-                    return Ok("not-ready");
-                }
-            }
-            "pr" => {
-                let pr = &facts["pr"];
-                require(
-                    source["repository"] == env::var("GITHUB_REPOSITORY")?,
-                    "foreign source repository",
-                )?;
-                require(
-                    pr["number"].is_u64() && same_id(&pr["number"], text(source, "pr")),
-                    "source PR identity differs",
-                )?;
-                let state = pr_state(
-                    pr["state"] == "open",
-                    pr["merged"] == true,
-                    facts["merged"] == true,
-                    true,
-                    pr["head"]["sha"] == source["head"],
-                    pr["base"]["ref"] == branch,
-                    pr["base"]["repo"]["full_name"] == source["repository"],
-                );
-                require(
-                    matches!(state, PrState::Eligible),
-                    "PR head or target changed, or PR is no longer open",
-                )?;
-            }
-            "source-attempt" => {
-                let src = &facts["attempt"];
-                require(
-                    source_attempt(
-                        same_id(&src["id"], text(source, "source_run")),
-                        same_id(&src["run_attempt"], text(source, "source_attempt")),
-                        src["event"] == "pull_request",
-                        src["head_sha"] == source["head"],
-                        src["path"] == WORKFLOW,
-                    ),
-                    "source run does not bind the PR head and workflow",
-                )?;
-            }
-            _ => return Err("unknown preparation observation".into()),
+    const BAD_PRODUCER: &str = "preparation producer attempt identity differs";
+    const BAD_ATTEMPT: &str = "source run does not bind the PR head and workflow";
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn identified<V:Frame>(v:V,expected:&str)->bool{
+        v.raw()==Some(expected@)||v.digits()==Some(expected@)
+    }
+    spec fn exact<V:Frame>(v:&V,key:Seq<char>,expected:&str)->bool{
+        v.property(key) matches Some(t) && t@==expected@
+    }
+    spec fn branch_of<V:Frame>(source:&V)->&str{
+        match V::suffix(content(source,"target_ref"@),"refs/heads/"){Some(s)=>s,None=>""}
+    }
+    spec fn producer_ok<V:Frame>(facts:&V)->bool{
+        let rt=facts.at("runtime"@);
+        let run=facts.at("producer"@);
+        identified(run.at("id"@),content(&rt,"run"@))&&identified(run.at("run_attempt"@),content(&rt,"attempt"@))
+            &&exact(&run,"event"@,"workflow_dispatch")&&exact(&run,"path"@,WORKFLOW)
+            &&run.at("head_sha"@)==rt.at("sha"@)
+            &&exact(&run,"head_branch"@,branch_of(&facts.at("source"@)))
+    }
+    spec fn attempt_ok<V:Frame>(facts:&V)->bool{
+        let source=facts.at("source"@);
+        let run=facts.at("attempt"@);
+        identified(run.at("id"@),content(&source,"source_run"@))
+            &&identified(run.at("run_attempt"@),content(&source,"source_attempt"@))
+            &&exact(&run,"event"@,"pull_request")&&exact(&run,"path"@,WORKFLOW)
+            &&run.at("head_sha"@)==source.at("head"@)
+    }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(b=>ensures b==exact(v,key@,expected),))]
+    fn matches_text<V: Frame>(v: &V, key: &str, expected: &str) -> bool {
+        match v.string(key) {
+            Some(t) => t == expected,
+            None => false,
         }
-        Ok("accepted")
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(s=>ensures s==branch_of(source),))]
+    fn branch<V: Frame>(source: &V) -> &str {
+        match V::strip(text(source, "target_ref"), "refs/heads/") {
+            Some(s) => s,
+            None => "",
+        }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==if producer_ok(facts){Ok(())}else{Err(BAD_PRODUCER)},))]
+    fn producer<V: Frame>(facts: &V) -> Check {
+        let run = facts.field("producer");
+        let rt = facts.field("runtime");
+        require(
+            producer_matches(
+                run.field("id").identified(text(rt, "run")),
+                run.field("run_attempt").identified(text(rt, "attempt")),
+                matches_text(run, "event", "workflow_dispatch"),
+                matches_text(run, "path", WORKFLOW),
+                run.field("head_sha").equal(rt.field("sha")),
+                matches_text(run, "head_branch", branch(facts.field("source"))),
+            ),
+            BAD_PRODUCER,
+        )
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==if attempt_ok(facts){Ok(())}else{Err(BAD_ATTEMPT)},))]
+    fn attempt<V: Frame>(facts: &V) -> Check {
+        let run = facts.field("attempt");
+        let source = facts.field("source");
+        require(
+            source_attempt(
+                run.field("id").identified(text(source, "source_run")),
+                run.field("run_attempt")
+                    .identified(text(source, "source_attempt")),
+                matches_text(run, "event", "pull_request"),
+                run.field("head_sha").equal(source.field("head")),
+                matches_text(run, "path", WORKFLOW),
+            ),
+            BAD_ATTEMPT,
+        )
+    }
+
+    const BAD_ARTIFACT: &str = "artifact is expired or does not bind the producer run";
+    const ACCEPTED: &str = "accepted";
+    const NOT_READY: &str = "not-ready";
+    type Admission = Result<&'static str, &'static str>;
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn inspected<V:Frame>(facts:&V)->Admission{
+        let src=facts.at("source"@);
+        let rt=facts.at("runtime"@);
+        let producer=facts.at("producer"@);
+        let detail=facts.at("detail"@);
+        let run=detail.at("workflow_run"@);
+        let namespace=if facts.at("sharded"@).boolean()==Some(true){"lean-pr-preparation-shards-v1"}else{"lean-pr-preparation"};
+        let name=V::named(namespace,content(&src,"pr"@),content(&src,"head"@));
+        if detail.at("id"@).digits().is_none()||detail.at("id"@)!=facts.at("artifact"@).at("id"@)
+            ||!(detail.property("name"@) matches Some(t) && t@==name@)||detail.at("expired"@).boolean()!=Some(false)
+            ||!identified(run.at("id"@),content(&rt,"run"@))||run.at("head_sha"@)!=rt.at("sha"@){
+            Err(BAD_ARTIFACT)
+        }else if exact(&producer,"status"@,"completed")&&exact(&producer,"conclusion"@,"success"){
+            Ok(ACCEPTED)
+        }else{Ok(NOT_READY)}
+    }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==inspected(facts),))]
+    fn artifact<V: Frame>(facts: &V) -> Admission {
+        let source = facts.field("source");
+        let rt = facts.field("runtime");
+        let detail = facts.field("detail");
+        let namespace = if facts.field("sharded").flag() == Some(true) {
+            "lean-pr-preparation-shards-v1"
+        } else {
+            "lean-pr-preparation"
+        };
+        let name = V::name(namespace, text(source, "pr"), text(source, "head"));
+        let run = detail.field("workflow_run");
+        let id = detail.field("id");
+        require(
+            artifact_matches(
+                id.unsigned() && id.equal(facts.field("artifact").field("id")),
+                matches_text(detail, "name", name.as_str()),
+                detail.field("expired").flag() == Some(false),
+                run.field("id").identified(text(rt, "run")),
+                run.field("head_sha").equal(rt.field("sha")),
+            ),
+            BAD_ARTIFACT,
+        )?;
+        let producer = facts.field("producer");
+        if !matches_text(producer, "status", "completed")
+            || !matches_text(producer, "conclusion", "success")
+        {
+            return Ok(NOT_READY);
+        }
+        Ok(ACCEPTED)
+    }
+
+    const FOREIGN: &str = "foreign source repository";
+    const WRONG_NUMBER: &str = "source PR identity differs";
+    const CHANGED: &str = "PR head or target changed, or PR is no longer open";
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn pull_result<H:Host>(io:H,facts:&H::V)->(H,Result<(),H::Error>){
+        let src=facts.at("source"@);
+        let pr=facts.at("pr"@);
+        let number=pr.at("number"@);
+        let base=pr.at("base"@);
+        let (next,repo)=io.read("GITHUB_REPOSITORY"@);
+        (next,match repo{
+            Err(e)=>Err(e),
+            Ok(r)=>if !(src.property("repository"@) matches Some(s) && s@==r@){
+                Err(H::message(FOREIGN))
+            }else if number.digits().is_none()||!identified(number,content(&src,"pr"@)){
+                Err(H::message(WRONG_NUMBER))
+            }else if pr.at("head"@).at("sha"@)==src.at("head"@)
+                && exact(&base,"ref"@,branch_of(&src))
+                && base.at("repo"@).at("full_name"@)==src.at("repository"@)
+                && (exact(&pr,"state"@,"open")
+                    ||(facts.at("merged"@).boolean()==Some(true)&&pr.at("merged"@).boolean()==Some(true))){
+                Ok(())
+            }else{Err(H::message(CHANGED))},
+        })
+    }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures (*final(io),r)==pull_result(*old(io),facts),))]
+    fn pull<H: Host>(io: &mut H, facts: &H::V) -> Result<(), H::Error> {
+        let source = facts.field("source");
+        let pr = facts.field("pr");
+        let repo = io.variable("GITHUB_REPOSITORY")?;
+        if !matches_text(source, "repository", repo.as_str()) {
+            return Err(H::reject(FOREIGN));
+        }
+        let number = pr.field("number");
+        if !number.unsigned() || !number.identified(text(source, "pr")) {
+            return Err(H::reject(WRONG_NUMBER));
+        }
+        let base = pr.field("base");
+        let state = pr_state(
+            matches_text(pr, "state", "open"),
+            pr.field("merged").flag() == Some(true),
+            facts.field("merged").flag() == Some(true),
+            true,
+            pr.field("head").field("sha").equal(source.field("head")),
+            matches_text(base, "ref", branch(source)),
+            base.field("repo")
+                .field("full_name")
+                .equal(source.field("repository")),
+        );
+        match state {
+            PrState::Eligible => Ok(()),
+            _ => Err(H::reject(CHANGED)),
+        }
+    }
+
+    const UNKNOWN: &str = "unknown preparation observation";
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn admitted<H:Host>(io:H,facts:&H::V)->(H,Result<&'static str,H::Error>){
+        let op=content(facts,"operation"@);
+        if op@=="artifact"@ {
+            (io,match inspected(facts){Ok(status)=>Ok(status),Err(e)=>Err(H::message(e))})
+        }else{
+            let (next,r)=if op@=="identity"@{
+                identity_result(io,&facts.at("value"@),&facts.at("context"@))
+            }else if op@=="pr"@{
+                pull_result(io,facts)
+            }else if op@=="producer"@ {
+                (io,if producer_ok(facts){Ok(())}else{Err(H::message(BAD_PRODUCER))})
+            }else if op@=="source-attempt"@{
+                (io,if attempt_ok(facts){Ok(())}else{Err(H::message(BAD_ATTEMPT))})
+            }else{(io,Err(H::message(UNKNOWN)))};
+            (next,match r{Ok(())=>Ok(ACCEPTED),Err(e)=>Err(e)})
+        }
+    }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures (*final(io),r)==admitted(*old(io),facts),))]
+    fn admit<H: Host>(io: &mut H, facts: &H::V) -> Result<&'static str, H::Error> {
+        let operation = text(facts, "operation");
+        if operation == "identity" {
+            identity(io, facts.field("value"), facts.field("context"))?;
+        } else if operation == "producer" {
+            if let Err(e) = producer(facts) {
+                return Err(H::reject(e));
+            }
+        } else if operation == "artifact" {
+            return match artifact(facts) {
+                Ok(status) => Ok(status),
+                Err(e) => Err(H::reject(e)),
+            };
+        } else if operation == "pr" {
+            pull(io, facts)?;
+        } else if operation == "source-attempt" {
+            if let Err(e) = attempt(facts) {
+                return Err(H::reject(e));
+            }
+        } else {
+            return Err(H::reject(UNKNOWN));
+        }
+        Ok(ACCEPTED)
     }
 
     #[cfg(not(verus_keep_ghost))]
@@ -506,7 +687,7 @@ pub mod runtime {
                 let facts = frame
                     .get("observation")
                     .ok_or("invalid preparation observation")?;
-                let reply = match admit(facts) {
+                let reply = match admit(&mut Native, facts) {
                     Ok(status) => json!({"status":status}),
                     Err(error) => json!({"error":error.to_string()}),
                 };
@@ -705,6 +886,14 @@ pub mod runtime {
             fail: bool,
         }
         impl Host for Mock {
+            fn variable(&mut self, key: &str) -> Result<String, Self::Error> {
+                self.seen.push(json!(key));
+                if self.fail {
+                    Err("env unavailable")
+                } else {
+                    Ok("Org/repo".into())
+                }
+            }
             type V = Value;
             type Error = &'static str;
             fn reject(s: &'static str) -> Self::Error {
@@ -753,6 +942,211 @@ pub mod runtime {
             assert_eq!(identity(&mut mock, &broken, &source()), Err(BAD_RUNTIME));
             assert_eq!(identity(&mut mock, &prepared(), &source()), Ok(()));
             assert_eq!(mock.seen, vec![source(); 4]);
+        }
+        fn runs() -> Value {
+            let mut s = source();
+            s["source_run"] = json!("123");
+            s["source_attempt"] = json!("2");
+            json!({"source":s,"runtime":runtime(),
+              "producer":{"id":"18446744073709551616","run_attempt":4,"event":"workflow_dispatch","head_branch":"dev","head_sha":"0".repeat(40),"path":WORKFLOW},
+              "attempt":{"id":123,"run_attempt":"2","event":"pull_request","head_sha":"x","path":WORKFLOW}})
+        }
+        #[test]
+        fn producer_checks_the_workflow_runtime_and_unprefixed_branch() {
+            let good = runs();
+            assert_eq!(producer(&good), Ok(()));
+            for key in [
+                "id",
+                "run_attempt",
+                "event",
+                "head_branch",
+                "head_sha",
+                "path",
+            ] {
+                let mut bad = good.clone();
+                bad["producer"][key] = json!("other");
+                assert_eq!(
+                    producer(&bad),
+                    Err("preparation producer attempt identity differs")
+                );
+            }
+            let mut f = good;
+            f["source"]["target_ref"] = json!("tags/dev");
+            assert_eq!(producer(&f), Err(BAD_PRODUCER));
+            f["producer"]["head_branch"] = json!("");
+            assert_eq!(producer(&f), Ok(()));
+            f["producer"]["head_branch"] = Value::Null;
+            assert_eq!(producer(&f), Err(BAD_PRODUCER));
+        }
+        #[test]
+        fn source_attempt_uses_the_pr_head_and_source_numbers_instead_of_the_producer() {
+            let mut good = runs();
+            assert_eq!(attempt(&good), Ok(()));
+            good["attempt"]["id"] = json!("123");
+            good["attempt"]["run_attempt"] = json!(2);
+            assert_eq!(attempt(&good), Ok(()));
+            for (key, value) in [
+                ("id", json!("0123")),
+                ("run_attempt", json!(4)),
+                ("event", json!("workflow_dispatch")),
+                ("head_sha", json!("0".repeat(40))),
+                ("path", json!("lean-cache-publish.yml")),
+            ] {
+                let mut bad = good.clone();
+                bad["attempt"][key] = value;
+                assert_eq!(
+                    attempt(&bad),
+                    Err("source run does not bind the PR head and workflow")
+                );
+            }
+        }
+        fn artifact_facts() -> Value {
+            let mut f = runs();
+            f["artifact"] = json!({"id":90});
+            f["detail"] = json!({"id":90,"name":"lean-pr-preparation-7-x","expired":false,
+              "workflow_run":{"id":"18446744073709551616","head_sha":"0".repeat(40)}});
+            f
+        }
+        #[test]
+        fn artifact_identity_and_expiration_fail_before_not_ready() {
+            let good = artifact_facts();
+            assert_eq!(artifact(&good), Ok("not-ready"));
+            for (key, v) in [
+                ("id", json!(91)),
+                ("name", json!("wrong")),
+                ("expired", Value::Null),
+                ("expired", json!(true)),
+                ("expired", json!("false")),
+                ("workflow_run", Value::Null),
+            ] {
+                let mut bad = good.clone();
+                bad["detail"][key] = v;
+                assert_eq!(
+                    artifact(&bad),
+                    Err("artifact is expired or does not bind the producer run")
+                );
+            }
+            let mut bad = good;
+            bad["artifact"]["id"] = json!("90");
+            bad["detail"]["id"] = json!("90");
+            assert_eq!(artifact(&bad), Err(BAD_ARTIFACT));
+        }
+        #[test]
+        fn artifact_binds_both_run_fields_and_requires_successful_completion() {
+            let mut f = artifact_facts();
+            for (status, conclusion, expect) in [
+                ("completed", "failure", NOT_READY),
+                ("in_progress", "success", NOT_READY),
+                ("completed", "success", ACCEPTED),
+            ] {
+                f["producer"]["status"] = json!(status);
+                f["producer"]["conclusion"] = json!(conclusion);
+                assert_eq!(artifact(&f), Ok(expect));
+            }
+            for key in ["id", "head_sha"] {
+                let mut bad = f.clone();
+                bad["detail"]["workflow_run"][key] = json!("wrong");
+                assert_eq!(artifact(&bad), Err(BAD_ARTIFACT));
+            }
+        }
+        #[test]
+        fn only_boolean_true_selects_the_sharded_artifact_name() {
+            let mut f = artifact_facts();
+            f["sharded"] = json!("true");
+            assert_eq!(artifact(&f), Ok(NOT_READY));
+            f["sharded"] = json!(true);
+            assert_eq!(artifact(&f), Err(BAD_ARTIFACT));
+            f["detail"]["name"] = json!("lean-pr-preparation-shards-v1-7-x");
+            assert_eq!(artifact(&f), Ok(NOT_READY));
+        }
+        fn pr() -> Value {
+            json!({"source":source(),"pr":{"number":7,"state":"open","head":{"sha":"x"},"base":{"ref":"dev","repo":{"full_name":"Org/repo"}}}})
+        }
+        #[test]
+        fn pull_checks_environment_before_repository_then_numeric_pr_before_state() {
+            let mut mock = Mock {
+                fail: true,
+                ..Mock::default()
+            };
+            let mut f = pr();
+            f["pr"]["number"] = json!("7");
+            f["pr"]["state"] = json!("closed");
+            f["source"]["repository"] = json!("foreign");
+            assert_eq!(pull(&mut mock, &f), Err("env unavailable"));
+            mock.fail = false;
+            assert_eq!(pull(&mut mock, &f), Err("foreign source repository"));
+            f["source"] = source();
+            assert_eq!(pull(&mut mock, &f), Err("source PR identity differs"));
+            f["pr"]["number"] = json!(7);
+            assert_eq!(pull(&mut mock, &f), Err(CHANGED));
+            assert_eq!(mock.seen, vec![json!("GITHUB_REPOSITORY"); 4]);
+        }
+        #[test]
+        fn pull_requires_both_merge_flags_for_closed_pr_and_always_binds_head_and_base() {
+            let mut mock = Mock::default();
+            let mut f = pr();
+            assert_eq!(pull(&mut mock, &f), Ok(()));
+            f["pr"]["state"] = json!("closed");
+            for consumer in [false, true] {
+                for merged in [false, true] {
+                    f["merged"] = json!(consumer);
+                    f["pr"]["merged"] = json!(merged);
+                    assert_eq!(
+                        pull(&mut mock, &f),
+                        if consumer && merged {
+                            Ok(())
+                        } else {
+                            Err(CHANGED)
+                        }
+                    );
+                }
+            }
+            for path in ["/pr/base/ref", "/pr/base/repo/full_name", "/pr/head/sha"] {
+                let mut changed = f.clone();
+                *changed.pointer_mut(path).unwrap() = json!("other");
+                assert_eq!(
+                    pull(&mut mock, &changed),
+                    Err("PR head or target changed, or PR is no longer open")
+                );
+            }
+        }
+        #[test]
+        fn operation_selects_only_its_own_checks_and_only_artifact_can_return_not_ready() {
+            let mut mock = Mock::default();
+            for (op, mut f, status) in [
+                ("producer", runs(), "accepted"),
+                ("source-attempt", runs(), "accepted"),
+                ("artifact", artifact_facts(), "not-ready"),
+                (
+                    "identity",
+                    json!({"value":prepared(),"context":source()}),
+                    "accepted",
+                ),
+                ("pr", pr(), "accepted"),
+            ] {
+                f["operation"] = json!(op);
+                assert_eq!(admit(&mut mock, &f), Ok(status));
+            }
+            assert_eq!(mock.seen, [source(), json!("GITHUB_REPOSITORY")]);
+        }
+        #[test]
+        fn operation_preserves_first_errors_and_unknown_frames_have_no_side_effects() {
+            let mut mock = Mock::default();
+            for (op, msg) in [
+                ("producer", BAD_PRODUCER),
+                ("artifact", BAD_ARTIFACT),
+                ("source-attempt", BAD_ATTEMPT),
+                ("identity", BAD_FIELDS),
+                ("PR", UNKNOWN),
+            ] {
+                assert_eq!(admit(&mut mock, &json!({"operation":op})), Err(msg));
+            }
+            assert_eq!(
+                admit(&mut mock, &Value::Null),
+                Err("unknown preparation observation")
+            );
+            assert_eq!(admit(&mut mock, &json!({"operation":false})), Err(UNKNOWN));
+            assert!(mock.seen.is_empty());
         }
     }
 }
