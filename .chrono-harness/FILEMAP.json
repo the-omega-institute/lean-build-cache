@@ -747,6 +747,61 @@
       ]
     },
     {
+      "path": ".github/release/qualification/candidate.sh",
+      "owner": "host",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/compiler-tools-qualification.yml"
+        }
+      ]
+    },
+    {
+      "path": ".github/release/qualification/exercise.sh",
+      "owner": "host",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/compiler-tools-qualification.yml"
+        }
+      ]
+    },
+    {
+      "path": ".github/release/qualification/plan.json",
+      "owner": "host",
+      "surface": "membership",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/release/qualification/candidate.sh"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/release/qualification/exercise.sh"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": ".github/workflows/compiler-tools-qualification.yml",
+      "owner": "host",
+      "surface": "membership",
+      "cost": "unmeasured",
+      "edges": [],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
       "path": ".github/workflows/dependabot-auto-merge.yml",
       "owner": "host",
       "surface": "product",

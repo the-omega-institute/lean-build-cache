@@ -1,0 +1,79 @@
+name: Qualify compiler tools
+on:
+  push:
+    branches: [integration/lean-build-cache-19-release]
+    paths:
+      - '.github/workflows/compiler-tools-qualification.yml'
+      - '.github/release/qualification/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  tools:
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            runner: ubuntu-24.04
+          - platform: linux-aarch64
+            runner: ubuntu-24.04-arm
+          - platform: macos-aarch64
+            runner: macos-15
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          path: recipe
+      - name: Read the fixed source revision
+        shell: sh
+        id: source
+        run: |
+          set -eu
+          revision=$(jq -er '.source | select(test("^[0-9a-f]{40}$"))' recipe/.github/release/qualification/plan.json)
+          printf 'revision=%s\n' "$revision" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: the-omega-institute/lean-build-cache
+          ref: ${{ steps.source.outputs.revision }}
+          persist-credentials: false
+          path: source
+      - name: Build and inspect the candidate
+        shell: sh
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -eu
+          cd "$GITHUB_WORKSPACE"
+          recipe="$PWD/recipe/.github/release/qualification"
+          out="$RUNNER_TEMP/compiler-tools"
+          mkdir "$out"
+          printf '%s\n' "$GITHUB_REPOSITORY" "$GITHUB_WORKFLOW_REF" "$GITHUB_WORKFLOW_SHA" \
+            "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$RUNNER_OS" "$RUNNER_ARCH" > "$out/runner"
+          out="$out/build"
+          for tool in git jq file shasum rustup cc; do command -v "$tool"; done
+          rustup toolchain install 1.95.0 --profile minimal
+          sh "$recipe/candidate.sh" build "$PWD/source" "$PLATFORM" "$out"
+          sh "$recipe/candidate.sh" install "$out/assets" "$out/assets/SHA256SUMS" "$out/installed"
+          sh "$recipe/exercise.sh" "$out/installed" "$out/exercise"
+          case "$RUNNER_OS" in
+            Linux) ldd "$out/installed/trureturing-compiler-publication" "$out/installed/compiler-release-coordinator" ;;
+            macOS) otool -L "$out/installed/trureturing-compiler-publication" "$out/installed/compiler-release-coordinator" ;;
+          esac > "$out/runtime-libraries"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: compiler-tools-${{ matrix.platform }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/compiler-tools/build/assets/
+            ${{ runner.temp }}/compiler-tools/build/installed/installed.sha256
+            ${{ runner.temp }}/compiler-tools/build/exercise/
+            ${{ runner.temp }}/compiler-tools/build/build.*
+            ${{ runner.temp }}/compiler-tools/build/toolchain
+            ${{ runner.temp }}/compiler-tools/build/runtime-libraries
+            ${{ runner.temp }}/compiler-tools/runner
+          if-no-files-found: error
+          retention-days: 1

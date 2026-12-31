@@ -1,0 +1,38 @@
+{
+  "repository": "the-omega-institute/lean-build-cache",
+  "source": "aba90be77bd44406ebd076d8e997d11f45923480",
+  "tree": "4cdeef05422f159536b4cd1e554db1b97e8c8c88",
+  "binding": {
+    "repository": "the-omega-institute/gln",
+    "branch": "main"
+  },
+  "rust": "1.95.0",
+  "lockfiles": {
+    "Cargo.lock": "38b75bce271ec0acc62da5d1531df6ef3643ccfdeeafbe72d1307fe7aa144524",
+    "compiler-cache/Cargo.lock": "0c17f670ef8a27b537bb0fd50a8743c2d21a39be65132732cb37d94315824c59"
+  },
+  "platforms": [
+    {
+      "id": "linux-x86_64",
+      "runner": "ubuntu-24.04"
+    },
+    {
+      "id": "linux-aarch64",
+      "runner": "ubuntu-24.04-arm"
+    },
+    {
+      "id": "macos-aarch64",
+      "runner": "macos-15"
+    }
+  ],
+  "notices": {
+    "LICENSE.txt": {
+      "path": ".chrono-harness/licenses/trureturing-Apache-2.0.txt",
+      "sha256": "e51c336ed5c00e29b163e2e9bfb97ad01b61a3f83cc3241382b1f5c2ac971d32"
+    },
+    "SOURCES.md": {
+      "path": "SOURCES.md",
+      "sha256": "badff1a6ced3a60f0f0093de1b8c8f515723a5977732d11a10a89ff5057cc67f"
+    }
+  }
+}
