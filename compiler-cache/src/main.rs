@@ -7,8 +7,10 @@ mod observer_io;
 mod policy;
 mod shard;
 
-#[cfg(any(test, verus_keep_ghost))]
-#[cfg_attr(verus_keep_ghost, verifier::external)]
+#[cfg(verus_keep_ghost)]
+use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
+
+#[cfg(test)]
 fn admission_fixtures() -> &'static str {
     include_str!("../tests/admission.py")
 }
@@ -66,21 +68,64 @@ use std::io::BufReader;
 #[cfg(not(verus_keep_ghost))]
 use std::path::Path;
 
-#[cfg(not(verus_keep_ghost))]
-#[derive(Deserialize)]
+type Environment = (String, Vec<String>, String);
+
+#[cfg_attr(not(verus_keep_ghost), derive(Deserialize))]
 struct Request {
     module: String,
-    environment: (String, Vec<String>, String),
+    environment: Environment,
     compiler_input: String,
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Codec {
+    type Fault;
+    spec fn encoded(env:Environment)->Result<Vec<u8>, Self::Fault>;
+    fn encode(env:&Environment)->(out:Result<Vec<u8>,Self::Fault>)
+        ensures out==Self::encoded(*env);
+    fn bytes(text:String)->(out:Vec<u8>)
+        ensures out@==vstd::utf8::encode_utf8(text@);
+}
+spec fn identity_result<C:Codec>(q:Request,r:Result<policy::Identity,C::Fault>)->bool{
+    match C::encoded(q.environment) {
+        Err(e)=>r==Err(e),
+        Ok(env)=>r matches Ok(id) && id.module@==vstd::utf8::encode_utf8(q.module@)
+            && id.environment==env && id.input@==vstd::utf8::encode_utf8(q.compiler_input@),
+    }
+}
+spec fn digest_bytes(b:Seq<u8>)->bool{
+    b.len()==64 && forall|i:int|0<=i<b.len()==>(48<=#[trigger] b[i]<=57 || 97<=b[i]<=102)
+}
+}
 #[cfg(not(verus_keep_ghost))]
+trait Codec {
+    type Fault;
+    fn encode(env: &Environment) -> Result<Vec<u8>, Self::Fault>;
+    fn bytes(text: String) -> Vec<u8>;
+}
+
+#[cfg(not(verus_keep_ghost))]
+struct Native;
+#[cfg(not(verus_keep_ghost))]
+impl Codec for Native {
+    type Fault = Box<dyn Error>;
+    // verus-boundary 352251e12bd8e6aa4bf6bca2bbf6732031e360b933b437a6d41be9e0953fb62d Serialize the original three-part environment using compact serde JSON.
+    fn encode(env: &Environment) -> Result<Vec<u8>, Self::Fault> {
+        Ok(serde_json::to_vec(env)?)
+    }
+    // verus-boundary 0280137bd931355d4d1a6966ee5cb617b66431cf03704e2e3824161d3201669a Transfer the original UTF-8 buffer without re-encoding the string.
+    fn bytes(text: String) -> Vec<u8> {
+        text.into_bytes()
+    }
+}
 impl Request {
-    fn identity(self) -> Result<policy::Identity, serde_json::Error> {
+    #[cfg_attr(verus_keep_ghost, verus_spec(r=>ensures identity_result::<C>(self,r)))]
+    fn identity<C: Codec>(self) -> Result<policy::Identity, C::Fault> {
         Ok(policy::Identity {
-            module: self.module.into_bytes(),
-            environment: serde_json::to_vec(&self.environment)?,
-            input: self.compiler_input.into_bytes(),
+            module: C::bytes(self.module),
+            environment: C::encode(&self.environment)?,
+            input: C::bytes(self.compiler_input),
         })
     }
 }
@@ -169,16 +214,33 @@ struct CachePlan {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 8cd4f4b03ebefc62793f73d8a82ca70c2bf41a0504986900cac84475cfac7797 Open the native path and deserialize a single JSON document through a buffered reader.
 fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, Box<dyn Error>> {
     Ok(serde_json::from_reader(BufReader::new(File::open(path)?))?)
 }
 
-#[cfg(not(verus_keep_ghost))]
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==digest_bytes(text.spec_bytes())))]
 fn digest(text: &str) -> bool {
-    text.len() == 64
-        && text
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    let b = text.as_bytes();
+    if b.len() != 64 {
+        return false;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant b@==text.spec_bytes(),i<=b.len(),b.len()==64,
+            forall |j:int|0<=j<i==>(48<=#[trigger] b@[j]<=57 || 97<=b@[j]<=102),
+        decreases b.len()-i,
+    ))]
+    while i < b.len() {
+        let c = b[i];
+        if !((b'0' <= c && c <= b'9') || (b'a' <= c && c <= b'f')) {
+            #[cfg(verus_keep_ghost)]
+            proof! {assert(!digest_bytes(b@));}
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -246,8 +308,8 @@ fn admit(
         .collect();
     let module = request.module.clone();
     if !policy::allow_restore(
-        &request.identity()?,
-        &published.identity()?,
+        &request.identity::<Native>()?,
+        &published.identity::<Native>()?,
         &members,
         shard.sha256.as_bytes(),
         measured.observation.sha256.as_bytes(),
@@ -360,5 +422,99 @@ fn main() -> std::process::ExitCode {
             eprintln!("compiler restore: {error}");
             std::process::ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+
+    #[test]
+    fn identity_binds_module_compact_environment_and_input_without_normalization() {
+        let q = Request {
+            module: "A.δ ".into(),
+            environment: ("λ".into(), vec!["a\n".into(), "b".into()], "\"".into()),
+            compiler_input: "x\0".into(),
+        };
+        let id = q.identity::<Native>().unwrap();
+        assert_eq!(id.module, "A.δ ".as_bytes());
+        assert_eq!(id.environment, r#"["λ",["a\n","b"],"\""]"#.as_bytes());
+        assert_eq!(id.input, b"x\0");
+    }
+
+    #[test]
+    fn identity_keeps_the_first_environment_encoding_error() {
+        struct Broken;
+        impl Codec for Broken {
+            type Fault = &'static str;
+            fn encode(env: &Environment) -> Result<Vec<u8>, Self::Fault> {
+                assert_eq!(env.0, "lean");
+                Err("encode")
+            }
+            fn bytes(s: String) -> Vec<u8> {
+                assert_eq!(s, "A");
+                s.into_bytes()
+            }
+        }
+        let q = Request {
+            module: "A".into(),
+            environment: ("lean".into(), vec![], String::new()),
+            compiler_input: "input".into(),
+        };
+        assert_eq!(q.identity::<Broken>().err(), Some("encode"));
+    }
+    #[test]
+    fn digest_requires_exactly_sixty_four_lower_hex_bytes() {
+        for n in [0, 1, 63, 64, 65, 128] {
+            assert_eq!(digest(&"f".repeat(n)), n == 64);
+        }
+        assert!(!digest(&"é".repeat(32)));
+        for i in 0..64 {
+            let mut b = [b'0'; 64];
+            for c in 0..=127 {
+                b[i] = c;
+                assert_eq!(
+                    digest(std::str::from_utf8(&b).unwrap()),
+                    b"0123456789abcdef".contains(&c),
+                    "{i} {c}"
+                );
+            }
+        }
+    }
+    #[test]
+    fn read_preserves_open_and_json_errors_and_requires_the_original_environment_shape() {
+        let dir = std::env::temp_dir().join(format!("lean-cache-admission-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("request");
+        assert_eq!(
+            read::<Request>(&path)
+                .err()
+                .unwrap()
+                .downcast_ref::<std::io::Error>()
+                .unwrap()
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+        for body in [
+            r#"{"module":"D","environment":["x",[]],"compiler_input":"y"}"#,
+            r#"{"module":"D","environment":["x",[],""],"compiler_input":"y"} {}"#,
+        ] {
+            std::fs::write(&path, body).unwrap();
+            assert!(
+                read::<Request>(&path)
+                    .err()
+                    .unwrap()
+                    .is::<serde_json::Error>()
+            );
+        }
+        std::fs::write(
+            &path,
+            br#"{"module":"D","environment":["x",[],""],"compiler_input":"y"}"#,
+        )
+        .unwrap();
+        let q: Request = read(&path).unwrap();
+        assert_eq!((q.module, q.compiler_input), ("D".into(), "y".into()));
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
     }
 }
