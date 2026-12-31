@@ -1,6 +1,6 @@
 //! Install authenticated files from a private stage on the destination filesystem.
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::*;
+use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (same_device && same_inode)
@@ -275,6 +275,257 @@ fn rollback<F: Recovery + for<'a> Components<'a>>(
         io.unlink(&dir, name)
     }
 }
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Files:Recovery+for<'a> Components<'a>{
+    type Set;
+    spec fn base(path:&Self::Path)->Option<&Self::Part>;
+    spec fn folder(path:&Self::Path)->&Self::Path;
+    spec fn file(s:&str)->&Self::Path;
+    spec fn target(base:&Self::Part,src:&Self::Path)->Self::Buf;
+    spec fn invalid_input()->Self::Error;
+    spec fn invalid_data()->Self::Error;
+    spec fn plain(identity:Self::Stat)->bool;
+    spec fn accessed(self,path:&Self::Path)->(Self,Open<Self>);
+    spec fn attached(self,dir:Self::Dir,key:&Self::Part,dest:Self::Dir)->(Self,Io<Self,()>);
+    fn root(path:&Self::Path)->(b:Option<&Self::Part>) ensures b==Self::base(path);
+    fn containing(path:&Self::Path)->(p:&Self::Path) ensures p==Self::folder(path);
+    fn source(s:&str)->(p:&Self::Path) ensures p==Self::file(s);
+    fn join(base:&Self::Part,src:&Self::Path)->(b:Self::Buf) ensures b==Self::target(base,src);
+    fn bad_path()->(e:Self::Error) ensures e==Self::invalid_input();
+    fn bad_type()->(e:Self::Error) ensures e==Self::invalid_data();
+    fn regular(identity:&Self::Stat)->(ok:bool) ensures ok==Self::plain(*identity);
+    fn access(&mut self,path:&Self::Path)->(r:Open<Self>) ensures (*final(self),r)==old(self).accessed(path);
+    fn link(&mut self,dir:&Self::Dir,key:&Self::Part,dest:&Self::Dir)->(r:Io<Self,()>)
+        ensures (*final(self),r)==old(self).attached(*dir,key,*dest);
+}
+trait Ordered<'a>:Files+'a{
+    type Names;
+    spec fn all(files:&'a Self::Set)->Seq<&'a str>;
+    spec fn left(names:&Self::Names)->Seq<&'a str>;
+    fn none(files:&'a Self::Set)->(ok:bool) ensures ok==(Self::all(files).len()==0);
+    fn names(files:&'a Self::Set)->(it:Self::Names) ensures Self::left(&it)==Self::all(files);
+    fn take(it:&mut Self::Names)->(s:Option<&'a str>)
+        ensures match s{
+            None=>Self::left(old(it)).len()==0,
+            Some(f)=>Self::left(old(it)).len()>0 && f==Self::left(old(it))[0]
+                && Self::left(final(it))==Self::left(old(it)).drop_first(),
+        };
+}
+spec fn segment(s:Seq<u8>)->bool{
+    s.len()>0 && !(s.len()==1 && s[0]==46) && !(s.len()==2 && s[0]==46 && s[1]==46)
+}
+spec fn normalized(s:Seq<u8>,start:int,i:int)->bool decreases s.len()-i{
+    if i<0 || i>=s.len(){segment(s.skip(start))}
+    else if s[i]==47 {segment(s.subrange(start,i)) && normalized(s,i+1,i+1)}
+    else{normalized(s,start,i+1)}
+}
+spec fn valid(names:Seq<&str>)->bool decreases names.len(){
+    names.len()==0 || normalized(names[0].spec_bytes(),0,0) && valid(names.drop_first())
+}
+type Step<F>=(F,Seq<Created<F>>,Io<F,()>);
+spec fn placed<F:Files>(io:F,anchor:F::Dir,dir:F::Dir,key:&F::Part,rel:F::Buf,id:F::Stat,
+    log:Seq<Created<F>>)->Step<F>{
+    match directory(io,anchor,F::path(&rel),log,true){
+        (a,m,Err(e))=>(a,m,Err(e)),
+        (a,m,Ok(dest))=>match a.attached(dir,key,dest){
+            (b,Err(e))=>(b,m,Err(e)),
+            (b,Ok(()))=>(b,m.push(Created{relative:rel,identity:id,directory:false}),Ok(())),
+        }
+    }
+}
+spec fn installed<F:Files>(io:F,anchor:F::Dir,staged:F::Dir,base:&F::Part,file:&str,
+    log:Seq<Created<F>>)->Step<F>{
+    let src=F::file(file);
+    match directory(io,staged,src,Seq::empty(),false){
+        (a,_,Err(e))=>(a,log,Err(e)),
+        (a,_,Ok(dir))=>{
+            let key=F::name(src);
+            match a.metadata(dir,key){
+                (b,Err(e))=>(b,log,Err(e)),
+                (b,Ok(id))=>if !F::plain(id){(b,log,Err(F::invalid_data()))}
+                    else{placed(b,anchor,dir,key,F::target(base,src),id,log)}
+            }
+        }
+    }
+}
+spec fn cleanup<F:Files>(io:F,anchor:F::Dir,log:Seq<Created<F>>)->F decreases log.len(){
+    if log.len()==0{io}else{cleanup(reversed(io,anchor,log.last()).0,anchor,log.drop_last())}
+}
+spec fn apply_files<F:Files>(io:F,anchor:F::Dir,staged:F::Dir,base:&F::Part,names:Seq<&str>,
+    log:Seq<Created<F>>)->(F,Io<F,()>) decreases names.len(){
+    if names.len()==0{(io,Ok(()))}else{
+        match installed(io,anchor,staged,base,names[0],log){
+            (a,m,Err(e))=>(cleanup(a,anchor,m),Err(e)),
+            (a,m,Ok(()))=>apply_files(a,anchor,staged,base,names.drop_first(),m),
+        }
+    }
+}
+spec fn installation<F:Files>(io:F,root:&F::Path,stage:&F::Path,names:Seq<&str>)->(F,Io<F,()>){
+    if names.len()==0{(io,Ok(()))}else{
+        match F::base(root){
+            None=>(io,Err(F::invalid_input())),
+            Some(base)=>if !valid(names){(io,Err(F::invalid_input()))}
+            else{match io.accessed(F::folder(root)){
+                (a,Err(e))=>(a,Err(e)),
+                (a,Ok(anchor))=>match a.accessed(stage){
+                    (b,Err(e))=>(b,Err(e)),
+                    (b,Ok(staged))=>apply_files(b,anchor,staged,base,names,Seq::empty()),
+                }
+            }}
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Files: Recovery + for<'a> Components<'a> {
+    type Set;
+    fn root(path: &Self::Path) -> Option<&Self::Part>;
+    fn containing(path: &Self::Path) -> &Self::Path;
+    fn source(s: &str) -> &Self::Path;
+    fn join(base: &Self::Part, src: &Self::Path) -> Self::Buf;
+    fn bad_path() -> Self::Error;
+    fn bad_type() -> Self::Error;
+    fn regular(identity: &Self::Stat) -> bool;
+    fn access(&mut self, path: &Self::Path) -> Open<Self>;
+    fn link(&mut self, dir: &Self::Dir, key: &Self::Part, dest: &Self::Dir) -> Io<Self, ()>;
+}
+#[cfg(not(verus_keep_ghost))]
+trait Ordered<'a>: Files + 'a {
+    type Names;
+    fn none(files: &'a Self::Set) -> bool;
+    fn names(files: &'a Self::Set) -> Self::Names;
+    fn take(it: &mut Self::Names) -> Option<&'a str>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==segment(s@)))]
+fn component(s: &[u8]) -> bool {
+    !s.is_empty()
+        && !(s.len() == 1 && s[0] == b'.')
+        && !(s.len() == 2 && s[0] == b'.' && s[1] == b'.')
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==normalized(s@,0,0)))]
+fn valid_path(s: &[u8]) -> bool {
+    let mut start = 0usize;
+    let mut i = 0usize;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant start<=i<=s.len(),normalized(s@,0,0)==normalized(s@,start as int,i as int),
+        decreases s.len()-i,
+    ))]
+    while i < s.len() {
+        if s[i] == b'/' {
+            if !component(&s[start..i]) {
+                return false;
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    component(&s[start..s.len()])
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==valid(F::all(files))))]
+fn valid_set<'a, F: Ordered<'a>>(files: &'a F::Set) -> bool {
+    let mut it = F::names(files);
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant valid(F::all(files))==valid(F::left(&it)),
+        decreases F::left(&it).len(),
+    ))]
+    loop {
+        let Some(s) = F::take(&mut it) else {
+            return true;
+        };
+        if !valid_path(s.as_bytes()) {
+            return false;
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),final(log)@,out)==installed(*old(io),*anchor,*staged,base,file,old(log)@),
+))]
+fn install_one<F: Files>(
+    io: &mut F,
+    anchor: &F::Dir,
+    staged: &F::Dir,
+    base: &F::Part,
+    file: &str,
+    log: &mut Journal<F>,
+) -> Io<F, ()> {
+    let source = F::source(file);
+    let dir = parent(io, staged, source, &mut Vec::new(), false)?;
+    let key = F::basename(source);
+    let identity = io.stat(&dir, key)?;
+    if !F::regular(&identity) {
+        return Err(F::bad_type());
+    }
+    let relative = F::join(base, source);
+    let target = parent(io, anchor, F::borrow(&relative), log, true)?;
+    io.link(&dir, key, &target)?;
+    log.push(Created {
+        relative,
+        identity,
+        directory: false,
+    });
+    Ok(())
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ensures
+    *final(io)==cleanup(*old(io),*anchor,log@),
+))]
+fn unwind<F: Files>(io: &mut F, anchor: &F::Dir, log: Journal<F>) {
+    let mut remaining = log;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant cleanup(*old(io),*anchor,log@)==cleanup(*io,*anchor,remaining@),
+        decreases remaining.len(),
+    ))]
+    while !remaining.is_empty() {
+        let Some(entry) = remaining.pop() else {
+            return;
+        };
+        let _ = rollback(io, anchor, entry);
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==installation(*old(io),root,stage,F::all(files)),
+))]
+fn install_all<'a, F: Ordered<'a>>(
+    io: &mut F,
+    root: &F::Path,
+    stage: &F::Path,
+    files: &'a F::Set,
+) -> Io<F, ()> {
+    if F::none(files) {
+        return Ok(());
+    }
+    let Some(base) = F::root(root) else {
+        return Err(F::bad_path());
+    };
+    if !valid_set::<F>(files) {
+        return Err(F::bad_path());
+    }
+    let anchor = io.access(F::containing(root))?;
+    let staged = io.access(stage)?;
+    let mut log = Vec::new();
+    let mut it = F::names(files);
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant installation(*old(io),root,stage,F::all(files))==
+            apply_files(*io,anchor,staged,base,F::left(&it),log@),
+        decreases F::left(&it).len(),
+    ))]
+    loop {
+        let Some(file) = F::take(&mut it) else {
+            return Ok(());
+        };
+        if let Err(error) = install_one(io, &anchor, &staged, base, file, &mut log) {
+            unwind(io, &anchor, log);
+            return Err(error);
+        }
+    }
+}
 #[cfg(not(verus_keep_ghost))]
 pub use runtime::install;
 
@@ -388,53 +639,68 @@ mod runtime {
             Ok(unlinkat(dir, key, AtFlags::REMOVEDIR)?)
         }
     }
+    impl Files for Local {
+        type Set = BTreeSet<String>;
+        // verus-boundary 03a838e3f4918c1e2022b97c9d764f1605b0a1936d3382b73ea80db9335f960f Borrow the optional last component of the native destination path.
+        fn root(path: &Path) -> Option<&OsStr> {
+            path.file_name()
+        }
+        // verus-boundary 4bab8c6b7cfda7d6f7a311110380ff34fb40f0852178336675deed7635179265 Project the original parent path, using the current directory for a bare root.
+        fn containing(path: &Path) -> &Path {
+            path.parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."))
+        }
+        // verus-boundary 11507b79a4b812f06d32505b3f1fdfdb8535f0e675c1ac7118b3ccea67b4a8ae Borrow a native path from the validated UTF-8 file name.
+        fn source(s: &str) -> &Path {
+            Path::new(s)
+        }
+        // verus-boundary 752950eac9295b05e1376bf6382ce014e15a54a4f4a9a5c5dc5ccdd93436ce60 Join the native destination component and validated relative file name.
+        fn join(base: &OsStr, src: &Path) -> PathBuf {
+            Path::new(base).join(src)
+        }
+        // verus-boundary 23e597afb4fa8e65babb5e7cde5ad1b9555364d7de14b498cdc9238c91dc0cc1 Convert the invalid-input diagnostic to a native I/O error.
+        fn bad_path() -> io::Error {
+            io::ErrorKind::InvalidInput.into()
+        }
+        // verus-boundary 4030979d85e263f080aa03837bc68b2117061553f0a5791c8c38e1f0581f3d8e Convert the invalid-data diagnostic to a native I/O error.
+        fn bad_type() -> io::Error {
+            io::ErrorKind::InvalidData.into()
+        }
+        // verus-boundary 4db53610a6c9dbc29235af43cb3564e57493090cb408741c32dc7a038f45735e Decode the regular-file bit pattern of the native stat mode.
+        fn regular(identity: &Stat) -> bool {
+            FileType::from_raw_mode(identity.st_mode) == FileType::RegularFile
+        }
+        // verus-boundary ea604ba0bbce246636e010aaf4e32a693046437eadfa07a3d9e2d5d2ed6829fa Open the selected base directory without following its final component.
+        fn access(&mut self, path: &Path) -> io::Result<OwnedFd> {
+            Ok(open(path, DIRECTORY, Mode::empty())?)
+        }
+        // verus-boundary e69534ff0d14a7cbd363ce791829002469168ed10c7e518d1f1b3e4609e3665d Create one non-overwriting hard link between open directories using the same leaf name.
+        fn link(&mut self, dir: &OwnedFd, key: &OsStr, dest: &OwnedFd) -> io::Result<()> {
+            Ok(linkat(dir, key, dest, key, AtFlags::empty())?)
+        }
+    }
+    impl<'a> Ordered<'a> for Local {
+        type Names = std::collections::btree_set::Iter<'a, String>;
+        // verus-boundary d08c06d3d813e6320d7b128825eee78bd6587ca294c8d1b0295c033f3ab88b55 Read the native set emptiness before any filesystem observation.
+        fn none(files: &'a Self::Set) -> bool {
+            files.is_empty()
+        }
+        // verus-boundary 23652fa851d00129fdb97fbf9931ff1ea5443dfc3c65daecd01919df3035816f Iterate the original immutable BTreeSet in ascending key order.
+        fn names(files: &'a Self::Set) -> Self::Names {
+            files.iter()
+        }
+        // verus-boundary 91751133e113bb332b8d25d235006b39165a1d1adac8740565688aef6e0a9beb Borrow the next native file name without copying the set.
+        fn take(it: &mut Self::Names) -> Option<&'a str> {
+            it.next().map(String::as_str)
+        }
+    }
+
     /// The caller owns the private stage and supplies verified, normalized relative names.
     /// The root may be absent, but its parent must exist. Hard links never overwrite.
+    // verus-boundary d2405a61bc4da107c0eb3f0d01804dab480b28690cdada684ee7cff50c9c450b Pass the original destination, stage and member set to install_all with native filesystem operations.
     pub fn install(root: &Path, stage: &Path, files: &BTreeSet<String>) -> io::Result<()> {
-        if files.is_empty() {
-            return Ok(());
-        }
-        let Some(base) = root.file_name() else {
-            return Err(io::ErrorKind::InvalidInput.into());
-        };
-        if files
-            .iter()
-            .any(|s| s.split('/').any(|p| matches!(p, "" | "." | "..")))
-        {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        let base_parent = root
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let anchor = open(base_parent, DIRECTORY, Mode::empty())?;
-        let staged = open(stage, DIRECTORY, Mode::empty())?;
-        let mut journal = Vec::new();
-        let result = files.iter().try_for_each(|file| -> io::Result<()> {
-            let source = Path::new(file);
-            let dir = parent(&mut Local, &staged, source, &mut vec![], false)?;
-            let name = source.file_name().unwrap();
-            let identity = statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
-            if FileType::from_raw_mode(identity.st_mode) != FileType::RegularFile {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-            let relative = Path::new(base).join(source);
-            let target = parent(&mut Local, &anchor, &relative, &mut journal, true)?;
-            linkat(&dir, name, &target, name, AtFlags::empty())?;
-            journal.push(Created {
-                relative,
-                identity,
-                directory: false,
-            });
-            Ok(())
-        });
-        if result.is_err() {
-            for entry in journal.into_iter().rev() {
-                // Preserve the installation error and keep rolling back independent paths.
-                let _ = rollback(&mut Local, &anchor, entry);
-            }
-        }
-        result
+        install_all(&mut Local, root, stage, files)
     }
     #[cfg(test)]
     mod tests {
@@ -449,6 +715,8 @@ mod runtime {
             ids: VecDeque<io::Result<(u32, u32)>>,
             trace: Vec<String>,
             fail_clone: bool,
+            accesses: VecDeque<io::Result<u32>>,
+            links: VecDeque<io::Result<()>>,
             removals: VecDeque<io::Result<()>>,
         }
         fn fail(message: &'static str) -> io::Error {
@@ -801,6 +1069,323 @@ mod runtime {
             assert!(!tmp.0.join(relative).exists());
             rollback(&mut Local, &anchor, log.pop().unwrap()).unwrap();
             assert!(!tmp.0.join("new").exists());
+        }
+        impl Files for Script {
+            type Set = BTreeSet<String>;
+            fn root(path: &Path) -> Option<&OsStr> {
+                Local::root(path)
+            }
+            fn containing(path: &Path) -> &Path {
+                Local::containing(path)
+            }
+            fn source(s: &str) -> &Path {
+                Local::source(s)
+            }
+            fn join(base: &OsStr, src: &Path) -> PathBuf {
+                Local::join(base, src)
+            }
+            fn bad_path() -> io::Error {
+                Local::bad_path()
+            }
+            fn bad_type() -> io::Error {
+                Local::bad_type()
+            }
+            fn regular(identity: &Self::Stat) -> bool {
+                identity.0 != 0
+            }
+            fn access(&mut self, path: &Path) -> io::Result<u32> {
+                self.trace.push(format!("access {}", path.display()));
+                self.accesses.pop_front().unwrap()
+            }
+            fn link(&mut self, dir: &u32, key: &OsStr, dest: &u32) -> io::Result<()> {
+                self.trace
+                    .push(format!("link {dir} {} {dest}", key.to_str().unwrap()));
+                self.links.pop_front().unwrap()
+            }
+        }
+        impl<'a> Ordered<'a> for Script {
+            type Names = std::collections::btree_set::Iter<'a, String>;
+            fn none(files: &'a Self::Set) -> bool {
+                Local::none(files)
+            }
+            fn names(files: &'a Self::Set) -> Self::Names {
+                Local::names(files)
+            }
+            fn take(it: &mut Self::Names) -> Option<&'a str> {
+                Local::take(it)
+            }
+        }
+        fn set(names: &[&str]) -> BTreeSet<String> {
+            names.iter().map(|s| s.to_string()).collect()
+        }
+        fn attempt(io: &mut Script, root: &str, names: &[&str]) -> io::Result<()> {
+            install_all(io, Path::new(root), Path::new("stage"), &set(names))
+        }
+        #[test]
+        fn install_returns_on_empty_before_root_and_validates_every_segment_before_io() {
+            let mut io = Script::default();
+            attempt(&mut io, "/", &[]).unwrap();
+            for root in ["", "/", "..", "."] {
+                assert_eq!(
+                    attempt(&mut io, root, &["a"]).unwrap_err().kind(),
+                    io::ErrorKind::InvalidInput
+                );
+            }
+            for name in [
+                "", "/a", "b//c", "z/", ".", "..", "z/.", "z/..", "z/./c", "z/../f", "./a", "../b",
+            ] {
+                assert_eq!(
+                    attempt(&mut io, "root", &["a", name]).unwrap_err().kind(),
+                    io::ErrorKind::InvalidInput
+                );
+            }
+            assert!(io.trace.is_empty());
+            for name in [".hidden", "...", "a/..b", "x/α/β", "a \\ b", "x/0", "a/é"] {
+                assert!(valid_path(name.as_bytes()));
+            }
+        }
+        #[test]
+        fn install_opens_the_root_parent_before_stage_and_propagates_access_errors() {
+            let mut io = Script::default();
+            io.accesses
+                .extend([Err(fail("base")), Ok(1), Err(fail("stage"))]);
+            assert_eq!(
+                attempt(&mut io, "root", &["x"]).unwrap_err().to_string(),
+                "base"
+            );
+            assert_eq!(
+                attempt(&mut io, "base/root", &["x"])
+                    .unwrap_err()
+                    .to_string(),
+                "stage"
+            );
+            assert_eq!(io.trace, ["access .", "access base", "access stage"]);
+        }
+        #[test]
+        fn install_requires_a_regular_source_before_opening_or_creating_any_target() {
+            for regular in [false, true] {
+                let mut io = Script::default();
+                io.accesses.extend([Ok(1), Ok(2)]);
+                io.opens.push_back(Ok(3));
+                io.ids.push_back(if regular {
+                    Err(fail("stat"))
+                } else {
+                    Ok((0, 2))
+                });
+                let e = attempt(&mut io, "root", &["dir/x"]).unwrap_err();
+                if regular {
+                    assert_eq!(e.to_string(), "stat");
+                } else {
+                    assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+                }
+                assert_eq!(
+                    io.trace,
+                    [
+                        "access .",
+                        "access stage",
+                        "dup 2",
+                        "open 2 dir",
+                        "stat 3 x"
+                    ]
+                );
+            }
+        }
+        #[test]
+        fn install_links_once_in_set_order_and_keeps_successful_files() {
+            let mut io = Script::default();
+            io.accesses.extend([Ok(1), Ok(2)]);
+            io.opens.extend([Ok(3), Ok(4)]);
+            io.ids.extend([Ok((4, 5)), Ok((4, 6))]);
+            io.links.extend([Ok(()), Ok(())]);
+            attempt(&mut io, "base/cache", &["z", "a", "z"]).unwrap();
+            assert_eq!(
+                io.trace,
+                [
+                    "access base",
+                    "access stage",
+                    "dup 2",
+                    "stat 2 a",
+                    "dup 1",
+                    "open 1 cache",
+                    "link 2 a 3",
+                    "dup 2",
+                    "stat 2 z",
+                    "dup 1",
+                    "open 1 cache",
+                    "link 2 z 4"
+                ]
+            );
+        }
+        #[test]
+        fn install_records_a_file_only_after_link_and_preserves_its_relative_path_and_identity() {
+            for success in [false, true] {
+                let mut io = Script::default();
+                io.opens.extend([Ok(3), Ok(4), Ok(5)]);
+                io.ids.push_back(Ok((7, 8)));
+                io.links
+                    .push_back(if success { Ok(()) } else { Err(fail("exists")) });
+                let mut log = vec![];
+                let result = install_one(&mut io, &1, &2, OsStr::new("root"), "dir/file", &mut log);
+                if success {
+                    result.unwrap();
+                    assert_eq!(log.len(), 1);
+                    assert_eq!(log[0].relative, Path::new("root/dir/file"));
+                    assert_eq!(log[0].identity, (7, 8));
+                    assert!(!log[0].directory);
+                } else {
+                    assert_eq!(result.unwrap_err().to_string(), "exists");
+                    assert!(log.is_empty());
+                }
+                assert_eq!(
+                    io.trace,
+                    [
+                        "dup 2",
+                        "open 2 dir",
+                        "stat 3 file",
+                        "dup 1",
+                        "open 1 root",
+                        "open 4 dir",
+                        "link 3 file 5"
+                    ]
+                );
+            }
+        }
+        #[test]
+        fn install_unwinds_in_reverse_continues_after_cleanup_errors_and_returns_the_link_failure()
+        {
+            let mut io = Script::default();
+            io.accesses.extend([Ok(1), Ok(2)]);
+            io.creates.push_back(Ok(()));
+            io.opens
+                .extend([Err("absent"), Ok(3), Ok(4), Ok(5), Ok(6), Ok(7)]);
+            io.ids.extend([
+                Ok((1, 10)),
+                Ok((1, 1)),
+                Ok((1, 20)),
+                Ok((1, 30)),
+                Ok((1, 20)),
+                Ok((1, 10)),
+                Ok((1, 1)),
+            ]);
+            io.links.extend([Ok(()), Ok(()), Err(fail("link"))]);
+            io.removals
+                .extend([Err(fail("unlink")), Ok(()), Err(fail("nonempty"))]);
+            assert_eq!(
+                attempt(&mut io, "cache", &["a", "b", "c"])
+                    .unwrap_err()
+                    .to_string(),
+                "link"
+            );
+            assert_eq!(
+                io.trace,
+                [
+                    "access .",
+                    "access stage",
+                    "dup 2",
+                    "stat 2 a",
+                    "dup 1",
+                    "open 1 cache",
+                    "mkdir 1 cache",
+                    "open 1 cache",
+                    "id 3",
+                    "link 2 a 3",
+                    "dup 2",
+                    "stat 2 b",
+                    "dup 1",
+                    "open 1 cache",
+                    "link 2 b 4",
+                    "dup 2",
+                    "stat 2 c",
+                    "dup 1",
+                    "open 1 cache",
+                    "link 2 c 5",
+                    "dup 1",
+                    "open 1 cache",
+                    "stat 6 b",
+                    "unlink 6 b",
+                    "dup 1",
+                    "open 1 cache",
+                    "stat 7 a",
+                    "unlink 7 a",
+                    "dup 1",
+                    "stat 1 cache",
+                    "rmdir 1 cache"
+                ]
+            );
+        }
+        #[test]
+        fn install_reopens_and_removes_recorded_directories_after_partial_parent_failure() {
+            let mut io = Script::default();
+            io.accesses.extend([Ok(1), Ok(2)]);
+            io.creates.push_back(Ok(()));
+            io.opens
+                .extend([Ok(3), Err("absent"), Ok(4), Err("denied")]);
+            io.ids.extend([Ok((1, 10)), Ok((1, 1)), Ok((1, 1))]);
+            io.removals.push_back(Ok(()));
+            assert_eq!(
+                attempt(&mut io, "cache", &["sub/a"])
+                    .unwrap_err()
+                    .to_string(),
+                "denied"
+            );
+            assert_eq!(
+                &io.trace[io.trace.len() - 3..],
+                ["dup 1", "stat 1 cache", "rmdir 1 cache"]
+            );
+        }
+
+        #[test]
+        fn install_uses_hard_links_and_keeps_the_private_stage_and_unselected_members_separate() {
+            use std::os::unix::fs::MetadataExt;
+            let tmp = Scratch::new();
+            let stage = tmp.0.join("stage");
+            let root = tmp.0.join("root");
+            fs::create_dir_all(stage.join("d")).unwrap();
+            fs::write(stage.join("d/file"), b"x").unwrap();
+            fs::write(stage.join("skip"), b"skip").unwrap();
+            install(&root, &stage, &set(&["d/file"])).unwrap();
+            let a = fs::metadata(stage.join("d/file")).unwrap();
+            let b = fs::metadata(root.join("d/file")).unwrap();
+            assert_eq!((a.dev(), a.ino()), (b.dev(), b.ino()));
+            assert_eq!(fs::read(root.join("d/file")).unwrap(), b"x");
+            assert!(!root.join("skip").exists());
+            assert!(stage.join("skip").exists());
+        }
+        #[test]
+        fn install_never_overwrites_existing_names_and_rolls_back_only_its_own_work() {
+            let tmp = Scratch::new();
+            let stage = tmp.0.join("stage");
+            let root = tmp.0.join("root");
+            fs::create_dir_all(stage.join("a")).unwrap();
+            fs::create_dir(&root).unwrap();
+            fs::write(stage.join("a/new"), b"new").unwrap();
+            fs::write(stage.join("z"), b"conflict").unwrap();
+            fs::write(root.join("z"), b"existing").unwrap();
+            let e = install(&root, &stage, &set(&["z", "a/new"])).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+            assert_eq!(fs::read(root.join("z")).unwrap(), b"existing");
+            assert_eq!(fs::read(stage.join("a/new")).unwrap(), b"new");
+            assert!(!root.join("a").exists());
+        }
+        #[test]
+        fn install_rejects_source_symlinks_directories_and_target_parent_links() {
+            use std::os::unix::fs::symlink;
+            let tmp = Scratch::new();
+            let stage = tmp.0.join("stage");
+            let root = tmp.0.join("root");
+            let other = tmp.0.join("other");
+            fs::create_dir_all(stage.join("dir")).unwrap();
+            fs::create_dir(&other).unwrap();
+            fs::write(stage.join("file"), b"keep").unwrap();
+            symlink("file", stage.join("alias")).unwrap();
+            for name in ["dir", "alias"] {
+                let e = install(&root, &stage, &set(&[name])).unwrap_err();
+                assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+                assert!(!root.exists());
+            }
+            symlink(&other, &root).unwrap();
+            assert!(install(&root, &stage, &set(&["file"])).is_err());
+            assert!(!other.join("file").exists());
         }
     }
 }
