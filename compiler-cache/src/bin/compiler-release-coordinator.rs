@@ -1999,24 +1999,97 @@ fn recovery_phase(phases: &[&str]) -> &'static str {
     "units"
 }
 
-// Install all four collections together. An invalid reply changes none of
-// them. A well-formed retry-budget error still carries the last good snapshot.
-#[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
-    match decoded {
-        Err(e)=>out==Err::<R,E>(e) && *final(receipts)==*old(receipts) && *final(waiting)==*old(waiting)
-            && *final(lanes)==*old(lanes) && *final(finished)==*old(finished),
-        Ok((a,b,c,d,r))=>out==r && *final(receipts)==a && *final(waiting)==b
-            && *final(lanes)==c && *final(finished)==d,
-    },
+// Carry forward the old output only while a retained worker needs the
+// missing input. Its replacement must agree before it can be counted.
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures ({
+    let m=T::entries(&table);
+    let before=preferred(T::entries(saved),T::entries(prior));
+    let final_map=T::entries(&out);
+    if T::entries(rows).contains_key(dep@) || m.contains_key(dep@) || !before.contains_key(dep@) {
+        final_map==m
+    } else { final_map==m.insert(dep@,before[dep@]) }
+})))]
+fn preserve_input<T: ScopeWire>(
+    mut table: T::Object,
+    dep: &str,
+    rows: &T::Object,
+    prior: &T::Object,
+    saved: &T::Object,
+) -> T::Object {
+    if !T::has(rows, dep) && !T::has(&table, dep) {
+        if T::has(prior, dep) {
+            T::copy_one(&mut table, prior, dep);
+        } else if T::has(saved, dep) {
+            T::copy_one(&mut table, saved, dep);
+        }
+    }
+    table
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    requires retain.requires((table,)),
+    ensures if context && !fresh {retain.ensures((table,),out)} else {out==Ok(table)},
+))]
+fn retained_inputs<T, E>(
+    context: bool,
+    fresh: bool,
+    table: T,
+    retain: impl FnOnce(T) -> Result<T, E>,
+) -> Result<T, E> {
+    if context && !fresh {
+        retain(table)
+    } else {
+        Ok(table)
+    }
+}
+
+// Only a retained sibling can still refer to an evicted input. Never make
+// the saved output visible to a new receipt or to the dispatch graph.
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    out == if current is Some || fresh {current} else {previous},
+))]
+fn recovery_parent<'a, T>(
+    fresh: bool,
+    current: Option<&'a T>,
+    previous: Option<&'a T>,
+) -> Option<&'a T> {
+    if fresh {
+        current
+    } else {
+        parent_row(current, previous)
+    }
+}
+
+// Decode and bind before installing any part of the snapshot. A valid
+// retry-budget error still carries the last good snapshot and its obligations.
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+    requires forall|a:&A, prior:&A, saved:&A| #[trigger] bind.requires((a,prior,saved)),
+    ensures ({
+        let unchanged = *final(receipts)==*old(receipts) && *final(waiting)==*old(waiting)
+            && *final(lanes)==*old(lanes) && *final(finished)==*old(finished)
+            && *final(evicted)==*old(evicted);
+        match decoded {
+            Err(e)=>out==Err::<R,E>(e) && unchanged,
+            Ok((a,b,c,d,r))=> (out matches Err(e) && unchanged && bind.ensures((&a,old(receipts),old(evicted)),Err(e)))
+                || (bind.ensures((&a,old(receipts),old(evicted)),Ok(*final(evicted))) && out==r && *final(receipts)==a &&
+                    *final(waiting)==b && *final(lanes)==c && *final(finished)==d),
+        }
+    }),
 ))]
 fn install_recovery<A, B, C, R, E>(
     receipts: &mut A,
     waiting: &mut B,
     lanes: &mut C,
     finished: &mut C,
+    evicted: &mut A,
     decoded: Result<(A, B, C, C, Result<R, E>), E>,
+    bind: impl FnOnce(&A, &A, &A) -> Result<A, E>,
 ) -> Result<R, E> {
     let (a, b, c, d, outcome) = decoded?;
+    let saved = bind(&a, receipts, evicted);
+    #[cfg(verus_keep_ghost)]
+    proof! {assert(bind.ensures((&a,&*receipts,&*evicted),saved));}
+    *evicted = saved?;
     *receipts = a;
     *waiting = b;
     *lanes = c;
@@ -3473,6 +3546,8 @@ pub mod runtime {
         units: &'a Rows,
         required: Keys,
         pub receipts: Rows,
+        // Comparison only. These missing parents cannot count as received.
+        evicted: Rows,
         pub waiting: Keys,
         pub lanes: Lanes,
         pub finished: Lanes,
@@ -3503,7 +3578,7 @@ pub mod runtime {
     }
 
     impl<'a> Schedule<'a> {
-        // verus-boundary 1763243fbb87ec703ad1097438e4a772ff10d7b687c56f4225c03db603faf4ef Bind the plan and owned inventory to the publisher schedule validator. Decode its accepted JSON, map unit metadata and set membership into absent_keys, then materialize the verified complements in ordered sets.
+        // verus-boundary efb01dc828f893297ba9b6e6bd8c32405e6344885fb33aa7236f1a373b390a62 Bind the plan and owned inventory to the publisher schedule validator. Decode its accepted JSON, map unit metadata and set membership into absent_keys, then materialize the verified complements in ordered sets.
         pub fn new(
             plan: &'a Value,
             pending: Value,
@@ -3543,6 +3618,7 @@ pub mod runtime {
                 units,
                 required,
                 receipts,
+                evicted: Rows::new(),
                 waiting,
                 lanes,
                 finished,
@@ -3644,7 +3720,7 @@ pub mod runtime {
             Ok(assignments)
         }
 
-        // verus-boundary 552778427614009faf6c03dd300e1cec8b82be4e62cb9326d89098766384b168 Borrow the publisher callback, original plan rows, assignment and two destination collections for accept_batch. Its verified branch determines the only update after validation.
+        // verus-boundary 071534514a1ee4424937ae7a76d71c23b86f09b53ecc6ad44852a6216392d903 Borrow the publisher callback, original plan rows, assignment and two destination collections for accept_batch. Its verified branch determines the only update after validation.
         pub fn accept(
             &mut self,
             phase: &str,
@@ -3656,6 +3732,7 @@ pub mod runtime {
                 units: self.units,
                 finished: &mut self.finished,
                 receipts: &mut self.receipts,
+                evicted: &self.evicted,
                 result,
                 assignment,
                 query,
@@ -3668,6 +3745,7 @@ pub mod runtime {
         units: &'a Rows,
         finished: &'a mut Lanes,
         receipts: &'a mut Rows,
+        evicted: &'a Rows,
         assignment: &'a [Value],
         result: Value,
         query: &'a mut Query<'q>,
@@ -3687,14 +3765,14 @@ pub mod runtime {
         fn conflict() -> Self::Error {
             "conflicting compiler unit receipt".into()
         }
-        // verus-boundary 80cace3719dd3681821975cc952341e71b1ad8a60490a7d6170e1d75fc52e41b Borrow the intersection of the validated batch and the live serde map by unit key, with the plan's context field presence.
+        // verus-boundary be66d040f38dbf81ec1c584a37b1b135f34bb20d715cb0409d66d3e4e28af304 Borrow the intersection of the validated batch and live or evicted inputs by unit key, with the plan's context field presence.
         fn overlaps(&self) -> Vec<(bool, &Value, &Value)> {
             self.result
                 .as_object()
                 .into_iter()
                 .flatten()
                 .filter_map(|(key, row)| {
-                    let previous = self.receipts.get(key)?;
+                    let previous = parent_row(self.receipts.get(key), self.evicted.get(key))?;
                     let context = self.units.get(key)?.get("context").is_some();
                     Some((context, previous, row))
                 })
@@ -3724,34 +3802,71 @@ pub mod runtime {
             );
             Ok(())
         }
-        // verus-boundary 847723557629d77ecf8765feab8f09b1c7d2f927c8d9954021965ab9dddad3a1 Borrow validated serde keys and current rows for collect_inputs, confirm_worker and parent_row. Use the library wire fingerprint over the publisher's checkpoint encoding.
+        // verus-boundary be3ca1336eb89dfe10af26c604d25ca737e4685d9fff51c8d0d7f2908407ee21 Borrow validated serde keys and current rows for collect_inputs, bind_worker and parent_row. Evicted parents are never inputs of newly assigned work.
         fn bind_workers(&mut self) -> Result<()> {
-            use checkpoint_binding::runtime::{checkpoint, field};
             let batch = object(&self.result)?;
             let names: Vec<_> = batch.keys().map(String::as_str).collect();
             checkpoint_binding::collect_inputs(&names, (), |(), key| {
                 let unit = self.units.get(key).ok_or("unknown compiler receipt")?;
-                let row = &batch[key];
-                confirm_worker(
-                    unit.get("context").is_some(),
-                    || Ok((field(row, "version")?, field(row, "cache_id")?)),
-                    || {
-                        checkpoint(
-                            unit,
-                            key,
-                            |dep| parent_row(batch.get(dep), self.receipts.get(dep)),
-                            lean_build_cache::observer_io::fingerprint,
-                        )
-                    },
-                    |msg| msg.into(),
-                )
+                bind_worker(unit, key, &batch[key], |dep| {
+                    parent_row(batch.get(dep), self.receipts.get(dep))
+                })
             })
         }
+
         // verus-boundary a784e31b963873106f7f0cba824ae6c347b3e95a235ccc826783a64fd66e7531 Decode the publisher-validated receipts as a serde_json object and merge its key-value pairs into the live receipt inventory.
         fn record_units(&mut self) -> Result<()> {
             self.receipts.extend(object(&self.result)?.clone());
             Ok(())
         }
+    }
+
+    // verus-boundary 7530e694b46441269b5381b1f2e8b9116fc9e9c3b6a4d622bc1feb9026bc4d7b Borrow the validation fields and wire fingerprint function for confirm_worker and the shared checkpoint codec.
+    fn bind_worker<'a>(
+        unit: &Value,
+        key: &str,
+        row: &Value,
+        parent: impl Fn(&str) -> Option<&'a Value>,
+    ) -> Result<()> {
+        use checkpoint_binding::runtime::{checkpoint, field};
+        confirm_worker(
+            unit.get("context").is_some(),
+            || Ok((field(row, "version")?, field(row, "cache_id")?)),
+            || {
+                checkpoint(
+                    unit,
+                    key,
+                    parent,
+                    lean_build_cache::observer_io::fingerprint,
+                )
+            },
+            |msg| msg.into(),
+        )
+    }
+
+    // verus-boundary ecaa99ca8b62f7f242977136fff5b88150c730a4f74e75d03184d17b2d6ab319 Borrow selected JSON rows in key order for collect_inputs and bind_worker. Copy only missing direct inputs of retained workers into the separate retry inventory.
+    fn bind_recovery(
+        units: &Rows,
+        rows: &Rows,
+        fresh: &Rows,
+        prior: &Rows,
+        saved: &Rows,
+    ) -> Result<Rows> {
+        let names: Vec<_> = rows.keys().map(String::as_str).collect();
+        checkpoint_binding::collect_inputs(&names, Rows::new(), |missing, key| {
+            let unit = units.get(key).ok_or("unknown compiler receipt")?;
+            let new = fresh.contains_key(key);
+            let missing = retained_inputs(unit.get("context").is_some(), new, missing, |table| {
+                let deps = checkpoint_binding::runtime::strings(&unit["deps"])?;
+                checkpoint_binding::collect_inputs(&deps, table, |table, dep| -> Result<_> {
+                    Ok(preserve_input::<Value>(table, dep, rows, prior, saved))
+                })
+            })?;
+            bind_worker(unit, key, &rows[key], |dep| {
+                recovery_parent(new, rows.get(dep), missing.get(dep))
+            })?;
+            Ok(missing)
+        })
     }
 
     #[cfg(test)]
@@ -3789,6 +3904,203 @@ pub mod runtime {
             let plan = json!({"lanes":[],"compiler_dag":{"units":units}});
             let pending = json!({"units":[first,last],"lanes":[],"lane_units":{}});
             (plan, pending, rows, first, last)
+        }
+
+        fn recovery_pair() -> (Value, Value, Value, String, String) {
+            use sha2::{Digest, Sha256};
+            let (mut plan, mut pending, mut rows, child, parent) = fixture();
+            plan["compiler_dag"]["units"][&child]["deps"] = json!([parent]);
+            plan["lanes"] = json!([["P"], ["C"]]);
+            plan["shards"] = json!({"P":{"members":[format!("M{parent}")]},
+                "C":{"members":[format!("M{child}")]}});
+            pending["lanes"] = json!([0, 1]);
+            pending["lane_units"] = json!({"0":[parent],"1":[child,parent]});
+            let triple = json!([parent, rows[&parent]["cache_id"], rows[&parent]["sha256"]]);
+            let input = json!(["lean-compiler-checkpoint-v3", child, [triple]]);
+            rows[&child]["cache_id"] = json!(format!(
+                "{:x}",
+                Sha256::digest(serde_json::to_vec(&input).unwrap())
+            ));
+            (plan, pending, rows, child, parent)
+        }
+
+        fn refresh_pair(
+            s: &mut Schedule<'_>,
+            fresh: Value,
+            scope: Value,
+            answer: Value,
+        ) -> Result<Value> {
+            let mut seen = Vec::new();
+            let out = recover_dispatch(
+                s,
+                &[(41, 2, "shards".into(), vec![json!(0)], "failure".into())],
+                &Active::new(),
+                json!({}),
+                true,
+                &mut |phase| {
+                    assert_eq!(phase, "shards");
+                    Ok((fresh.clone(), Some(json!({"lanes":[0,1]}))))
+                },
+                &mut |cmd, req| {
+                    seen.push(cmd.to_owned());
+                    match cmd {
+                        "check-compiler-results" => {
+                            assert_eq!(req["receipts"], fresh);
+                            Ok(Value::Null)
+                        }
+                        "compiler-receipt-scopes" => {
+                            assert_eq!(req["groups"], json!([["shards", [0]]]));
+                            Ok(json!([scope]))
+                        }
+                        "recover-compiler-dispatch" => {
+                            assert_eq!(req["affected"], scope);
+                            assert_eq!(req["pending"], json!([0, 1]));
+                            Ok(answer.clone())
+                        }
+                        _ => panic!("{cmd}"),
+                    }
+                },
+            );
+            let all = [
+                "check-compiler-results",
+                "compiler-receipt-scopes",
+                "recover-compiler-dispatch",
+            ];
+            assert_eq!(seen, all[usize::from(fresh == json!({}))..]);
+            out
+        }
+
+        #[test]
+        fn recovery_binds_the_combined_snapshot_before_any_progress() {
+            let (plan, pending, rows, child, parent) = recovery_pair();
+            let mut s = Schedule::new(&plan, pending, rows.clone(), &mut admit).unwrap();
+            s.lanes.remove(&0);
+            let prior = json!([s.receipts, s.waiting, s.lanes, s.finished]);
+            let mut answer = json!({"attempts":{"shards/0":[41]},"counts":[1],"error":null,
+                "received":[child,parent],"waiting":[],"lanes":[0,1],"finished":[]});
+            let mut changed = json!({(&parent):rows[&parent]});
+            changed[&parent]["sha256"] = json!("a".repeat(64));
+            for (field, bad, reason) in [
+                ("counts", json!([]), "missing compiler failure counts"),
+                ("error", json!(false), "invalid compiler recovery error"),
+                (
+                    "error",
+                    Value::Null,
+                    "compiler checkpoint differs from selected prerequisites",
+                ),
+                (
+                    "error",
+                    json!("budget"),
+                    "compiler checkpoint differs from selected prerequisites",
+                ),
+            ] {
+                let mut reply = answer.clone();
+                reply[field] = bad;
+                let err =
+                    refresh_pair(&mut s, changed.clone(), json!([parent]), reply).unwrap_err();
+                assert_eq!(err.to_string(), reason);
+                assert_eq!(json!([s.receipts, s.waiting, s.lanes, s.finished]), prior);
+            }
+            let mut bad = rows.clone();
+            bad[&child]["cache_id"] = json!("b".repeat(64));
+            assert_eq!(
+                refresh_pair(&mut s, bad, json!([parent]), answer.clone())
+                    .unwrap_err()
+                    .to_string(),
+                "compiler checkpoint differs from selected prerequisites"
+            );
+            assert_eq!(json!([s.receipts, s.waiting, s.lanes, s.finished]), prior);
+            let mut new_parent = json!({(&parent):rows[&parent]});
+            new_parent[&parent]["physical"] = json!([{"group":"other"}]);
+            answer["error"] = json!("budget");
+            let err =
+                refresh_pair(&mut s, new_parent.clone(), json!([parent]), answer).unwrap_err();
+            assert_eq!(err.to_string(), "budget");
+            assert_eq!(s.receipts[&parent], new_parent[&parent]);
+            assert_eq!(s.receipts[&child], rows[&child]);
+            assert_eq!(s.lanes, [0, 1].into());
+        }
+
+        #[test]
+        fn recovery_keeps_an_evicted_input_out_of_dispatch_until_the_same_output_returns() {
+            let (plan, pending, rows, child, parent) = recovery_pair();
+            let mut s = Schedule::new(&plan, pending, rows.clone(), &mut admit).unwrap();
+            s.lanes.remove(&0);
+            let mut answer = json!({"attempts":{"shards/0":[41]},"counts":[1],"error":null,
+                "received":[child],"waiting":[parent],"lanes":[0,1],"finished":[]});
+            refresh_pair(&mut s, json!({}), json!([parent]), answer.clone()).unwrap();
+            assert_eq!(s.waiting, [parent.clone()].into());
+            assert_eq!(json!(s.receipts), json!({(&child):rows[&child]}));
+            refresh_pair(&mut s, json!({}), json!([]), answer.clone()).unwrap();
+            let prior = json!([s.receipts, s.waiting, s.lanes, s.finished]);
+            let mut new_parent = json!({(&parent):rows[&parent]});
+            new_parent[&parent]["sha256"] = json!("b".repeat(64));
+            let fresh_child = json!({(&child):rows[&child]});
+            let err = refresh_pair(&mut s, fresh_child, json!([]), answer.clone()).unwrap_err();
+            assert_eq!(err.to_string(), "missing compiler prerequisite receipt");
+            answer["received"] = json!([child, parent]);
+            answer["waiting"] = json!([]);
+            let err = refresh_pair(&mut s, new_parent.clone(), json!([]), answer).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "compiler checkpoint differs from selected prerequisites"
+            );
+            let accept = |s: &mut Schedule<'_>, r| {
+                s.accept("units", &[json!(parent)], r, &mut |cmd, _| {
+                    assert_eq!(cmd, "check-compiler-batch");
+                    Ok(Value::Null)
+                })
+            };
+            assert_eq!(
+                accept(&mut s, new_parent).unwrap_err().to_string(),
+                "conflicting compiler unit receipt"
+            );
+            assert_eq!(json!([s.receipts, s.waiting, s.lanes, s.finished]), prior);
+            accept(&mut s, json!({(&parent):rows[&parent]})).unwrap();
+            assert_eq!(json!(s.receipts), rows);
+            assert_eq!(s.receipts.len(), 2);
+        }
+
+        #[test]
+        fn recovery_allows_consistent_replacements_and_legacy_addresses() {
+            use sha2::{Digest, Sha256};
+            for legacy in [false, true] {
+                let (mut plan, pending, rows, child, parent) = recovery_pair();
+                let mut replacements = rows.clone();
+                replacements[&parent]["sha256"] = json!("a".repeat(64));
+                if legacy {
+                    for key in [&parent, &child] {
+                        plan["compiler_dag"]["units"][key]
+                            .as_object_mut()
+                            .unwrap()
+                            .remove("context");
+                        replacements[key]
+                            .as_object_mut()
+                            .unwrap()
+                            .remove("cache_id");
+                    }
+                } else {
+                    let triple = json!([
+                        parent,
+                        rows[&parent]["cache_id"],
+                        replacements[&parent]["sha256"]
+                    ]);
+                    let input = json!(["lean-compiler-checkpoint-v3", child, [triple]]);
+                    replacements[&child]["cache_id"] = json!(format!(
+                        "{:x}",
+                        Sha256::digest(serde_json::to_vec(&input).unwrap())
+                    ));
+                    assert_ne!(replacements[&child]["cache_id"], rows[&child]["cache_id"]);
+                }
+                let mut s = Schedule::new(&plan, pending, rows, &mut admit).unwrap();
+                s.lanes.remove(&0);
+                let answer = json!({"attempts":{"shards/0":[41]},"counts":[1],"error":null,
+                    "received":[child,parent],"waiting":[],"lanes":[0,1],"finished":[]});
+                let result =
+                    refresh_pair(&mut s, replacements.clone(), json!([parent]), answer).unwrap();
+                assert_eq!(result, json!({"shards/0":[41]}));
+                assert_eq!(json!(s.receipts), replacements);
+            }
         }
 
         fn admit(cmd: &str, _: &Value) -> Result<Value> {
@@ -4923,7 +5235,7 @@ pub mod runtime {
             )
         }
     }
-    // verus-boundary 7ecb0bf00b26fccfd4f17b12a88840462a69f91f206d8f86b35f6c47862506ae Bind refresh and publisher I/O to recovery_phase and request_recovery. Decode the JSON reply with recovery_rows and complete_scopes before install_recovery, preserving publisher errors and emitting per-run diagnostics.
+    // verus-boundary 36d0fd61ccd5aca6dec447ec7c2475c474947d001767aaebe328683386c8041c Bind refresh and publisher I/O to recovery_phase and request_recovery. Decode the JSON reply with recovery_rows and complete_scopes before install_recovery and bind_recovery, preserving publisher errors and emitting per-run diagnostics.
     pub fn recover_dispatch(
         schedule: &mut Schedule<'_>,
         failed: &[Failed],
@@ -4968,7 +5280,9 @@ pub mod runtime {
             &mut schedule.waiting,
             &mut schedule.lanes,
             &mut schedule.finished,
+            &mut schedule.evicted,
             decoded,
+            |rows, prior, saved| bind_recovery(schedule.units, rows, fresh, prior, saved),
         )?;
         for ((id, _, _, values, conclusion), count) in failed.iter().zip(counts) {
             eprintln!(
