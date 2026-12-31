@@ -16543,6 +16543,286 @@ fn read_restore_head<V: ManifestValue, I: RestoreRevision<V>>(io: &mut I) -> Res
     Ok(head)
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn checkout_choice<'a,V:PackedValue>(
+    index:&'a V,checkout:&V,name:PathText,row:&V,seed:bool,compatible:bool,
+)->RestoreResult<V,Option<(&'a str,bool)>>{
+    match index.at("targets"@).item(name){
+        None=>Ok(None),
+        Some(previous)=>{
+            let input=match previous.item("compiler_input"@){Some(v)=>v,None=>previous.at("key"@)};
+            match input.text(){
+                Some(key) if archive_hex(key)=>match row.at("key"@).as_name(){
+                    None=>Err(V::diagnostic("invalid key"@)),
+                    Some(current)=>{
+                        let exact=current.spec_bytes()==key.spec_bytes();
+                        if exact || (seed && compatible && plain_seed(checkout.at("modules"@).at(name))){
+                            match previous.at("shard"@).as_name(){
+                                None=>Err(V::diagnostic("invalid shard"@)),
+                                Some(group)=>Ok(Some((group,exact))),
+                            }
+                        }else{Ok(None)}
+                    },
+                },
+                _=>Err(V::diagnostic("invalid published compiler key"@)),
+            }
+        },
+    }
+}
+}
+
+// Only an absent compiler_input uses the legacy key. The checkout key is
+// read after validating the published one. Skipped targets need no shard.
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    out==checkout_choice(index,checkout,name@,row,seed,compatible),
+))]
+fn choose_checkout_target<'a, V: PackedValue>(
+    index: &'a V, checkout: &V, name: &str, row: &V, seed: bool, compatible: bool,
+) -> RestoreResult<V, Option<(&'a str, bool)>> {
+    let Some(previous) = index.get_field("targets").pack_module(name) else { return Ok(None) };
+    let input = previous.pack_module("compiler_input").unwrap_or(previous.get_field("key"));
+    let Some(key) = input.as_text() else {
+        return Err(V::problem("invalid published compiler key"));
+    };
+    if !lowercase_hex(key.as_bytes(), 64) {
+        return Err(V::problem("invalid published compiler key"));
+    }
+    let Some(current) = row.text_field("key") else { return Err(V::problem("invalid key")) };
+    let exact = match published_choice(
+        current.as_bytes(), key.as_bytes(), seed, compatible,
+        ordinary_seed_input(checkout.get_field("modules").get_field(name)),
+    ) {
+        PublishedChoice::Exact => true,
+        PublishedChoice::Seed => false,
+        PublishedChoice::Skip => return Ok(None),
+    };
+    let Some(group) = previous.text_field("shard") else { return Err(V::problem("invalid shard")) };
+    Ok(Some((group, exact)))
+}
+
+struct CheckoutPicks<'a> {
+    selected: ReportGroups<'a>,
+    assignments: PublishedAssignments<'a>,
+    exact: Vec<&'a String>,
+    seeds: Vec<&'a String>,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait CheckoutRow<'a>:SelectedRow<'a>+CompanionRow<'a>+PackedValue{
+    spec fn borrowed_key(name:&'a String)->&'a str;
+    fn assign(groups:&mut PublishedAssignments<'a>,name:&'a String,group:&'a str)
+        ensures Self::borrowed_key(name)@==name@,
+            final(groups)@==old(groups)@.insert(Self::borrowed_key(name),group);
+}
+
+struct CheckoutRows<'a>{
+    selected:Grouped,
+    assignments:AssignedModules<'a>,
+    exact:Seq<&'a String>,
+    seeds:Seq<&'a String>,
+}
+
+spec fn checkout_rows<'a>(p:CheckoutPicks<'a>)->CheckoutRows<'a>{
+    CheckoutRows{selected:p.selected.deep_view(),assignments:p.assignments@,exact:p.exact@,seeds:p.seeds@}
+}
+
+spec fn picked_targets<'a,V:CheckoutRow<'a>>(
+    index:&'a V,checkout:&V,seed:bool,compatible:bool,p:CheckoutRows<'a>,left:ManifestRows<'a,V>,
+)->RestoreResult<V,CheckoutRows<'a>> decreases left.len(){
+    if left.len()==0{Ok(p)}
+    else{
+        let name=left[0].0;
+        match checkout_choice(index,checkout,name@,left[0].1,seed,compatible){
+            Err(e)=>Err(e),
+            Ok(None)=>picked_targets(index,checkout,seed,compatible,p,left.drop_first()),
+            Ok(Some((group,exact)))=>{
+                let key=V::borrowed_key(name);
+                let next=CheckoutRows{
+                    selected:add_member(p.selected,group@,name@),
+                    assignments:p.assignments.insert(key,group),
+                    exact:if exact{p.exact.push(name)}else{p.exact},
+                    seeds:if exact{p.seeds}else{p.seeds.push(name)},
+                };
+                picked_targets(index,checkout,seed,compatible,next,left.drop_first())
+            }
+        }
+    }
+}
+
+spec fn checkout_targets<'a,V:CheckoutRow<'a>>(
+    index:&'a V,checkout:&'a V,seed:bool,compatible:bool,
+)->RestoreResult<V,CheckoutRows<'a>>{
+    match checkout.at("targets"@).selected_rows(){
+        None=>Err(V::diagnostic("missing checkout targets"@)),
+        Some(rows)=>picked_targets(index,checkout,seed,compatible,CheckoutRows{
+            selected:Map::empty(),assignments:Map::empty(),exact:Seq::empty(),seeds:Seq::empty(),
+        },rows),
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait CheckoutRow<'a>: SelectedRow<'a> + CompanionRow<'a> + PackedValue {
+    fn assign(groups: &mut PublishedAssignments<'a>, name: &'a String, group: &'a str);
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    checkout_targets(index,checkout,seed,compatible)==match out{Ok(p)=>Ok(checkout_rows(p)),Err(e)=>Err(e)},
+))]
+fn pick_checkout_targets<'a, V: CheckoutRow<'a>>(
+    index: &'a V, checkout: &'a V, seed: bool, compatible: bool,
+) -> RestoreResult<V, CheckoutPicks<'a>> {
+    let mut picks = CheckoutPicks {
+        selected: ReportGroups::new(), assignments: PublishedAssignments::new(),
+        exact: Vec::new(), seeds: Vec::new(),
+    };
+    let Some(mut rows) = checkout.get_field("targets").selected_entries() else {
+        return Err(V::problem("missing checkout targets"));
+    };
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        vstd::std_specs::btree::lemma_btree_map_deepview_dom(picks.selected);
+        assert(picks.selected.deep_view().dom()==Set::<PathText>::empty());
+        assert(picks.selected.deep_view()==Map::empty());
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant checkout_targets(index,checkout,seed,compatible)==picked_targets(
+            index,checkout,seed,compatible,checkout_rows(picks),V::unread(&rows)),
+        decreases V::unread(&rows).len(),
+    ))]
+    loop {
+        #[cfg(verus_keep_ghost)]
+        proof! {reveal_with_fuel(picked_targets,2);}
+        let Some((name, row)) = V::next_selected(&mut rows) else { return Ok(picks) };
+        let key = name.as_str();
+        let Some((group, exact)) = choose_checkout_target(index, checkout, key, row, seed, compatible)?
+        else { continue };
+        if exact {
+            picks.exact.push(name);
+        } else {
+            picks.seeds.push(name);
+        }
+        V::target_group(&mut picks.selected, group, key);
+        V::assign(&mut picks.assignments, name, group);
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait CheckoutInstall<V:ManifestValue>:ReceiptSource<V>{
+    type Runtime;
+    spec fn preview<'a>(version:&V,groups:Grouped,exact:Seq<&'a String>,seeds:Seq<&'a String>)->V;
+    spec fn installed<'a>(self,head:PathText,index:&V,checkout:&V,groups:Grouped,seeds:Seq<&'a String>)
+        ->(Self,RestoreResult<V,V>);
+    spec fn reports(self,head:PathText,index:&V,checkout:&V,runtime:&Self::Runtime)
+        ->(Self,RestoreResult<V,MemberNames>);
+    spec fn warned(self,prefix:PathText,error:&V::Fault)->Self;
+    spec fn recorded(result:V,key:PathText,files:MemberNames)->V;
+    spec fn failed_report(result:V,key:PathText,error:V::Fault)->V;
+
+    fn preview_json(version:&V,groups:&ReportGroups,exact:&[&String],seeds:&[&String])->(r:V)
+        ensures r==Self::preview(version,groups.deep_view(),exact@,seeds@);
+    fn install_compiler(&mut self,head:String,index:&V,checkout:&V,groups:&ReportGroups,seeds:&[&String])
+        ->(r:RestoreResult<V,V>)
+        ensures (*final(self),r)==old(self).installed(head@,index,checkout,groups.deep_view(),seeds@);
+    fn install_reports(&mut self,head:&str,index:&V,checkout:&V,runtime:&Self::Runtime)
+        ->(r:RestoreResult<V,MemberNames>)
+        ensures (*final(self),r)==old(self).reports(head@,index,checkout,runtime);
+    fn warn(&mut self,prefix:&str,error:&V::Fault) ensures *final(self)==old(self).warned(prefix@,error);
+    fn report_files(result:&mut V,key:&str,files:MemberNames)
+        ensures *final(result)==Self::recorded(*old(result),key@,files);
+    fn report_failure(result:&mut V,key:&str,error:V::Fault)
+        ensures *final(result)==Self::failed_report(*old(result),key@,error);
+}
+
+spec fn checkout_report<V:ManifestValue,I:CheckoutInstall<V>>(
+    io:I,head:PathText,index:&V,checkout:&V,judge:&I::Runtime,result:V,
+)->(I,RestoreResult<V,V>){
+    let (a,updated)=match io.reports(head,index,checkout,judge){
+        (a,Ok(files))=>(a,I::recorded(result,"reports"@,files)),
+        (a,Err(e))=>(a.warned("Module report restore failed: "@,&e),I::failed_report(result,"report_error"@,e)),
+    };
+    match a.verified(head){
+        (b,Err(e))=>(b,Err(e)),
+        (b,Ok(()))=>(b,Ok(updated)),
+    }
+}
+
+spec fn checkout_result<'a,V:CheckoutRow<'a>,I:CheckoutInstall<V>>(
+    io:I,index:&'a V,checkout:&'a V,source:Option<String>,seed:bool,compatible:bool,judge:Option<&I::Runtime>,
+)->(I,RestoreResult<V,V>){
+    match checkout_targets(index,checkout,seed,compatible){
+        Err(e)=>(io,Err(e)),
+        Ok(p)=>match checked_selection(index,p.assignments){
+            Err(e)=>(io,Err(e)),
+            Ok(())=>match source{
+                None=>(io,Ok(I::preview(index.at("version"@),p.selected,p.exact,p.seeds))),
+                Some(head)=>match io.installed(head@,index,checkout,p.selected,p.seeds){
+                    (a,Err(e))=>(a,Err(e)),
+                    (a,Ok(result))=>match judge{
+                        None=>(a,Ok(result)),
+                        Some(runtime)=>checkout_report(a,head@,index,checkout,runtime,result),
+                    },
+                },
+            }
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait CheckoutInstall<V: ManifestValue>: ReceiptSource<V> {
+    type Runtime;
+    fn preview_json(version: &V, groups: &ReportGroups, exact: &[&String], seeds: &[&String]) -> V;
+    fn install_compiler(&mut self, head: String, index: &V, checkout: &V, groups: &ReportGroups,
+        seeds: &[&String]) -> RestoreResult<V, V>;
+    fn install_reports(&mut self, head: &str, index: &V, checkout: &V, runtime: &Self::Runtime)
+        -> RestoreResult<V, MemberNames>;
+    fn warn(&mut self, prefix: &str, error: &V::Fault);
+    fn report_files(result: &mut V, key: &str, files: MemberNames);
+    fn report_failure(result: &mut V, key: &str, error: V::Fault);
+}
+
+// A report error is part of the successful compiler receipt unless the
+// final checkout verification also fails. Both report paths recheck it.
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==checkout_report(*old(io),head@,index,checkout,runtime,result),
+))]
+fn attach_checkout_reports<V: ManifestValue, I: CheckoutInstall<V>>(
+    io: &mut I, head: &str, index: &V, checkout: &V, runtime: &I::Runtime, mut result: V,
+) -> RestoreResult<V, V> {
+    match io.install_reports(head, index, checkout, runtime) {
+        Ok(files) => I::report_files(&mut result, "reports", files),
+        Err(e) => {
+            io.warn("Module report restore failed: ", &e);
+            I::report_failure(&mut result, "report_error", e);
+        }
+    }
+    io.checkout(head)?;
+    Ok(result)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==checkout_result(*old(io),index,checkout,source,seed,compatible,judge),
+))]
+fn recover_checkout<'a, V: CheckoutRow<'a>, I: CheckoutInstall<V>>(
+    io: &mut I, index: &'a V, checkout: &'a V, source: Option<String>,
+    seed: bool, compatible: bool, judge: Option<&I::Runtime>,
+) -> RestoreResult<V, V> {
+    let picks = pick_checkout_targets(index, checkout, seed, compatible)?;
+    verify_selected(index, &picks.assignments)?;
+    let Some(head) = source else {
+        return Ok(I::preview_json(index.get_field("version"), &picks.selected, &picks.exact, &picks.seeds));
+    };
+    let result = io.install_compiler(head.clone(), index, checkout, &picks.selected, &picks.seeds)?;
+    if let Some(runtime) = judge {
+        return attach_checkout_reports(io, head.as_str(), index, checkout, runtime, result);
+    }
+    Ok(result)
+}
+
 // Both kinds pass through this reader. It does not perform a compiler
 // checkout check or reinterpret the caller's source_only flag.
 struct PartialPlan<'a> {
@@ -19412,7 +19692,7 @@ pub mod runtime {
         read_seed_environment(&mut UnitReceipts, index, release, environment)
     }
 
-    // verus-boundary 9912c6c5925806e1ec3041db5d3310c4346269fb16363fe5184d7b10f50311d6 Forward the supplied native module to ordinary_seed_input.
+    #[cfg(test)]
     fn ordinary_seed(module: &Value) -> bool {
         ordinary_seed_input(module)
     }
@@ -19823,8 +20103,50 @@ pub mod runtime {
         Ok(())
     }
 
+    impl<'a> CheckoutRow<'a> for Value {
+        // verus-boundary 3abec81468783ec421edfff1225fcf5f07d394dcd01c0dc20e63b4eb05d0ac8d Insert the borrowed name and group into the native assignment map.
+        fn assign(groups: &mut PublishedAssignments<'a>, name: &'a String, group: &'a str) {
+            groups.insert(name.as_str(), group);
+        }
+    }
+
+    impl CheckoutInstall<Value> for UnitReceipts {
+        type Runtime = OsString;
+
+        // verus-boundary f59b07854b19c5ae5f5e0998cf603fade365c42d6cadf59284634ea95a8b6a22 Serialize the supplied version, group map and ordered name lists as the preview JSON object.
+        fn preview_json(version: &Value, groups: &ReportGroups, exact: &[&String], seeds: &[&String]) -> Value {
+            json!({"version":version,"selected":groups,"exact":exact,"seeds":seeds})
+        }
+        // verus-boundary 8e3c9460bbe4ad230290c36bdb47d9b722fd1edf636673418c6eb622e5dae7a7 Forward the selected groups and seed names to the existing install_published operation.
+        fn install_compiler(
+            &mut self, head: String, index: &Value, checkout: &Value,
+            groups: &ReportGroups, seeds: &[&String],
+        ) -> Result<Value> {
+            install_published(head, index, checkout, groups, seeds)
+        }
+        // verus-boundary 3da51f32b0d7af5b3f3dee1d409c7051f5088633b94d1eaefe70c339d5eb1a3a Forward the checkout and requested runtime to the existing restore_reports operation.
+        fn install_reports(
+            &mut self, head: &str, index: &Value, checkout: &Value, runtime: &OsString,
+        ) -> Result<MemberNames> {
+            restore_reports(head, index, checkout, runtime)
+        }
+        // verus-boundary bc255cb3a8935a35eac8bb9e3f267e6b9fc96d8054fa3ef46d26c3a6b5dfc144 Write the supplied prefix and native error display to stderr.
+        fn warn(&mut self, prefix: &str, error: &Box<dyn Error>) {
+            eprintln!("{prefix}{error}");
+        }
+        // verus-boundary 97673252abba39f57b2e180ec3b7d5b4d4a7a60823f6db74089475aeb1d13c1c Write the supplied file list into the native JSON object at the given key.
+        fn report_files(result: &mut Value, key: &str, files: MemberNames) {
+            result[key] = json!(files);
+        }
+        // verus-boundary 1f1547a3b458996e90e8ff6b2d303010b94521a8c75a1bafbc7e1a39f9aefeff Write the native error display into the JSON object at the given key.
+        fn report_failure(result: &mut Value, key: &str, error: Box<dyn Error>) {
+            result[key] = json!(error.to_string());
+        }
+    }
+
     // Both readers use the original published key, physical shard and
     // installation checks. Exact compiler recovery never requests Lake seeds.
+    // verus-boundary 3508d0b3edd56db70ebfd295c3171c99748ae4a0967370a01a82e6310e923fce Bind the existing publication and report installers to recover_checkout.
     pub(crate) fn select_checkout(
         index: &Value,
         checkout: &Value,
@@ -19833,57 +20155,237 @@ pub mod runtime {
         compatible: bool,
         judge: Option<&OsString>,
     ) -> Result<Value> {
-        let mut selected = BTreeMap::<&str, Vec<&str>>::new();
-        let mut assignments = BTreeMap::new();
-        let mut exact = Vec::new();
-        let mut seeds = Vec::new();
-        // The checkout graph is restricted to the roots and their transitive imports.
-        for (name, row) in checkout["targets"]
-            .as_object()
-            .ok_or("missing checkout targets")?
-        {
-            let Some(previous) = index["targets"].get(name) else {
-                continue;
-            };
-            let key = previous
-                .get("compiler_input")
-                .unwrap_or(&previous["key"])
-                .as_str()
-                .filter(|key| lowercase_hex(key.as_bytes(), 64))
-                .ok_or("invalid published compiler key")?;
-            match published_choice(
-                field(row, "key")?.as_bytes(),
-                key.as_bytes(),
+        recover_checkout(&mut UnitReceipts, index, checkout, source, seed, compatible, judge)
+    }
+
+    #[cfg(test)]
+    fn checkout_fixture() -> (Value, Value) {
+        let mut index = selected_index();
+        index["version"] = json!("v");
+        let key = "a".repeat(64);
+        index["targets"]["A"]["key"] = json!(key);
+        index["targets"]["C"]["compiler_input"] = json!(key);
+        index["shards"]["a"]["members"] = json!(["A", "C"]);
+        let plain = json!({"package":"reg","plugin_input":false,"conditional_backends":false,"extra_builds":[],"shared_builds":[]});
+        let checkout = json!({"targets":{"A":{"key":key},"C":{"key":"changed"},"X":null},"modules":{"A":plain,"C":plain}});
+        (index, checkout)
+    }
+
+    #[cfg(test)]
+    impl CheckoutInstall<Value> for ArchiveProbe {
+        type Runtime = OsString;
+        fn preview_json(
+            v: &Value,
+            g: &ReportGroups,
+            exact: &[&String],
+            seeds: &[&String],
+        ) -> Value {
+            UnitReceipts::preview_json(v, g, exact, seeds)
+        }
+        fn install_compiler(
+            &mut self,
+            head: String,
+            index: &Value,
+            checkout: &Value,
+            groups: &ReportGroups,
+            seeds: &[&String],
+        ) -> Result<Value> {
+            self.hit("install")?;
+            assert_eq!(head, "source");
+            assert_eq!(index["version"], "v");
+            assert_eq!(checkout["targets"]["C"]["key"], "changed");
+            assert_eq!(groups, &BTreeMap::from([("a", vec!["A", "C"])]));
+            assert_eq!(seeds.iter().map(|s| s.as_str()).collect::<Vec<_>>(), ["C"]);
+            Ok(json!({"installed":true}))
+        }
+        fn install_reports(
+            &mut self,
+            head: &str,
+            index: &Value,
+            checkout: &Value,
+            runtime: &OsString,
+        ) -> Result<MemberNames> {
+            self.hit("reports")?;
+            assert_eq!(head, "source");
+            assert_eq!(index["version"], "v");
+            assert_eq!(checkout["targets"]["C"]["key"], "changed");
+            assert_eq!(runtime, "judge");
+            if self.result.is_some() {
+                return Err("reports".into());
+            }
+            Ok(BTreeSet::from(["B".into(), "A".into()]))
+        }
+        fn warn(&mut self, prefix: &str, error: &Box<dyn Error>) {
+            self.calls.push("warn");
+            assert_eq!(
+                format!("{prefix}{error}"),
+                "Module report restore failed: reports"
+            );
+        }
+        fn report_files(result: &mut Value, key: &str, files: MemberNames) {
+            UnitReceipts::report_files(result, key, files)
+        }
+        fn report_failure(result: &mut Value, key: &str, error: Box<dyn Error>) {
+            UnitReceipts::report_failure(result, key, error)
+        }
+    }
+
+    #[test]
+    fn worker_archive_checkout_prior_key_and_first_error() -> Result<()> {
+        let (mut index, mut checkout) = checkout_fixture();
+        let run = |i: &Value, c: &Value| select_checkout(i, c, None, false, false, None);
+        assert_eq!(
+            run(&index, &json!({})).unwrap_err().to_string(),
+            "missing checkout targets"
+        );
+        assert_eq!(run(&index, &checkout)?["exact"], json!(["A"]));
+        checkout["targets"]["A"]["key"] = Value::Null;
+        for bad in [
+            Value::Null,
+            json!(1),
+            json!("a".repeat(63)),
+            json!("A".repeat(64)),
+        ] {
+            index["targets"]["A"]["compiler_input"] = bad;
+            assert_eq!(
+                run(&index, &checkout).unwrap_err().to_string(),
+                "invalid published compiler key"
+            );
+        }
+        index["targets"]["A"]["compiler_input"] = json!("b".repeat(64));
+        assert_eq!(
+            run(&index, &checkout).unwrap_err().to_string(),
+            "invalid key"
+        );
+        checkout["targets"]["A"]["key"] = json!("a".repeat(64));
+        index["targets"]["A"]["shard"] = Value::Null;
+        assert_eq!(run(&index, &checkout)?["selected"], json!({}));
+        checkout["targets"]["A"]["key"] = json!("b".repeat(64));
+        assert_eq!(
+            run(&index, &checkout).unwrap_err().to_string(),
+            "invalid shard"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_checkout_exact_seed_and_order() -> Result<()> {
+        let (mut index, mut checkout) = checkout_fixture();
+        let mut io = ArchiveProbe::default();
+        for (seed, compatible) in [(false, false), (false, true), (true, false), (true, true)] {
+            let got = recover_checkout(
+                &mut io,
+                &index,
+                &checkout,
+                None,
                 seed,
                 compatible,
-                ordinary_seed(&checkout["modules"][name]),
-            ) {
-                PublishedChoice::Exact => exact.push(name),
-                PublishedChoice::Seed => seeds.push(name),
-                PublishedChoice::Skip => continue,
+                Some(&"judge".into()),
+            )?;
+            let mut want = json!({"version":"v","selected":{"a":["A"]},"exact":["A"],"seeds":[]});
+            if seed && compatible {
+                want["selected"]["a"] = json!(["A", "C"]);
+                want["seeds"] = json!(["C"]);
             }
-            let group = field(previous, "shard")?;
-            selected.entry(group).or_default().push(name);
-            assignments.insert(name.as_str(), group);
+            assert_eq!(got, want);
         }
-        check_selected(index, &assignments)?;
-        if let Some(head) = source {
-            let mut result = install_published(head.clone(), index, checkout, &selected, &seeds)?;
-            if let Some(runtime) = judge {
-                match restore_reports(&head, index, checkout, runtime) {
-                    Ok(reports) => result["reports"] = json!(reports),
-                    Err(e) => {
-                        eprintln!("Module report restore failed: {e}");
-                        result["report_error"] = json!(e.to_string());
-                    }
-                }
-                verify_checkout(&head)?;
-            }
-            return Ok(result);
-        }
-        Ok(
-            json!({"version":index["version"],"selected":selected,"exact":exact,"seeds":seeds}),
-        )
+        assert!(io.calls.is_empty());
+        checkout["modules"]["C"]["plugin_input"] = json!(true);
+        assert_eq!(
+            select_checkout(&index, &checkout, None, true, true, None)?["seeds"],
+            json!([])
+        );
+        checkout["targets"]["C"]["key"] = json!("a".repeat(64));
+        index["targets"]["C"]["key"] = Value::Null;
+        assert_eq!(
+            select_checkout(&index, &checkout, None, true, true, None)?["exact"],
+            json!(["A", "C"])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_checkout_coverage_before_install() {
+        let (mut index, checkout) = checkout_fixture();
+        let mut io = ArchiveProbe::default();
+        index["shards"]["a"]["members"] = json!(["A"]);
+        let run = |io: &mut ArchiveProbe, i: &Value| {
+            recover_checkout(
+                io,
+                i,
+                &checkout,
+                Some("source".into()),
+                true,
+                true,
+                Some(&"judge".into()),
+            )
+        };
+        assert_eq!(
+            run(&mut io, &index).unwrap_err().to_string(),
+            "missing published compiler member"
+        );
+        assert!(io.calls.is_empty());
+        index["shards"]["a"]["members"] = json!(["A", "C"]);
+        io.fail = Some("install");
+        assert_eq!(run(&mut io, &index).unwrap_err().to_string(), "install");
+        assert_eq!(io.calls, ["install"]);
+    }
+
+    #[test]
+    fn worker_archive_checkout_report_success_and_recheck() -> Result<()> {
+        let (index, checkout) = checkout_fixture();
+        let mut io = ArchiveProbe::default();
+        let run = |io: &mut ArchiveProbe, judge: Option<&OsString>| {
+            recover_checkout(
+                io,
+                &index,
+                &checkout,
+                Some("source".into()),
+                true,
+                true,
+                judge,
+            )
+        };
+        assert_eq!(run(&mut io, None)?, json!({"installed":true}));
+        assert_eq!(io.calls, ["install"]);
+        io.calls.clear();
+        assert_eq!(
+            run(&mut io, Some(&"judge".into()))?,
+            json!({"installed":true,"reports":["A","B"]})
+        );
+        assert_eq!(io.calls, ["install", "reports", "checkout"]);
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_checkout_report_failure_and_recheck() -> Result<()> {
+        let (index, checkout) = checkout_fixture();
+        let mut io = ArchiveProbe {
+            fail: Some("reports"),
+            ..Default::default()
+        };
+        let run = |io: &mut ArchiveProbe| {
+            recover_checkout(
+                io,
+                &index,
+                &checkout,
+                Some("source".into()),
+                true,
+                true,
+                Some(&"judge".into()),
+            )
+        };
+        assert_eq!(
+            run(&mut io)?,
+            json!({"installed":true,"report_error":"reports"})
+        );
+        assert_eq!(io.calls, ["install", "reports", "warn", "checkout"]);
+        io.calls.clear();
+        io.result = Some(Value::Null);
+        io.fail = Some("checkout");
+        assert_eq!(run(&mut io).unwrap_err().to_string(), "checkout");
+        assert_eq!(io.calls, ["install", "reports", "warn", "checkout"]);
+        Ok(())
     }
 
     pub fn select_published(args: &[OsString], install: bool) -> ExitCode {
