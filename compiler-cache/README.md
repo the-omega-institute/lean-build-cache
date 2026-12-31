@@ -31,6 +31,11 @@ workspace inputs. Use the same pinned Lean toolchain and native build platform
 for both commands. To see output paths, run `lake --no-build -J query` with the
 same package-qualified targets after recovery.
 
+For a workspace that builds with `lake --file CONFIG`, pass `--file CONFIG`
+immediately after `compiler-artifact-facets` in both calls. The path is relative
+to the calling workspace unless it is absolute. Every Lake step uses that
+configuration, including staging, import and the no-build check.
+
 The staging directory is an input from a trusted producer. Its digest list
 checks file integrity within the directory. Authenticate a transferred bundle
 through the caller's existing publication channel before invoking the reader.
