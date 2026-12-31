@@ -189,7 +189,7 @@ fn chrono<S: Cache>(
     S::decode(bytes.as_slice())
 }
 
-#[cfg(not(verus_keep_ghost))]
+#[cfg(test)]
 type Member = Row<Value>;
 const LAYOUT: &str = "unsupported compiler module layout";
 const OLEANS: &str = "missing Lake olean outputs";
@@ -650,7 +650,526 @@ fn ordinary_paths<S: Lake>(name: &str, row: &Row<S::Json>, stage: &S) -> Checked
     }
     Ok(())
 }
+use crate::{Catalog, Shard};
+type Table<V> = std::collections::BTreeMap<String, Row<V>>;
+type Names<'a> = std::collections::BTreeSet<&'a str>;
+
+const MANIFEST: &str = "shard-members.json";
+const NO_TARGET: &str = "module missing from compiler index";
+const NO_SHARD: &str = "shard missing from compiler index";
+const IDENTITY: &str = "invalid compiler shard identity";
+const MEMBERS: &str = "physical shard members differ from compiler index";
+const NO_GROUP: &str = "missing compiler assembly group";
+const ASSEMBLY: &str = "physical compiler assembly differs from index";
+const ABSENT: &str = "module absent from shard";
+const UNSAFE: &str = "duplicate, missing or unsafe compiler archive member";
+const CONTENTS: &str = "archive contents differ from indexed compiler paths";
+const CONFLICT: &str = "local compiler products conflict with the publication";
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Directory:Lake {
+    spec fn manifest(&self,path:Seq<char>)->Checked<Self,Table<Self::Json>>;
+    spec fn entry<T>(m:&std::collections::BTreeMap<String,T>,key:Seq<char>)->Option<&T>;
+    spec fn ordered(m:&Table<Self::Json>)->Seq<&Row<Self::Json>>;
+    spec fn owners(m:&Table<Self::Json>)->Set<Seq<char>>;
+    spec fn assembly(group:Seq<char>,origins:&Self::Json)->Self::Json;
+    spec fn paths(set:&Names)->Set<Seq<char>>;
+    spec fn number(v:&Self::Json)->Option<u64>;
+    spec fn physical(&self,key:Seq<char>)->bool;
+    fn read_manifest(&self,path:&str)->(r:Checked<Self,Table<Self::Json>>) ensures r==self.manifest(path@);
+    fn lookup<'a,T>(m:&'a std::collections::BTreeMap<String,T>,key:&str)->(r:Option<&'a T>) ensures r==Self::entry(m,key@);
+    fn rows(m:&Table<Self::Json>)->(r:Vec<&Row<Self::Json>>) ensures r@==Self::ordered(m);
+    fn names(m:&Table<Self::Json>)->(r:Names<'_>) ensures Self::paths(&r)==Self::owners(m);
+    fn empty_names<'a>()->(r:Names<'a>) ensures Self::paths(&r)==Set::empty();
+    fn take(names:&mut Names,key:&str)->(ok:bool) ensures
+        ok==Self::paths(old(names)).contains(key@), Self::paths(final(names))==Self::paths(old(names)).remove(key@);
+    fn insert<'a>(names:&mut Names<'a>,key:&'a str)->(ok:bool) ensures
+        ok== !Self::paths(old(names)).contains(key@),Self::paths(final(names))==Self::paths(old(names)).insert(key@);
+    fn count(names:&Names)->(n:usize) ensures n==Self::paths(names).len();
+    fn assembled(group:&str,origins:&Self::Json)->(r:Self::Json) ensures r==Self::assembly(group@,origins);
+    fn equal(a:&Self::Json,b:&Self::Json)->(r:bool) ensures r==(*a==*b);
+    fn unsigned(v:&Self::Json)->(r:Option<u64>) ensures r==Self::number(v);
+    fn staged(&self,p:&str)->(r:bool) ensures r==self.physical(p@);
+}
+}
 #[cfg(not(verus_keep_ghost))]
+trait Directory: Lake {
+    fn read_manifest(&self, path: &str) -> Checked<Self, Table<Self::Json>>;
+    fn lookup<'a, T>(m: &'a BTreeMap<String, T>, key: &str) -> Option<&'a T>;
+    fn rows(m: &Table<Self::Json>) -> Vec<&Row<Self::Json>>;
+    fn names(m: &Table<Self::Json>) -> Names<'_>;
+    fn empty_names<'a>() -> Names<'a>;
+    fn take(names: &mut Names, key: &str) -> bool;
+    fn insert<'a>(names: &mut Names<'a>, key: &'a str) -> bool;
+    fn count(names: &Names) -> usize;
+    fn assembled(group: &str, origins: &Self::Json) -> Self::Json;
+    fn equal(a: &Self::Json, b: &Self::Json) -> bool;
+    fn unsigned(v: &Self::Json) -> Option<u64>;
+    fn staged(&self, p: &str) -> bool;
+}
+#[cfg(not(verus_keep_ghost))]
+impl Directory for std::path::PathBuf {
+    // verus-boundary 0f519478d3aa747c319e4dd0f2e18f4524d0e18ff845d50a2649c7610a7b3e7e Open the staged member manifest through the original typed reader.
+    fn read_manifest(&self, path: &str) -> Result<Table<Value>> {
+        read(&self.join(path))
+    }
+    // verus-boundary e79f5d49c7bb2ff3baebb4cd7e5edd353735234e0fa8a4f37f72b5521a26a105 Borrow a case-sensitive native tree entry.
+    fn lookup<'a, T>(m: &'a BTreeMap<String, T>, key: &str) -> Option<&'a T> {
+        m.get(key)
+    }
+    // verus-boundary eec5d7538222f1ff2a4b153a9ee923b5b6a28c44a69a45c92991b9e61fc0eb9b Enumerate borrowed rows in the map's native key order.
+    fn rows(m: &Table<Value>) -> Vec<&Row<Value>> {
+        m.values().collect()
+    }
+    // verus-boundary 18c8601b87ab1cae00877c9c0ee9e846d51dec3958a85a39f57f3148b1c4b960 Collect borrowed manifest keys without cloning their text.
+    fn names(m: &Table<Value>) -> Names<'_> {
+        m.keys().map(String::as_str).collect()
+    }
+    // verus-boundary 5cbba2db69a37bdcb906b3ba0ca59bf9b2fa96bc60ac7d168875a9fc92d57386 Allocate an empty set of borrowed path names.
+    fn empty_names<'a>() -> Names<'a> {
+        BTreeSet::new()
+    }
+    // verus-boundary 25ee39487d5b6eeb5a4b601cc43256aac91b50826b90676c68bb5ab35066a2c8 Remove an exact name and return the native membership result.
+    fn take(names: &mut Names, key: &str) -> bool {
+        names.remove(key)
+    }
+    // verus-boundary eed5cb15cd027bba4da9b049e7bf06622c1bdbf13f374f03a87de66b406ebffa Return the native insertion result for a borrowed name.
+    fn insert<'a>(names: &mut Names<'a>, key: &'a str) -> bool {
+        names.insert(key)
+    }
+    // verus-boundary 5dfaa2f94a686f1442b1bce05779ceb200ddc8423b26e5b3784e923da333d681 Read the number of unique names from the native set.
+    fn count(names: &Names) -> usize {
+        names.len()
+    }
+    // verus-boundary ebf78d78f096753137be53627af40b469506107cd11647b5149710d1231ddf19 Encode the assembly object from its group and original JSON origins.
+    fn assembled(group: &str, origins: &Value) -> Value {
+        json!({"group":group,"origins":origins})
+    }
+    // verus-boundary 4a32288551577d255f74e647357c39ab6a0e4a32df5b44c2846da4e8d9d84178 Compare decoded JSON values with their original structural equality.
+    fn equal(a: &Value, b: &Value) -> bool {
+        a == b
+    }
+    // verus-boundary 15946c6ea858017382cfd675c89f5569219582120eadf74a36d01e33a69f9c82 Extract an unsigned JSON integer without numeric coercion.
+    fn unsigned(v: &Value) -> Option<u64> {
+        v.as_u64()
+    }
+    // verus-boundary ce87e9969fba448ee00ec9e65949f5cc6baa9bfd826e58c13fb5e1bf20a7f0b8 Independently observe the physical archive path during the full inventory pass.
+    fn staged(&self, p: &str) -> bool {
+        self.join(p).is_file()
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn descriptor<S:Directory>(index:&Catalog<S::Json>,name:Seq<char>)->Checked<S,&Shard<S::Json>>{
+    match S::entry(&index.targets,name){
+        None=>Err(S::problem(NO_TARGET@)),
+        Some(t)=>match S::entry(&index.shards,t.shard@){
+            None=>Err(S::problem(NO_SHARD@)),
+            Some(s)=>if index.publication.kind@=="compiler"@ && s.artifact_kind@=="compiler"@
+                    && crate::digest_bytes(vstd::utf8::encode_utf8(s.sha256@)){Ok(s)}
+                else{Err(S::problem(IDENTITY@))},
+        },
+    }
+}
+spec fn provenance<S:Directory>(shard:&Shard<S::Json>,rows:Seq<&Row<S::Json>>)->Checked<S,()>{
+    match shard.origins{
+        None=>Ok(()),
+        Some(origins)=>match shard.group{
+            None=>Err(S::problem(NO_GROUP@)),
+            Some(g)=>if rows.len()>0 && rows[0].compiler_assembly==Some(S::assembly(g@,&origins)){Ok(())}
+                else{Err(S::problem(ASSEMBLY@))},
+        },
+    }
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==descriptor::<S>(index,name@)))]
+fn select<'a, S: Directory>(
+    index: &'a Catalog<S::Json>,
+    name: &str,
+) -> Checked<S, &'a Shard<S::Json>> {
+    let Some(t) = S::lookup(&index.targets, name) else {
+        return Err(S::err(NO_TARGET));
+    };
+    let Some(shard) = S::lookup(&index.shards, t.shard.as_str()) else {
+        return Err(S::err(NO_SHARD));
+    };
+    if index.publication.kind.as_str() != "compiler"
+        || shard.artifact_kind.as_str() != "compiler"
+        || !crate::digest(shard.sha256.as_str())
+    {
+        return Err(S::err(IDENTITY));
+    }
+    Ok(shard)
+}
+// Consume one physical key per entry. Duplicate index names cannot satisfy a second lookup.
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==exact(S::owners(table),xs@)))]
+fn members_match<S: Directory>(table: &Table<S::Json>, xs: &[String]) -> bool {
+    let mut names = S::names(table);
+    if S::count(&names) != xs.len() {
+        return false;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {assert(xs@.skip(0)==xs@);}
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=xs.len(),exact(S::owners(table),xs@)==consumed(S::paths(&names),xs@.skip(i as int)),
+        decreases xs.len()-i,
+    ))]
+    while i < xs.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let remaining=xs@.skip(i as int);
+            assert(remaining[0]==xs@[i as int]);
+            assert(remaining.drop_first()==xs@.skip(i as int+1));
+        }
+        if !S::take(&mut names, xs[i].as_str()) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==provenance::<S>(shard,rows@)))]
+fn assembly<S: Directory>(shard: &Shard<S::Json>, rows: &[&Row<S::Json>]) -> Checked<S, ()> {
+    if let Some(origins) = &shard.origins {
+        let Some(group) = &shard.group else {
+            return Err(S::err(NO_GROUP));
+        };
+        let expected = S::assembled(group.as_str(), origins);
+        if rows.is_empty() {
+            return Err(S::err(ASSEMBLY));
+        }
+        let Some(actual) = &rows[0].compiler_assembly else {
+            return Err(S::err(ASSEMBLY));
+        };
+        if !S::equal(actual, &expected) {
+            return Err(S::err(ASSEMBLY));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn segment(s:Seq<u8>,i:int,j:int)->bool{
+    i<j && !(j==i+1 && s[i]==46) && !(j==i+2 && s[i]==46 && s[i+1]==46)
+}
+spec fn safe(s:Seq<u8>,i:int,j:int)->bool decreases s.len()-j{
+    if j>=s.len(){segment(s,i,j)}
+    else if s[j]==47{segment(s,i,j) && safe(s,j+1,j+1)}
+    else{safe(s,i,j+1)}
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>requires i<=j<=s.len(),ensures ok==segment(s@,i as int,j as int)))]
+fn component(s: &[u8], i: usize, j: usize) -> bool {
+    i < j && !(j - i == 1 && s[i] == b'.') && !(j - i == 2 && s[i] == b'.' && s[i + 1] == b'.')
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==safe(s@,0,0)))]
+fn relative_path(s: &[u8]) -> bool {
+    let mut start = 0;
+    let mut j = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant start<=j<=s.len(),safe(s@,0,0)==safe(s@,start as int,j as int),
+        decreases s.len()-j,
+    ))]
+    while j < s.len() {
+        if s[j] == b'/' {
+            if !component(s, start, j) {
+                return false;
+            }
+            start = j + 1;
+        }
+        j += 1;
+    }
+    component(s, start, j)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type Paths=Set<Seq<char>>;
+spec fn checked_files<S:Directory>(s:&S,seen:Paths,files:Seq<String>)->Option<Paths>
+    decreases files.len(){
+    if files.len()==0{Some(seen)}else{
+        let p=files[0]@;
+        if safe(vstd::utf8::encode_utf8(p),0,0) && !seen.contains(p) && s.physical(p){
+            checked_files(s,seen.insert(p),files.drop_first())
+        }else{None}
+    }
+}
+spec fn checked_rows<S:Directory>(s:&S,seen:Paths,rows:Seq<&Row<S::Json>>)->Option<Paths>
+    decreases rows.len(){
+    if rows.len()==0{Some(seen)}
+    else{match checked_files(s,seen,rows[0].paths@){
+        Some(paths)=>checked_rows(s,paths,rows.drop_first()),
+        None=>None,
+    }}
+}
+spec fn complete<S:Directory>(s:&S,rows:Seq<&Row<S::Json>>,reply:&S::Json)->Checked<S,()>{
+    match checked_rows(s,Set::empty().insert(MANIFEST@),rows){
+        None=>Err(S::problem(UNSAFE@)),
+        Some(names)=>match S::number(S::value(reply,"members"@)){
+            Some(n) if n==names.len()=>Ok(()),
+            _=>Err(S::problem(CONTENTS@)),
+        }
+    }
+}
+spec fn selected<'a,S:Directory>(stage:&S,table:&'a Table<S::Json>,shard:&Shard<S::Json>,reply:&S::Json,name:&str)->Checked<S,&'a Row<S::Json>>{
+    let rows=S::ordered(table);
+    if !exact(S::owners(table),shard.members@){Err(S::problem(MEMBERS@))}
+    else{match provenance::<S>(shard,rows){
+        Err(e)=>Err(e),
+        Ok(())=>match S::entry(table,name@){
+            None=>Err(S::problem(ABSENT@)),
+            Some(m)=>match ordinary_result(name,m,stage){
+                Err(e)=>Err(e),
+                Ok(())=>match complete(stage,rows,reply){
+                    Err(e)=>Err(e), Ok(())=>Ok(m),
+                }
+            }
+        },
+    }}
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures
+    (if ok{Some(S::paths(final(names)))}else{None})==checked_files(stage,S::paths(old(names)),xs@)))]
+fn check_files<'a, S: Directory>(stage: &S, names: &mut Names<'a>, xs: &'a [String]) -> bool {
+    #[cfg(verus_keep_ghost)]
+    proof! {assert(xs@.skip(0)==xs@);}
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=xs.len(),
+            checked_files(stage,S::paths(old(names)),xs@)==checked_files(stage,S::paths(names),xs@.skip(i as int)),
+        decreases xs.len()-i,
+    ))]
+    while i < xs.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let remaining=xs@.skip(i as int);
+            assert(remaining[0]==xs@[i as int]);
+            assert(remaining.drop_first()==xs@.skip(i as int+1));
+        }
+        let p = xs[i].as_str();
+        if !relative_path(p.as_bytes()) || !S::insert(names, p) || !stage.staged(p) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==complete(stage,rows@,reply)))]
+fn inventory<S: Directory>(stage: &S, rows: &[&Row<S::Json>], reply: &S::Json) -> Checked<S, ()> {
+    let mut names = S::empty_names();
+    S::insert(&mut names, MANIFEST);
+    #[cfg(verus_keep_ghost)]
+    proof! {assert(rows@.skip(0)==rows@);}
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=rows.len(),
+            checked_rows(stage,Set::empty().insert(MANIFEST@),rows@)==checked_rows(stage,S::paths(&names),rows@.skip(i as int)),
+        decreases rows.len()-i,
+    ))]
+    while i < rows.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let remaining=rows@.skip(i as int);
+            assert(remaining[0]==rows@[i as int]);
+            assert(remaining.drop_first()==rows@.skip(i as int+1));
+        }
+        if !check_files(stage, &mut names, rows[i].paths.as_slice()) {
+            return Err(S::err(UNSAFE));
+        }
+        i += 1;
+    }
+    let Some(n) = S::unsigned(S::at(reply, "members")) else {
+        return Err(S::err(CONTENTS));
+    };
+    if n != S::count(&names) as u64 {
+        return Err(S::err(CONTENTS));
+    }
+    Ok(())
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==selected(stage,table,shard,reply,name)))]
+fn validate<'a, S: Directory>(
+    stage: &S,
+    table: &'a Table<S::Json>,
+    shard: &Shard<S::Json>,
+    reply: &S::Json,
+    name: &str,
+) -> Checked<S, &'a Row<S::Json>> {
+    if !members_match::<S>(table, shard.members.as_slice()) {
+        return Err(S::err(MEMBERS));
+    }
+    let rows = S::rows(table);
+    assembly::<S>(shard, rows.as_slice())?;
+    let Some(member) = S::lookup(table, name) else {
+        return Err(S::err(ABSENT));
+    };
+    ordinary_paths(name, member, stage)?;
+    inventory(stage, rows.as_slice(), reply)?;
+    Ok(member)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Installer:Cache{
+    type Stage:Directory<Json=Self::Json,Error=Self::Fault>;
+    spec fn stage(path:&Self::Path)->Self::Stage;
+    spec fn literal(word:&str)->&Self::Arg;
+    spec fn os(p:&Self::Path)->&Self::Arg;
+    spec fn archive(n:u64,hash:Seq<char>,file:Seq<char>,limit:u64)->Self::Json;
+    spec fn group(name:Seq<char>,paths:Seq<String>)->Self::Json;
+    spec fn restored(name:Seq<char>)->Self::Json;
+    fn directory(p:&Self::Path)->(d:Self::Stage) ensures d==Self::stage(p);
+    fn word(s:&str)->(r:&Self::Arg) ensures r==Self::literal(s);
+    fn arg(p:&Self::Path)->(r:&Self::Arg) ensures r==Self::os(p);
+    fn unpack_request(n:u64,hash:&str,file:&str,limit:u64)->(r:Self::Json) ensures r==Self::archive(n,hash@,file@,limit);
+    fn install_request(name:&str,paths:&[String])->(r:Self::Json) ensures r==Self::group(name@,paths@);
+    fn singleton(name:&str)->(r:Self::Json) ensures r==Self::restored(name@);
+}
+spec fn unpacked<S:Installer>(io:S,exe:&S::Path,archive:&S::Path,stage:&S::Path,shard:&Shard<S::Json>)->(S,Answer<S,S::Json>){
+    let args=seq![S::literal("unpack-files"),S::literal("--archive"),S::os(archive),S::literal("--output"),S::os(stage)];
+    exchange(io,*exe,args,S::archive(shard.bytes,shard.sha256@,MANIFEST@,134217728))
+}
+spec fn installed<S:Installer>(io:S,exe:&S::Path,stage:&S::Path,dest:&S::Path,name:&str,paths:Seq<String>)->(S,Answer<S,()>){
+    let args=seq![S::literal("install-groups"),S::literal("--stage"),S::os(stage),S::literal("--host-root"),S::os(dest)];
+    let (end,reply)=exchange(io,*exe,args,S::group(name@,paths));
+    (end,match reply{
+        Err(e)=>Err(e),
+        Ok(v)=>if *S::Stage::value(&v,"restored"@)==S::restored(name@){Ok(())}else{Err(S::error(CONFLICT@))},
+    })
+}
+spec fn installation<S:Installer>(io:S,index:&Catalog<S::Json>,name:&str,archive:&S::Path,stage:&S::Path,dest:&S::Path,exe:&S::Path)->(S,Answer<S,()>){
+    match descriptor::<S::Stage>(index,name@){
+        Err(e)=>(io,Err(e)),
+        Ok(shard)=>{
+            let (next,reply)=unpacked(io,exe,archive,stage,shard);
+            let dir=S::stage(stage);
+            match reply{
+                Err(e)=>(next,Err(e)),
+                Ok(v)=>match dir.manifest(MANIFEST@){
+                    Err(e)=>(next,Err(e)),
+                    Ok(table)=>match selected(&dir,&table,shard,&v,name){
+                        Err(e)=>(next,Err(e)),
+                        Ok(member)=>installed(next,exe,stage,dest,name,member.paths@),
+                    },
+                }
+            }
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Installer: Cache {
+    type Stage: Directory<Json = Self::Json, Error = Self::Fault>;
+    fn directory(p: &Self::Path) -> Self::Stage;
+    fn word(s: &str) -> &Self::Arg;
+    fn arg(p: &Self::Path) -> &Self::Arg;
+    fn unpack_request(n: u64, hash: &str, file: &str, limit: u64) -> Self::Json;
+    fn install_request(name: &str, paths: &[String]) -> Self::Json;
+    fn singleton(name: &str) -> Self::Json;
+}
+#[cfg(not(verus_keep_ghost))]
+impl Installer for Native {
+    type Stage = std::path::PathBuf;
+    // verus-boundary 3ff92e652bac78284a3f5c304a1170d4b74b98845bb3335228477ac4b53f5f26 Retain the original native directory bytes for staged filesystem reads.
+    fn directory(p: &Path) -> Self::Stage {
+        p.to_owned()
+    }
+    // verus-boundary 7071c297a858e614d0d689fa13fb7e29acedf0b1facf8edfd800630f57d06cda Expose a literal flag or command in native argument encoding.
+    fn word(s: &str) -> &Self::Arg {
+        s.as_ref()
+    }
+    // verus-boundary 0fc6d6b8178f9749e872d63a69b3e8553e20007287b077e60f9fd98398c9df98 Borrow native path bytes without Unicode conversion.
+    fn arg(p: &Path) -> &Self::Arg {
+        p.as_os_str()
+    }
+    // verus-boundary 02ad8d30347e38f20cb0ea92019a05c8f4164332064a5011aaf58240a8fb207a Serialize unpack fields using the original Chrono JSON schema.
+    fn unpack_request(n: u64, hash: &str, file: &str, limit: u64) -> Value {
+        json!({"bytes":n,"sha256":hash,"manifest_path":file,"manifest_max_bytes":limit})
+    }
+    // verus-boundary 32e0b7dbdd98b2455b6d3da8ed61433f91f84594825258a8e705073a68655ee2 Encode the single selected group with its original ordered path array.
+    fn install_request(name: &str, paths: &[String]) -> Value {
+        json!({"groups":[{"id":name,"paths":paths}]})
+    }
+    // verus-boundary 71ed0df32a6438a14cb870466fe744f9171c01340f8f1b2022f3b4ab1cd1f1a0 Encode a one-name JSON array for comparison to a restoration reply.
+    fn singleton(name: &str) -> Value {
+        json!([name])
+    }
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures (*final(io),r)==unpacked(*old(io),exe,archive,stage,shard)))]
+fn unpack<S: Installer>(
+    io: &mut S,
+    exe: &S::Path,
+    archive: &S::Path,
+    stage: &S::Path,
+    shard: &Shard<S::Json>,
+) -> Answer<S, S::Json> {
+    chrono(
+        io,
+        exe,
+        &[
+            S::word("unpack-files"),
+            S::word("--archive"),
+            S::arg(archive),
+            S::word("--output"),
+            S::arg(stage),
+        ],
+        S::unpack_request(
+            shard.bytes,
+            shard.sha256.as_str(),
+            MANIFEST,
+            128 * 1024 * 1024,
+        ),
+    )
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures (*final(io),r)==installed(*old(io),exe,stage,dest,name,paths@)))]
+fn install_group<S: Installer>(
+    io: &mut S,
+    exe: &S::Path,
+    stage: &S::Path,
+    dest: &S::Path,
+    name: &str,
+    paths: &[String],
+) -> Answer<S, ()> {
+    let result = chrono(
+        io,
+        exe,
+        &[
+            S::word("install-groups"),
+            S::word("--stage"),
+            S::arg(stage),
+            S::word("--host-root"),
+            S::arg(dest),
+        ],
+        S::install_request(name, paths),
+    )?;
+    if !S::Stage::equal(S::Stage::at(&result, "restored"), &S::singleton(name)) {
+        return Err(S::fail(CONFLICT));
+    }
+    Ok(())
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures (*final(io),r)==installation(*old(io),index,name,archive,stage,dest,exe)))]
+fn install_with<S: Installer>(
+    io: &mut S,
+    index: &Catalog<S::Json>,
+    name: &str,
+    archive: &S::Path,
+    stage: &S::Path,
+    dest: &S::Path,
+    exe: &S::Path,
+) -> Answer<S, ()> {
+    let shard = select::<S::Stage>(index, name)?;
+    let reply = unpack(io, exe, archive, stage, shard)?;
+    let dir = S::directory(stage);
+    let table = dir.read_manifest(MANIFEST)?;
+    let member = validate(&dir, &table, shard, &reply, name)?;
+    install_group(io, exe, stage, dest, name, member.paths.as_slice())
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 68f0401b7896850b8a6e6ac0930f0f4036f25184f890aeb5d42db49ca8bf806a Connect the native path API and admitted index to the verified installation sequence.
 pub(crate) fn install(
     index: &Index,
     name: &str,
@@ -659,82 +1178,15 @@ pub(crate) fn install(
     destination: &Path,
     executable: &Path,
 ) -> Result<()> {
-    let target = index
-        .targets
-        .get(name)
-        .ok_or("module missing from compiler index")?;
-    let shard = index
-        .shards
-        .get(&target.shard)
-        .ok_or("shard missing from compiler index")?;
-    if index.publication.kind != "compiler"
-        || shard.artifact_kind != "compiler"
-        || !crate::digest(&shard.sha256)
-    {
-        return Err("invalid compiler shard identity".into());
-    }
-    let unpacked = chrono(
+    install_with(
         &mut Native,
+        index,
+        name,
+        archive,
+        stage,
+        destination,
         executable,
-        &[
-            "unpack-files".as_ref(),
-            "--archive".as_ref(),
-            archive.as_os_str(),
-            "--output".as_ref(),
-            stage.as_os_str(),
-        ],
-        json!({
-            "bytes":shard.bytes, "sha256":shard.sha256, "manifest_path":"shard-members.json", "manifest_max_bytes":128*1024*1024
-        }),
-    )?;
-    let members: BTreeMap<String, Member> = read(&stage.join("shard-members.json"))?;
-    let indexed: BTreeSet<_> = shard.members.iter().collect();
-    if indexed.len() != shard.members.len() || indexed != members.keys().collect() {
-        return Err("physical shard members differ from compiler index".into());
-    }
-    if let Some(origins) = &shard.origins {
-        let expected = json!({"group":shard.group.as_ref().ok_or("missing compiler assembly group")?,"origins":origins});
-        if members
-            .first_key_value()
-            .and_then(|(_, member)| member.compiler_assembly.as_ref())
-            != Some(&expected)
-        {
-            return Err("physical compiler assembly differs from index".into());
-        }
-    }
-    let member = members.get(name).ok_or("module absent from shard")?;
-    ordinary_paths(name, member, &stage)?;
-    let mut paths = BTreeSet::from(["shard-members.json"]);
-    for row in members.values() {
-        for name in &row.paths {
-            let path = Path::new(name);
-            if name.split('/').any(|part| matches!(part, "" | "." | ".."))
-                || !paths.insert(name)
-                || !stage.join(path).is_file()
-            {
-                return Err("duplicate, missing or unsafe compiler archive member".into());
-            }
-        }
-    }
-    if unpacked["members"].as_u64() != Some(paths.len() as u64) {
-        return Err("archive contents differ from indexed compiler paths".into());
-    }
-    let result = chrono(
-        &mut Native,
-        executable,
-        &[
-            "install-groups".as_ref(),
-            "--stage".as_ref(),
-            stage.as_os_str(),
-            "--host-root".as_ref(),
-            destination.as_os_str(),
-        ],
-        json!({"groups":[{"id":name,"paths":member.paths}]}),
-    )?;
-    if result["restored"] != json!([name]) {
-        return Err("local compiler products conflict with the publication".into());
-    }
-    Ok(())
+    )
 }
 #[cfg(test)]
 fn install_fixtures() -> &'static str {
@@ -1188,5 +1640,323 @@ mod tests {
                 && !member.report
                 && member.compiler_assembly.is_none()
         );
+    }
+
+    impl Installer for Calls {
+        type Stage = PathBuf;
+        fn directory(p: &Path) -> Self::Stage {
+            Native::directory(p)
+        }
+        fn word(s: &str) -> &OsStr {
+            Native::word(s)
+        }
+        fn arg(p: &Path) -> &OsStr {
+            Native::arg(p)
+        }
+        fn unpack_request(n: u64, hash: &str, file: &str, limit: u64) -> Value {
+            Native::unpack_request(n, hash, file, limit)
+        }
+        fn install_request(name: &str, paths: &[String]) -> Value {
+            Native::install_request(name, paths)
+        }
+        fn singleton(name: &str) -> Value {
+            Native::singleton(name)
+        }
+    }
+    struct Archive {
+        stage: Stage,
+        table: Value,
+        index: Value,
+        unpacked: Value,
+        installed: Value,
+    }
+    impl Archive {
+        fn new() -> Self {
+            let (stage, member, _) = Stage::fixture(false, 0);
+            stage.put("other/file", b"rest");
+            Self {
+                stage,
+                table: json!({
+                    "0":{"build":"other","paths":["other/file"],"compiler_assembly":{"group":"g","origins":["p","q"]}},
+                    "Z":{"build":".","paths":[]},
+                    "9.M_2":member
+                }),
+                index: json!({"schema":"lean-module-shards-v1","kind":"compiler","version":"v1","source":"S","mathlib":"M",
+                    "targets":{"9.M_2":{"key":"k","shard":"part"}},
+                    "shards":{"part":{"members":["Z","9.M_2","0"],"artifact_kind":"compiler","sha256":"ab".repeat(32),"bytes":17,"origins":["p","q"],"group":"g"}}
+                }),
+                unpacked: json!({"members":9}),
+                installed: json!({"restored":["9.M_2"]}),
+            }
+        }
+        fn calls(&self) -> Calls {
+            let mut calls = Calls::default();
+            calls
+                .replies
+                .push_back((true, serde_json::to_vec(&self.unpacked).unwrap()));
+            calls
+                .replies
+                .push_back((true, serde_json::to_vec(&self.installed).unwrap()));
+            calls
+        }
+        fn run(&self, io: &mut Calls) -> Result<()> {
+            use std::os::unix::ffi::OsStrExt;
+            install_with(
+                io,
+                &serde_json::from_value(self.index.clone())?,
+                MOD,
+                Path::new(OsStr::from_bytes(b"archive\xff")),
+                &self.stage.0,
+                Path::new(OsStr::from_bytes(b"dest\xfe")),
+                Path::new("chrono"),
+            )
+        }
+        fn check(&self, error: Option<&str>, n: usize) -> Calls {
+            self.stage.put("shard-members.json", self.table.to_string());
+            let mut io = self.calls();
+            let got = self.run(&mut io).err().map(|e| e.to_string());
+            assert_eq!(got.as_deref(), error);
+            assert_eq!(io.argv.len(), n);
+            assert_eq!(io.requests.len(), n);
+            assert_eq!(io.waits, n);
+            io
+        }
+    }
+    #[test]
+    fn install_checks_target_then_descriptor_then_compiler_identity_before_spawn() {
+        let mut a = Archive::new();
+        a.index["kind"] = json!("report");
+        a.index["targets"][MOD]["shard"] = json!("no");
+        a.check(Some("shard missing from compiler index"), 0);
+        a.index["targets"] = json!({});
+        a.check(Some("module missing from compiler index"), 0);
+        for (k, v) in [
+            ("kind", json!("report")),
+            ("artifact_kind", json!("report")),
+            ("sha256", json!("AB".repeat(32))),
+            ("sha256", json!("abc")),
+        ] {
+            let mut b = Archive::new();
+            if k == "kind" {
+                b.index[k] = v;
+            } else {
+                b.index["shards"]["part"][k] = v;
+            }
+            b.check(Some("invalid compiler shard identity"), 0);
+        }
+    }
+    #[test]
+    fn install_unpacks_before_reading_the_staged_manifest_and_preserves_each_error() {
+        let a = Archive::new();
+        let mut io = a.calls();
+        io.fail = Some("spawn");
+        assert_eq!(a.run(&mut io).unwrap_err().to_string(), "spawn");
+        let mut io = a.calls();
+        io.replies[0] = (false, b"wrong".to_vec());
+        assert_eq!(a.run(&mut io).unwrap_err().to_string(), "status");
+        assert_eq!(io.waits, 1);
+        let mut io = a.calls();
+        assert_eq!(
+            a.run(&mut io)
+                .unwrap_err()
+                .downcast::<std::io::Error>()
+                .unwrap()
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert_eq!(io.waits, 1);
+        a.stage.put("shard-members.json", b"!");
+        let mut io = a.calls();
+        assert!(a.run(&mut io).unwrap_err().is::<serde_json::Error>());
+        assert_eq!(io.waits, 1);
+    }
+    #[test]
+    fn install_binds_native_unpack_parameters_and_submits_only_the_ordered_target_group() {
+        use std::os::unix::ffi::OsStringExt;
+        let a = Archive::new();
+        let calls = a.check(None, 2);
+        assert_eq!(
+            calls.argv,
+            [
+                (
+                    PathBuf::from("chrono"),
+                    vec![
+                        "unpack-files".into(),
+                        "--archive".into(),
+                        OsString::from_vec(b"archive\xff".to_vec()),
+                        "--output".into(),
+                        a.stage.0.clone().into_os_string()
+                    ]
+                ),
+                (
+                    PathBuf::from("chrono"),
+                    vec![
+                        "install-groups".into(),
+                        "--stage".into(),
+                        a.stage.0.clone().into_os_string(),
+                        "--host-root".into(),
+                        OsString::from_vec(b"dest\xfe".to_vec())
+                    ]
+                )
+            ]
+        );
+        assert_eq!(calls.requests,[
+        serde_json::to_vec(&json!({"bytes":17,"sha256":"ab".repeat(32),"manifest_path":"shard-members.json","manifest_max_bytes":134217728})).unwrap(),
+        serde_json::to_vec(&json!({"groups":[{"id":MOD,"paths":a.table[MOD]["paths"]}]})).unwrap()
+    ]);
+    }
+    #[test]
+    fn install_compares_distinct_members_before_group_and_target_checks() {
+        let mut a = Archive::new();
+        a.index["shards"]["part"]["group"] = Value::Null;
+        for names in [
+            json!(["Z", "9.M_2", "Z"]),
+            json!(["Z", "9.M_2"]),
+            json!(["Z", "9.M_2", "0", "Z"]),
+            json!(["Z", "9.M_2", "x"]),
+        ] {
+            a.index["shards"]["part"]["members"] = names;
+            a.check(Some("physical shard members differ from compiler index"), 1);
+        }
+        a.table.as_object_mut().unwrap().remove(MOD);
+        a.index["shards"]["part"]["members"] = json!(["Z", "0"]);
+        a.check(Some("missing compiler assembly group"), 1);
+        a.index["shards"]["part"]["group"] = json!("g");
+        a.check(Some("module absent from shard"), 1);
+    }
+    #[test]
+    fn install_checks_assembly_on_the_first_sorted_manifest_key_only_when_origins_exist() {
+        let mut a = Archive::new();
+        a.table["Z"]["compiler_assembly"] = json!({"group":"bad"});
+        a.table[MOD]["compiler_assembly"] = json!({"other":true});
+        a.check(None, 2);
+        let valid = a.table["0"]["compiler_assembly"].clone();
+        a.table["Z"]["compiler_assembly"] = valid.clone();
+        a.table[MOD]["compiler_assembly"] = valid;
+        for wrong in [
+            Value::Null,
+            json!({"group":"g","origins":["q","p"]}),
+            json!({"group":"h","origins":["p","q"]}),
+            json!({"group":"g","origins":["p","q"],"extra":true}),
+        ] {
+            a.table["0"]["compiler_assembly"] = wrong;
+            a.check(Some("physical compiler assembly differs from index"), 1);
+        }
+        a.index["shards"]["part"]["group"] = Value::Null;
+        a.index["shards"]["part"]["origins"] = Value::Null;
+        a.check(None, 2);
+    }
+    #[test]
+    fn install_rejects_empty_assembly_before_target_and_accepts_no_empty_group_substitution() {
+        let mut a = Archive::new();
+        a.index["shards"]["part"]["members"] = json!([]);
+        a.table = json!({});
+        a.check(Some("physical compiler assembly differs from index"), 1);
+        a.index["shards"]["part"]["origins"] = Value::Null;
+        a.check(Some("module absent from shard"), 1);
+    }
+    #[test]
+    fn install_requires_the_target_lake_trace_before_the_full_inventory_and_member_count() {
+        let mut a = Archive::new();
+        a.unpacked = Value::Null;
+        a.table["Z"]["paths"] = json!(["../bad"]);
+        a.table[MOD]["report"] = json!(true);
+        a.check(Some("unsupported compiler module layout"), 1);
+        a.table[MOD]["report"] = json!(false);
+        a.stage.put("ir/9/M_2.c.hash", "bad");
+        a.check(Some("compiler product differs from its Lake trace"), 1);
+        a.stage.put("ir/9/M_2.c.hash", HASH);
+        a.check(
+            Some("duplicate, missing or unsafe compiler archive member"),
+            1,
+        );
+    }
+    #[test]
+    fn install_path_segments_reject_only_empty_dot_and_parent_components() {
+        for name in [
+            "", "/", "/a", "a/", "a//b", ".", "..", "./b", "a/..", "a/./b", "a/../b",
+        ] {
+            assert!(!relative_path(name.as_bytes()), "{name}");
+        }
+        for name in [
+            ".lean",
+            "...",
+            "a/..lean",
+            "a/.hidden",
+            "a/b/0",
+            "a/λ",
+            "a\\b",
+            " x ",
+        ] {
+            assert!(relative_path(name.as_bytes()), "{name}");
+        }
+    }
+    #[test]
+    fn install_rejects_duplicates_unsafe_and_missing_paths_for_other_members_too() {
+        let mut a = Archive::new();
+        for paths in [
+            json!(["shard-members.json"]),
+            json!(["other/file"]),
+            json!([TRACE]),
+            json!(["other/./file"]),
+            json!(["other//file"]),
+            json!(["other/../other/file"]),
+            json!(["missing"]),
+            json!(["other"]),
+        ] {
+            a.table["Z"]["paths"] = paths;
+            a.check(
+                Some("duplicate, missing or unsafe compiler archive member"),
+                1,
+            );
+        }
+        a.stage.put("Z/file", b"");
+        a.table["Z"]["paths"] = json!(["Z/file", "Z/file"]);
+        a.check(
+            Some("duplicate, missing or unsafe compiler archive member"),
+            1,
+        );
+    }
+    #[test]
+    fn install_counts_every_staged_path_and_the_manifest_once_as_an_unsigned_integer() {
+        let mut a = Archive::new();
+        for n in [
+            json!(8),
+            json!(10),
+            json!("9"),
+            json!(9.0),
+            json!(-1),
+            Value::Null,
+        ] {
+            a.unpacked = json!({"members":n});
+            a.check(
+                Some("archive contents differ from indexed compiler paths"),
+                1,
+            );
+        }
+        a.unpacked = json!({"members":9,"other":[]});
+        a.check(None, 2);
+    }
+    #[test]
+    fn install_accepts_only_one_exact_restored_name_and_keeps_transport_failures() {
+        let mut a = Archive::new();
+        for restored in [
+            json!([]),
+            json!(["9.M_2", "Z"]),
+            json!(["9.M_2", "9.M_2"]),
+            json!("9.M_2"),
+            json!(["9.m_2"]),
+            Value::Null,
+        ] {
+            a.installed = json!({"restored":restored});
+            a.check(
+                Some("local compiler products conflict with the publication"),
+                2,
+            );
+        }
+        let mut io = a.calls();
+        io.replies[1] = (false, b"malformed".to_vec());
+        assert_eq!(a.run(&mut io).unwrap_err().to_string(), "status");
+        assert_eq!(io.waits, 2);
     }
 }
