@@ -671,19 +671,30 @@ fn git_result(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary f1e8561fcff721b11e63d5623835a3175ad0729696f49f415bbaf5f556a2de20 Supply Git status with the fixed checkout inputs and declared outer Lean paths, propagating both readers' errors.
+// verus-boundary 620622cf8c909e4fdf4cc408bb6f89c45416c055aa3c425f729cca0c0b1ae8c6 Supply Git status and index reads with the same fixed checkout inputs and declared outer Lean paths.
+fn with_input_paths<T>(
+    root: &Path,
+    observe: impl FnOnce(&[&str]) -> T,
+) -> Result<T> {
+    let outer = source_graph::runtime::outer_lean_paths(root)?;
+    let mut paths = INPUT_PATHS.to_vec();
+    paths.extend(outer.iter().map(String::as_str));
+    Ok(observe(&paths))
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary a26387db6d1335fea7aada617181fc2fd9e8765f0e808049f8f457390a4c0903 Forward Git porcelain status and the original workspace lookup errors.
 fn input_status(
     root: &Path,
     observe_git: impl FnOnce(&Path, &[&str], &[&str]) -> Result<String>,
 ) -> Result<String> {
-    let outer = source_graph::runtime::outer_lean_paths(root)?;
-    let mut paths = INPUT_PATHS.to_vec();
-    paths.extend(outer.iter().map(String::as_str));
-    observe_git(
-        root,
-        &["status", "--porcelain=v1", "--untracked-files=all", "--"],
-        &paths,
-    )
+    with_input_paths(root, |paths| {
+        observe_git(
+            root,
+            &["status", "--porcelain=v1", "--untracked-files=all", "--"],
+            paths,
+        )
+    })?
 }
 
 struct LeafReply {

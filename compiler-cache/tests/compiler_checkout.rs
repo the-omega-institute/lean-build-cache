@@ -1907,6 +1907,16 @@ fn send(file: &str) {
 }
 
 fn git(args: &[&str]) {
+    const INPUTS: &[&str] = &[
+        "*.lean",
+        "lean-toolchain",
+        "*lake-manifest.json",
+        "*lakefile.toml",
+        "Meta/tools-release.json",
+        "lean-report-inputs.json",
+        "src/D5Checks/*.py",
+        "src/OmegaChecks/*.py",
+    ];
     if let Ok(top) = env::var("TWO_WORKSPACES") {
         let current = env::current_dir().unwrap().canonicalize().unwrap();
         let nested = Path::new(&top).join("work/check");
@@ -2053,6 +2063,11 @@ fn git(args: &[&str]) {
                 &source
             }
         ),
+        ["--no-optional-locks", "-C", ".", "ls-files", "-v", "-z", "--", paths @ ..] => {
+            assert_eq!(paths, INPUTS);
+            let flag = if env::var("EXACT").as_deref() == Ok("sparse-root") { 'S' } else { 'H' };
+            print!("H lake-manifest.json\0{flag} Trureturing.lean\0");
+        }
         [
             "--no-optional-locks",
             "-C",
@@ -2063,19 +2078,7 @@ fn git(args: &[&str]) {
             "--",
             paths @ ..,
         ] => {
-            assert_eq!(
-                paths,
-                [
-                    "*.lean",
-                    "lean-toolchain",
-                    "*lake-manifest.json",
-                    "*lakefile.toml",
-                    "Meta/tools-release.json",
-                    "lean-report-inputs.json",
-                    "src/D5Checks/*.py",
-                    "src/OmegaChecks/*.py"
-                ]
-            );
+            assert_eq!(paths, INPUTS);
             if let Some(case) = replay {
                 if case == "dirty" || (case == "during-download" && Path::new("calls").exists()) {
                     println!("?? Extra.lean");
@@ -3352,6 +3355,7 @@ fn compiler_test_archive(manifest: &Value, trace: &[u8], fault: &str) -> Vec<u8>
 fn restore_compiler_files() {
     for case in [
         "cold",
+        "sparse-root",
         "warm",
         "damaged-cache",
         "legacy-plan",
@@ -3595,10 +3599,11 @@ fn restore_compiler_files() {
             !d.0.join(".lake/build/lib/lean/D5/S0/Foo/Other.olean")
                 .exists()
         );
-        if missing.is_some() || case == "unknown-root-missing-dep" {
-            let detail = match missing {
-                Some(root) => format!("unknown Lean module: {root}"),
-                None => "missing dependency: Unknown".to_owned(),
+        if missing.is_some() || matches!(case, "unknown-root-missing-dep" | "sparse-root") {
+            let detail = match (case, missing) {
+                ("sparse-root", _) => "incomplete Git package checkout".to_owned(),
+                (_, Some(root)) => format!("unknown Lean module: {root}"),
+                (_, None) => "missing dependency: Unknown".to_owned(),
             };
             let diagnostic = format!("module-shard-recovery restore: {detail}\n");
             assert_eq!(result.stderr, diagnostic.as_bytes(), "{case}");
