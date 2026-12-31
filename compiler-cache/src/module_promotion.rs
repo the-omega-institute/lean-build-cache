@@ -20721,6 +20721,1526 @@ fn requested_owner(primary: bool, candidate: bool, fallback: bool) -> bool {
     primary || (candidate && fallback)
 }
 
+const PACK_DESTINATION_ERROR: &str = "expected new coherent compiler shard and vacant destination";
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait GroupPackingHost<V:ReleaseRow>:Sized{
+    type Path;
+    spec fn exists(self,dest:&Self::Path)->(Self,RestoreResult<V,bool>);
+    spec fn lake_directory(self,name:PathText)->(Self,RestoreResult<V,bool>);
+    fn pack_exists(&mut self,dest:&Self::Path)->(r:RestoreResult<V,bool>)
+        ensures (*final(self),r)==old(self).exists(dest);
+    fn packing_directory(&mut self,name:&str)->(r:RestoreResult<V,bool>)
+        ensures (*final(self),r)==old(self).lake_directory(name@);
+}
+
+spec fn may_pack_group<V:ReleaseRow,I:GroupPackingHost<V>>(
+    io:I,plan:&V,group:PathText,dest:&I::Path,publish:bool,
+)->(I,RestoreResult<V,u64>){
+    let capacity=plan.number("capacity"@);
+    let invalid=V::diagnostic(PACK_DESTINATION_ERROR@);
+    if capacity==0{(io,Err(V::diagnostic("invalid compiler capacity"@)))}
+    else if plan.at("compiler_dag"@).at("coherent"@).shape()!=JsonShape::Bool(true)
+        || plan.at("inherited"@).item(group).is_some(){(io,Err(invalid))}
+    else{
+        let (a,vacant)=if publish{(io,Ok(false))}else{io.exists(dest)};
+        match vacant{
+            Err(e)=>(a,Err(e)),
+            Ok(true)=>(a,Err(invalid)),
+            Ok(false)=>match a.lake_directory(".lake"@){
+                (b,Err(e))=>(b,Err(e)),
+                (b,Ok(false))=>(b,Err(invalid)),
+                (b,Ok(true))=>(b,Ok(capacity)),
+            },
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait GroupPackingHost<V: ReleaseRow> {
+    type Path;
+    fn pack_exists(&mut self, dest: &Self::Path) -> RestoreResult<V, bool>;
+    fn packing_directory(&mut self, name: &str) -> RestoreResult<V, bool>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(io),r)==may_pack_group(*old(io),plan,group@,dest,publish),
+    r matches Ok(capacity) ==> capacity==plan.number("capacity"@) && capacity>0,
+))]
+fn admit_packed_group<V: ReleaseRow,I: GroupPackingHost<V>>(
+    io: &mut I, plan: &V, group: &str, dest: &I::Path, publish: bool,
+) -> RestoreResult<V,u64> {
+    let capacity = plan.number_field("capacity");
+    if capacity == 0 {
+        return Err(V::problem("invalid compiler capacity"));
+    }
+    if !matches!(plan.get_field("compiler_dag").get_field("coherent").json_shape(), JsonShape::Bool(true))
+        || plan.get_field("inherited").has_field(group)
+        || (!publish && io.pack_exists(dest)?)
+        || !io.packing_directory(".lake")?
+    {
+        return Err(V::problem(PACK_DESTINATION_ERROR));
+    }
+    Ok(capacity)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn physical_group_members<V:ReleaseRow+MemberFile>(
+    rows:Seq<V>,seen:Set<&str>,unique:bool,
+)->RestoreResult<V,(Set<&str>,bool)> decreases rows.len(){
+    if rows.len()==0{Ok((seen,unique))}
+    else{match rows[0].text(){
+        None=>Err(V::diagnostic("invalid member"@)),
+        Some(name)=>physical_group_members(rows.drop_first(),seen.insert(name),unique && !seen.contains(name)),
+    }}
+}
+
+spec fn physical_member_set<V:ReleaseRow+MemberFile>(row:&V)->RestoreResult<V,Set<&str>>{
+    match row.at("members"@).list(){
+        None=>Err(V::diagnostic("missing compiler members"@)),
+        Some(members)=>match physical_group_members(members@,Set::empty(),true){
+            Err(e)=>Err(e),
+            Ok((names,unique))=>if unique && names.len()>0 &&
+                (row.at("artifact_kind"@).as_name() matches Some(s) && s@=="compiler"@){
+                Ok(names)
+            }else{Err(V::diagnostic("invalid physical compiler members"@))},
+        },
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    match r{Err(e)=>Err(e),Ok((names,unique))=>Ok((names@,unique))}
+        ==physical_group_members(members@,Set::empty(),true),
+))]
+fn collect_physical_names<'a,V: ReleaseRow + MemberFile>(
+    members: &'a [V],
+) -> RestoreResult<V,(BuildRoots<'a>,bool)> {
+    let mut names=BuildRoots::new();
+    let mut unique = true;
+    let mut left=members;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant physical_group_members(members@,Set::empty(),true)==
+            physical_group_members(left@,names@,unique),
+        decreases left.len(),
+    ))]
+    while !left.is_empty() {
+        #[cfg(verus_keep_ghost)]
+        proof! { reveal_with_fuel(physical_group_members,2); }
+        let Some(name) = left[0].as_text() else {
+            return Err(V::problem("invalid member"));
+        };
+        if !V::insert_root(&mut names,name) {
+            unique = false;
+        }
+        left=&left[1..];
+    }
+    Ok((names,unique))
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    match r{Err(e)=>Err(e),Ok((members,names))=>Ok(names@)}==physical_member_set(row),
+    r matches Ok((members,names)) ==> Some(members)==row.at("members"@).list(),
+))]
+fn packed_member_set<'a,V: ReleaseRow+MemberFile>(
+    row: &'a V,
+) -> RestoreResult<V,(&'a [V],BuildRoots<'a>)> {
+    let Some(members) = row.get_field("members").array() else {
+        return Err(V::problem("missing compiler members"));
+    };
+    let (names,unique) = collect_physical_names(members)?;
+    if !unique || names.is_empty()
+        || !matches!(row.text_field("artifact_kind"), Some(s) if s=="compiler")
+    {
+        return Err(V::problem("invalid physical compiler members"));
+    }
+    Ok((members,names))
+}
+
+type GroupSelections = std::collections::BTreeMap<String, (String, String)>;
+type GroupOwners = std::collections::BTreeMap<String, String>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait GroupUnitRows<'a>:Selection<'a>+MemberFile{
+    fn assign_selected(selected:&mut GroupSelections,name:&String,id:&str,digest:&str)
+        ensures final(selected).deep_view()==old(selected).deep_view().insert(name@,(id@,digest@));
+    fn assign_owner(owners:&mut GroupOwners,name:&str,unit:&String)
+        ensures final(owners).deep_view()==old(owners).deep_view().insert(name@,unit@);
+}
+
+spec fn intersects_physical_group<V:MemberFile>(rows:Seq<V>,names:Set<PathText>)->bool decreases rows.len(){
+    rows.len()>0 && ((rows[0].text() matches Some(name) && names.contains(name@))
+        || intersects_physical_group(rows.drop_first(),names))
+}
+spec fn unit_memberships<V:ReleaseRow+MemberFile>(
+    rows:Seq<V>,unit:PathText,owners:Map<PathText,PathText>,
+)->RestoreResult<V,Map<PathText,PathText>> decreases rows.len(){
+    if rows.len()==0{Ok(owners)}
+    else{match rows[0].text(){
+        None=>Err(V::diagnostic("invalid compiler member"@)),
+        Some(name)=>unit_memberships(rows.drop_first(),unit,owners.insert(name@,unit)),
+    }}
+}
+spec fn selected_unit<'a,V:GroupUnitRows<'a>>(
+    unit:&V,received:&V,names:Set<PathText>,key:&String,selected:Map<PathText,(PathText,PathText)>,
+    owners:Map<PathText,PathText>,
+)->RestoreResult<V,(Map<PathText,(PathText,PathText)>,Map<PathText,PathText>)>{
+    match unit.at("members"@).list(){
+        None=>Err(V::diagnostic("missing unit members"@)),
+        Some(rows)=>if !intersects_physical_group(rows@,names){Ok((selected,owners))}
+            else{
+                let receipt=received.at(key@);
+                match receipt.at("cache_id"@).as_name(){
+                    None=>Err(V::diagnostic("invalid cache_id"@)),
+                    Some(id)=>match receipt.at("sha256"@).as_name(){
+                        None=>Err(V::diagnostic("invalid sha256"@)),
+                        Some(sha)=>match unit_memberships(rows@,key@,owners){
+                            Err(e)=>Err(e),
+                            Ok(next)=>Ok((selected.insert(key@,(id@,sha@)),next)),
+                        },
+                    },
+                }
+            },
+    }
+}
+
+spec fn selected_physical_units<'a,V:GroupUnitRows<'a>>(
+    rows:ManifestRows<'a,V>,received:&V,names:Set<PathText>,selected:Map<PathText,(PathText,PathText)>,
+    owners:Map<PathText,PathText>,
+)->RestoreResult<V,(Map<PathText,(PathText,PathText)>,Map<PathText,PathText>)> decreases rows.len(){
+    if rows.len()==0{Ok((selected,owners))}
+    else{match selected_unit(rows[0].1,received,names,rows[0].0,selected,owners){
+        Err(e)=>Err(e),
+        Ok((next,more))=>selected_physical_units(rows.drop_first(),received,names,next,more),
+    }}
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait GroupUnitRows<'a>: Selection<'a> + MemberFile {
+    fn assign_selected(selected: &mut GroupSelections, name: &String, id: &str, digest: &str);
+    fn assign_owner(owners: &mut GroupOwners, name: &str, unit: &String);
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    r==intersects_physical_group(members@,names.outputs()),
+))]
+fn unit_touches_group<V: MemberFile,P: OutputPaths>(members: &[V], names: &P) -> bool {
+    let mut left=members;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant intersects_physical_group(members@,names.outputs())
+            ==intersects_physical_group(left@,names.outputs()),
+        decreases left.len(),
+    ))]
+    while !left.is_empty() {
+        #[cfg(verus_keep_ghost)]
+        proof! { reveal_with_fuel(intersects_physical_group,2); }
+        if let Some(name)=left[0].as_text() {
+            if names.has_output(name) {
+                return true;
+            }
+        }
+        left=&left[1..];
+    }
+    false
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    match r{Err(e)=>Err(e),Ok(())=>Ok(final(owners).deep_view())}
+        ==unit_memberships(members@,unit@,old(owners).deep_view()),
+))]
+fn assign_unit_members<'a,V: ReleaseRow + GroupUnitRows<'a>>(
+    members: &[V], unit: &String, owners: &mut GroupOwners,
+) -> RestoreResult<V,()> {
+    let mut left=members;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant unit_memberships(members@,unit@,old(owners).deep_view())
+            ==unit_memberships(left@,unit@,owners.deep_view()),
+        decreases left.len(),
+    ))]
+    while !left.is_empty() {
+        #[cfg(verus_keep_ghost)]
+        proof! { reveal_with_fuel(unit_memberships,2); }
+        let Some(name)=left[0].as_text() else{ return Err(V::problem("invalid compiler member")); };
+        V::assign_owner(owners,name,unit);
+        left=&left[1..];
+    }
+    Ok(())
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    match r{Err(e)=>Err(e),Ok(())=>Ok((final(selected).deep_view(),final(owners).deep_view()))}
+        ==selected_unit(unit,received,names.outputs(),key,old(selected).deep_view(),old(owners).deep_view()),
+))]
+fn select_packing_unit<'a,V: GroupUnitRows<'a>,P: OutputPaths>(
+    key: &String, unit: &V, received: &V, names: &P, selected: &mut GroupSelections, owners: &mut GroupOwners,
+) -> RestoreResult<V,()> {
+    let Some(members)=unit.get_field("members").array() else{ return Err(V::problem("missing unit members")); };
+    if !unit_touches_group(members,names) {
+        return Ok(());
+    }
+    let receipt=received.get_field(key);
+    let Some(id)=receipt.text_field("cache_id") else{ return Err(V::problem("invalid cache_id")); };
+    let Some(sha)=receipt.text_field("sha256") else{ return Err(V::problem("invalid sha256")); };
+    V::assign_selected(selected,key,id,sha);
+    assign_unit_members(members,key,owners)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    match r{Err(e)=>Err(e),Ok((selected,owners))=>Ok((selected.deep_view(),owners.deep_view()))}
+        ==match plan.at("compiler_dag"@).at("units"@).selected_rows(){
+            None=>Err(V::diagnostic("missing compiler units"@)),
+            Some(rows)=>selected_physical_units(rows,received,names.outputs(),Map::empty(),Map::empty()),
+        },
+))]
+fn collect_packing_units<'a,V: GroupUnitRows<'a>,P: OutputPaths>(
+    plan: &'a V, received: &V, names: &P,
+) -> RestoreResult<V,(GroupSelections,GroupOwners)> {
+    let units=plan.get_field("compiler_dag").get_field("units");
+    let Some(mut rows)=units.selected_entries() else{
+        return Err(V::problem("missing compiler units"));
+    };
+    let mut selected=GroupSelections::new();
+    let mut owners=GroupOwners::new();
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        vstd::std_specs::btree::lemma_btree_map_deepview_dom(selected);
+        vstd::std_specs::btree::lemma_btree_map_deepview_dom(owners);
+        assert(selected.deep_view().dom()==Set::<PathText>::empty());
+        assert(owners.deep_view().dom()==Set::<PathText>::empty());
+        assert(selected.deep_view()==Map::empty());
+        assert(owners.deep_view()==Map::empty());
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant units==plan.at("compiler_dag"@).at("units"@),
+            plan.at("compiler_dag"@).at("units"@).selected_rows().is_some(),
+            selected_physical_units(plan.at("compiler_dag"@).at("units"@).selected_rows().unwrap(),
+                received,names.outputs(),Map::empty(),Map::empty())
+                ==selected_physical_units(V::unread(&rows),received,names.outputs(),selected.deep_view(),owners.deep_view()),
+        decreases V::unread(&rows).len(),
+    ))]
+    loop{
+        #[cfg(verus_keep_ghost)]
+        proof! { reveal_with_fuel(selected_physical_units,2); }
+        let Some((key,unit))=V::next_selected(&mut rows) else{ return Ok((selected,owners)); };
+        select_packing_unit(key,unit,received,names,&mut selected,&mut owners)?;
+    }
+}
+
+struct PreparedPhysicalShard<'a,V> {
+    row: V,
+    selected: GroupSelections,
+    owners: GroupOwners,
+    reserved: MemberNames,
+    capacity: u64,
+    members: &'a [V],
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait GroupPackingPlan<'a>:GroupUnitRows<'a>+PackedValue{
+    fn pack_names<'b>(names:&'b BuildRoots<'a>)->(r:&'b BuildRoots<'a>) where BuildRoots<'a>: OutputPaths
+        ensures r.outputs()==names@.map(|s:&str|s@);
+    spec fn reserved_keys(rows:ManifestRows<'a,Self>,skip:PathText)->Set<PathText>;
+    fn reserve_peers(shards:&'a Self,group:&str)->(r:RestoreResult<Self,MemberNames>)
+        ensures match r{Ok(names)=>Ok(names.deep_view()),Err(e)=>Err(e)}==match shards.selected_rows(){
+            None=>Err(Self::diagnostic("missing shards"@)),
+            Some(rows)=>Ok(Self::reserved_keys(rows,group@)),
+        };
+}
+trait GroupPlanIo<V:ReleaseRow>:GroupPackingHost<V>{
+    spec fn derived(self,plan:&V,group:PathText,members:&V)->(Self,RestoreResult<V,V>);
+    fn planned_shard(&mut self,plan:&V,group:&str,members:&V)->(r:RestoreResult<V,V>)
+        ensures (*final(self),r)==old(self).derived(plan,group@,members);
+}
+type PreparedPhysical<'a,V> = (V,Map<PathText,(PathText,PathText)>,Map<PathText,PathText>,Set<PathText>,u64,&'a [V]);
+
+spec fn physical_setup_state<'a,V:GroupPackingPlan<'a>>(p:PreparedPhysicalShard<'a,V>)->PreparedPhysical<'a,V>{
+    (p.row,p.selected.deep_view(),p.owners.deep_view(),p.reserved.deep_view(),p.capacity,p.members)
+}
+
+spec fn group_packing_inputs<'a,V:GroupPackingPlan<'a>,I:GroupPlanIo<V>>(
+    io:I,plan:&'a V,received:&V,group:PathText,dest:&I::Path,publish:bool,
+)->(I,RestoreResult<V,PreparedPhysical<'a,V>>){
+    match may_pack_group(io,plan,group,dest,publish){
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok(capacity))=>{
+            let shards=plan.at("shards"@);
+            match shards.item(group){
+                None=>(a,Err(V::diagnostic("unknown compiler group"@))),
+                Some(row)=>match physical_member_set(row){
+                    Err(e)=>(a,Err(e)),
+                    Ok(names)=>match plan.at("compiler_dag"@).at("units"@).selected_rows(){
+                        None=>(a,Err(V::diagnostic("missing compiler units"@))),
+                        Some(rows)=>match selected_physical_units(rows,received,names.map(|s:&str|s@),Map::empty(),Map::empty()){
+                            Err(e)=>(a,Err(e)),
+                            Ok((selected,owners))=>match a.derived(plan,group,row.at("members"@)){
+                                (b,Err(e))=>(b,Err(e)),
+                                (b,Ok(planned))=>if !planned.at("fingerprint"@).equal_json(row.at("fingerprint"@))
+                                    || !planned.at("key"@).equal_json(row.at("key"@)){
+                                    (b,Err(V::diagnostic("compiler shard differs from planned input keys"@)))
+                                }else{match shards.selected_rows(){
+                                    None=>(b,Err(V::diagnostic("missing shards"@))),
+                                    Some(rows)=>(b,Ok((*row,selected,owners,V::reserved_keys(rows,group),capacity,
+                                        row.at("members"@).list().unwrap()))),
+                                }},
+                            },
+                        },
+                    },
+                },
+            }
+        },
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait GroupPackingPlan<'a>: GroupUnitRows<'a> + PackedValue {
+    fn pack_names<'b>(names: &'b BuildRoots<'a>) -> &'b BuildRoots<'a>;
+    fn reserve_peers(shards: &'a Self, group: &str) -> RestoreResult<Self, MemberNames>;
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait GroupPlanIo<V: ReleaseRow>: GroupPackingHost<V> {
+    fn planned_shard(&mut self, plan: &V, group: &str, members: &V) -> RestoreResult<V, V>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(io),match r{Ok(p)=>Ok(physical_setup_state(p)),Err(e)=>Err(e)})
+        ==group_packing_inputs(*old(io),plan,received,group@,dest,publish),
+))]
+fn prepare_group_packing<'a,V: GroupPackingPlan<'a>,I: GroupPlanIo<V>>(
+    io: &mut I, plan: &'a V, received: &V, group: &str, dest: &I::Path, publish: bool,
+) -> RestoreResult<V,PreparedPhysicalShard<'a,V>>
+where BuildRoots<'a>: OutputPaths
+{
+    let capacity=admit_packed_group(io,plan,group,dest,publish)?;
+    let shards=plan.get_field("shards");
+    let Some(row)=shards.pack_module(group) else{
+        return Err(V::problem("unknown compiler group"));
+    };
+    let (members,names)=packed_member_set(row)?;
+    let (selected,owners)=collect_packing_units(plan,received,V::pack_names(&names))?;
+    let planned=io.planned_shard(plan,group,row.get_field("members"))?;
+    if !planned.same_field(row,"fingerprint") || !planned.same_field(row,"key") {
+        return Err(V::problem("compiler shard differs from planned input keys"));
+    }
+    let reserved=V::reserve_peers(shards,group)?;
+    Ok(PreparedPhysicalShard{
+        row:row.copy_row(),selected,owners,reserved,capacity,members,
+    })
+}
+struct PhysicalPreparation<V> {
+    manifest: Materialized<V>,
+    expected: V,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait PackingManifestRow:OverlayOutput+Expansion+MemberFile{
+    spec fn manifest_get<'a>(snapshot:&'a Materialized<Self>,name:PathText)->Option<&'a Self>;
+    spec fn owner<'a>(owners:&'a GroupOwners,name:PathText)->Option<&'a String>;
+    spec fn owned(text:PathText)->String;
+    spec fn origin_entry(receipt:&Self)->Self;
+    spec fn physical_assembly(group:PathText,origins:Map<String,Self>)->Self;
+    spec fn first_key(rows:Map<String,Self>)->Option<String>;
+
+    fn exact_json(&self,other:&Self)->(r:bool) ensures r==self.equal_json(other);
+    fn owned_member(name:&str)->(r:String) ensures r==Self::owned(name@),r@==name@;
+    fn snapshot_row<'a>(snapshot:&'a Materialized<Self>,name:&str)->(r:Option<&'a Self>)
+        ensures r==Self::manifest_get(snapshot,name@);
+    fn member_owner<'a>(owners:&'a GroupOwners,name:&str)->(r:Option<&'a String>)
+        ensures r==Self::owner(owners,name@);
+    fn packing_origin(receipt:&Self)->(r:Self) ensures r==Self::origin_entry(receipt);
+    fn packing_assembly(group:&str,origins:&Materialized<Self>)->(r:Self)
+        ensures r==Self::physical_assembly(group@,origins@);
+    fn first_manifest_row(rows:&mut Materialized<Self>)->(r:Option<&mut Self>)
+        ensures match r{
+            None=>Self::first_key(old(rows)@).is_none() && final(rows)@==old(rows)@,
+            Some(v)=>Self::first_key(old(rows)@) matches Some(k) && old(rows)@.contains_key(k)
+                && *v==old(rows)@[k] && final(rows)@==old(rows)@.insert(k,*final(v))
+                && final(rows)@.dom()==old(rows)@.dom(),
+        };
+}
+spec fn snapshot_members<V:PackingManifestRow>(
+    rows:Seq<V>,snapshot:&Materialized<V>,owners:&GroupOwners,received:&V,
+    manifest:Map<String,V>,origins:Map<String,V>,
+)->RestoreResult<V,(Map<String,V>,Map<String,V>)> decreases rows.len(){
+    if rows.len()==0{Ok((manifest,origins))}
+    else{match rows[0].text(){
+        None=>Err(V::diagnostic("invalid compiler member"@)),
+        Some(name)=>match V::manifest_get(snapshot,name@){
+            None=>Err(V::diagnostic("unknown measured member"@)),
+            Some(entry)=>{
+                let next=manifest.insert(V::owned(name@),*entry);
+                let origins=match V::owner(owners,name@){
+                    None=>origins,Some(unit)=>origins.insert(*unit,V::origin_entry(received.at(unit@))),
+                };
+                snapshot_members(rows.drop_first(),snapshot,owners,received,next,origins)
+            },
+        },
+    }}
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait PackingManifestRow: OverlayOutput + Expansion + MemberFile {
+    fn exact_json(&self,other:&Self)->bool;
+    fn owned_member(name: &str) -> String;
+    fn snapshot_row<'a>(snapshot: &'a Materialized<Self>, name: &str) -> Option<&'a Self>;
+    fn member_owner<'a>(owners: &'a GroupOwners, name: &str) -> Option<&'a String>;
+    fn packing_origin(receipt: &Self) -> Self;
+    fn packing_assembly(group: &str, origins: &Materialized<Self>) -> Self;
+    fn first_manifest_row(rows: &mut Materialized<Self>) -> Option<&mut Self>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    match r{Ok(())=>Ok((final(manifest)@,final(origins)@)),Err(e)=>Err(e)}
+        ==snapshot_members(seq![*member],snapshot,owners,received,old(manifest)@,old(origins)@),
+    r.is_ok() ==> final(manifest)@.dom().len() <= old(manifest)@.dom().len()+1,
+))]
+fn take_packing_manifest_row<V: PackingManifestRow>(
+    member:&V,snapshot:&Materialized<V>,owners:&GroupOwners,received:&V,
+    manifest:&mut Materialized<V>,origins:&mut Materialized<V>,
+) -> RestoreResult<V,()> {
+    let Some(name)=member.as_text() else{
+        return Err(V::problem("invalid compiler member"));
+    };
+    let Some(entry)=V::snapshot_row(snapshot,name) else{
+        return Err(V::problem("unknown measured member"));
+    };
+    let key=V::owned_member(name);
+    V::record(manifest,&key,entry.copy_row());
+    #[cfg(verus_keep_ghost)]
+    proof!{
+        vstd::assert_sets_equal!(manifest@.dom(), old(manifest)@.dom().insert(key));
+        vstd::set::lemma_set_insert_len(old(manifest)@.dom(),key);
+    }
+    if let Some(unit)=V::member_owner(owners,name) {
+        V::record(origins,unit,V::packing_origin(received.get_field(unit.as_str())));
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { reveal_with_fuel(snapshot_members,2); }
+    Ok(())
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    r matches Ok((manifest,_)) ==> row.at("members"@).list().is_some()
+        && manifest@.dom().len() <= row.at("members"@).list().unwrap()@.len(),
+    match r{Ok((manifest,origins))=>Ok((manifest@,origins@)),Err(e)=>Err(e)}
+        ==match row.at("members"@).list(){
+            None=>Err(V::diagnostic("missing members"@)),
+            Some(items)=>snapshot_members(items@,snapshot,owners,received,Map::empty(),Map::empty()),
+        },
+))]
+fn packing_manifest_rows<V: PackingManifestRow>(
+    row: &V, snapshot: &Materialized<V>, owners: &GroupOwners, received: &V,
+) -> RestoreResult<V, (Materialized<V>,Materialized<V>)> {
+    let Some(members)=row.get_field("members").array() else{
+        return Err(V::problem("missing members"));
+    };
+    let mut left=members;
+    let mut manifest=Materialized::new();
+    let mut origins=Materialized::new();
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant row.at("members"@).list().is_some(), left.len()<=members.len(),
+            manifest@.dom().len()<=members.len()-left.len(),
+            snapshot_members(row.at("members"@).list().unwrap()@,snapshot,owners,received,Map::empty(),Map::empty())
+                ==snapshot_members(left@,snapshot,owners,received,manifest@,origins@),
+        decreases left.len(),
+    ))]
+    while !left.is_empty() {
+        #[cfg(verus_keep_ghost)]
+        proof! { reveal_with_fuel(snapshot_members,2); }
+        take_packing_manifest_row(&left[0],snapshot,owners,received,&mut manifest,&mut origins)?;
+        left=&left[1..];
+    }
+    Ok((manifest,origins))
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn prepared_archive_manifest<V:PackingManifestRow>(
+    row:&V,snapshot:&Materialized<V>,owners:&GroupOwners,received:&V,group:PathText,
+)->RestoreResult<V,(Map<String,V>,V)>{
+    match row.at("members"@).list(){
+        None=>Err(V::diagnostic("missing members"@)),
+        Some(items)=>match snapshot_members(items@,snapshot,owners,received,Map::empty(),Map::empty()){
+            Err(e)=>Err(e),
+            Ok((manifest,origins))=>match V::first_key(manifest){
+                None=>Err(V::diagnostic("empty shard"@)),
+                Some(key)=>{
+                    let assembly=V::physical_assembly(group,origins);
+                    Ok((manifest.insert(key,manifest[key].set_json("compiler_assembly"@,assembly)),
+                        assembly.set_json("members"@,*row.at("members"@))))
+                },
+            },
+        },
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    match r{Ok(out)=>Ok((out.manifest@,out.expected)),Err(e)=>Err(e)}
+        ==prepared_archive_manifest(row,snapshot,owners,received,group@),
+    r matches Ok(out) ==> row.at("members"@).list().is_some()
+        && out.manifest@.dom().len()<=row.at("members"@).list().unwrap()@.len(),
+))]
+fn prepare_archive_manifest<V: PackingManifestRow>(
+    row: &V, snapshot: &Materialized<V>, owners: &GroupOwners, received: &V, group: &str,
+) -> RestoreResult<V,PhysicalPreparation<V>> {
+    let (mut manifest,origins)=packing_manifest_rows(row,snapshot,owners,received)?;
+    let assembly=V::packing_assembly(group,&origins);
+    let Some(first)=V::first_manifest_row(&mut manifest) else{
+        return Err(V::problem("empty shard"));
+    };
+    *first.edit("compiler_assembly")=assembly.copy_row();
+    let mut expected=assembly;
+    *expected.edit("members")=row.get_field("members").copy_row();
+    Ok(PhysicalPreparation {manifest,expected})
+}
+
+type PhysicalSizes = std::collections::BTreeMap<String,u64>;
+
+struct ArchivedPhysical<P> {
+    path: P,
+    split: bool,
+    sizes: PhysicalSizes,
+    bytes: u64,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait PackingCycleIo<V:PackingManifestRow>:Sized{
+    type Path;
+    type Scratch;
+    type Hash;
+    spec fn emitted(self,scratch:&Self::Scratch,manifest:Map<String,V>,fp:PathText)
+        ->(Self,RestoreResult<V,(Self::Path,PhysicalSizes)>);
+    spec fn observed(self,path:&Self::Path)->(Self,RestoreResult<V,V>);
+    spec fn admitted(self,plan:&V,observed:&V,asset:PathText)->(Self,RestoreResult<V,()>);
+    spec fn measured(self,path:&Self::Path)->(Self,RestoreResult<V,u64>);
+    spec fn copied(self,path:&Self::Path)->(Self,RestoreResult<V,(u64,Self::Hash)>);
+    spec fn hash_digest(hash:Self::Hash)->PathText;
+    spec fn final_row(row:&V,size:u64,digest:PathText,sizes:Map<String,u64>,split:bool)->V;
+    fn emit_physical(&mut self,scratch:&Self::Scratch,manifest:&Materialized<V>,fp:&str)
+        ->(r:RestoreResult<V,(Self::Path,PhysicalSizes)>)
+        ensures (*final(self),r)==old(self).emitted(scratch,manifest@,fp@),
+            r matches Ok((path,sizes)) ==> sizes@.dom()==manifest@.dom();
+    fn archive_origin(&mut self,path:&Self::Path)->(r:RestoreResult<V,V>)
+        ensures (*final(self),r)==old(self).observed(path);
+    fn admit_origin(&mut self,plan:&V,observed:&V,asset:&str)->(r:RestoreResult<V,()>)
+        ensures (*final(self),r)==old(self).admitted(plan,observed,asset@);
+    fn archive_bytes(&mut self,path:&Self::Path)->(r:RestoreResult<V,u64>)
+        ensures (*final(self),r)==old(self).measured(path);
+    fn member_count(manifest:&Materialized<V>)->(r:usize)
+        ensures r==manifest@.dom().len();
+    fn hash_archive(&mut self,path:&Self::Path)->(r:RestoreResult<V,(u64,Self::Hash)>)
+        ensures (*final(self),r)==old(self).copied(path);
+    fn digest(hash:Self::Hash)->(r:String) ensures r@==Self::hash_digest(hash);
+    fn measured_row(row:&mut V,size:u64,digest:&str,sizes:&PhysicalSizes,split:bool)
+        ensures *final(row)==Self::final_row(old(row),size,digest@,sizes@,split);
+}
+
+spec fn observed_archive<V:PackingManifestRow,I:PackingCycleIo<V>>(
+    io:I,plan:&V,out:&V,expected:&V,path:&I::Path,
+)->(I,RestoreResult<V,u64>){
+    match io.observed(path){
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok(seen))=>if !seen.equal_json(expected){
+            (a,Err(V::diagnostic("physical compiler origins changed during packing"@)))
+        }else{match out.at("asset"@).as_name(){
+            None=>(a,Err(V::diagnostic("invalid asset"@))),
+            Some(asset)=>match a.admitted(plan,&seen,asset@){
+                (b,Err(e))=>(b,Err(e)),
+                (b,Ok(()))=>b.measured(path),
+            },
+        }},
+    }
+}
+
+spec fn emitted_archive<V:PackingManifestRow,I:PackingCycleIo<V>>(
+    io:I,plan:&V,out:&V,scratch:&I::Scratch,manifest:Map<String,V>,expected:&V,capacity:u64,
+)->(I,RestoreResult<V,ArchivedPhysical<I::Path>>){
+    match out.at("fingerprint"@).as_name(){
+        None=>(io,Err(V::diagnostic("invalid fingerprint"@))),
+        Some(fp)=>match io.emitted(scratch,manifest,fp@){
+            (a,Err(e))=>(a,Err(e)),
+            (a,Ok((path,sizes)))=>match observed_archive(a,plan,out,expected,&path){
+                (b,Err(e))=>(b,Err(e)),
+                (b,Ok(bytes))=>(b,Ok(ArchivedPhysical{
+                    path, sizes, bytes, split:manifest.dom().len()>1 && bytes>capacity,
+                })),
+            },
+        },
+    }
+}
+
+spec fn hashed_archive<V:PackingManifestRow,I:PackingCycleIo<V>>(
+    io:I,archive:&ArchivedPhysical<I::Path>,row:V,
+)->(I,V,RestoreResult<V,()>){
+    match io.copied(&archive.path){
+        (a,Err(e))=>(a,row,Err(e)),
+        (a,Ok((read,hash)))=>if read!=archive.bytes{
+            (a,row,Err(V::diagnostic("compiler archive changed during packing"@)))
+        }else{
+            (a,I::final_row(&row,archive.bytes,I::hash_digest(hash),archive.sizes@,archive.split),Ok(()))
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait PackingCycleIo<V: PackingManifestRow> {
+    type Path;
+    type Scratch;
+    type Hash;
+    fn emit_physical(&mut self,scratch:&Self::Scratch,manifest:&Materialized<V>,fp:&str)
+        ->RestoreResult<V,(Self::Path,PhysicalSizes)>;
+    fn archive_origin(&mut self,path:&Self::Path)->RestoreResult<V,V>;
+    fn admit_origin(&mut self,plan:&V,observed:&V,asset:&str)->RestoreResult<V,()>;
+    fn archive_bytes(&mut self,path:&Self::Path)->RestoreResult<V,u64>;
+    fn member_count(manifest:&Materialized<V>)->usize;
+    fn hash_archive(&mut self,path:&Self::Path)->RestoreResult<V,(u64,Self::Hash)>;
+    fn digest(hash:Self::Hash)->String;
+    fn measured_row(row:&mut V,size:u64,digest:&str,sizes:&PhysicalSizes,split:bool);
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(io),r)==observed_archive(*old(io),plan,out,expected,path),
+))]
+fn measured_physical_archive<V:PackingManifestRow,I:PackingCycleIo<V>>(
+    io:&mut I,plan:&V,out:&V,expected:&V,path:&I::Path,
+)->RestoreResult<V,u64> {
+    let observed=io.archive_origin(path)?;
+    if !observed.exact_json(expected) {
+        return Err(V::problem("physical compiler origins changed during packing"));
+    }
+    let Some(asset)=out.text_field("asset") else{ return Err(V::problem("invalid asset")); };
+    io.admit_origin(plan,&observed,asset)?;
+    io.archive_bytes(path)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(io),r)==emitted_archive(*old(io),plan,out,scratch,prep.manifest@,&prep.expected,capacity),
+    r matches Ok(archive) ==> archive.sizes@.dom()==prep.manifest@.dom()
+        && (archive.split ==> archive.sizes@.dom().len()>1),
+))]
+fn emit_physical_archive<V:PackingManifestRow,I:PackingCycleIo<V>>(
+    io:&mut I,plan:&V,out:&V,scratch:&I::Scratch,prep:&PhysicalPreparation<V>,capacity:u64,
+)->RestoreResult<V,ArchivedPhysical<I::Path>> {
+    let Some(fp)=out.text_field("fingerprint") else{ return Err(V::problem("invalid fingerprint")); };
+    let (path,sizes)=io.emit_physical(scratch,&prep.manifest,fp)?;
+    let bytes=measured_physical_archive(io,plan,out,&prep.expected,&path)?;
+    let split=crate::shard_plan::split_required(I::member_count(&prep.manifest),bytes,capacity);
+    Ok(ArchivedPhysical{path,split,sizes,bytes})
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(io),*final(row),r)==hashed_archive(*old(io),archive,*old(row)),
+))]
+fn digest_physical_archive<V:PackingManifestRow,I:PackingCycleIo<V>>(
+    io:&mut I,row:&mut V,archive:&ArchivedPhysical<I::Path>,
+)->RestoreResult<V,()> {
+    let (read,hash)=io.hash_archive(&archive.path)?;
+    if read!=archive.bytes {
+        return Err(V::problem("compiler archive changed during packing"));
+    }
+    I::measured_row(row,archive.bytes,&I::digest(hash),&archive.sizes,archive.split);
+    Ok(())
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait ArchivedPackingRow: PackingManifestRow {
+    spec fn singleton(name:PathText,row:&Self)->Self;
+    fn pack_shard_slot(name:&str,row:&Self)->(r:Self) ensures r==Self::singleton(name@,row);
+}
+
+trait PackedAssemblyIo<V:ArchivedPackingRow>:PackingCycleIo<V>{
+    spec fn assembly_rows(self,plan:&V,selected:&GroupSelections,partial:bool)
+        ->(Self,RestoreResult<V,V>);
+    fn assemble_shards(&mut self,plan:&V,selected:&GroupSelections,partial:bool)
+        ->(r:RestoreResult<V,V>) ensures (*final(self),r)==old(self).assembly_rows(plan,selected,partial);
+}
+
+spec fn initial_planned_shard<V:ReleaseRow>(
+    row:&V,output:V,prior:Option<V>,
+)->(Option<V>,RestoreResult<V,V>){
+    if prior.is_some(){(prior,Ok(output))}
+    else if row.item("assembly"@).is_some() && (!row.at("assembly"@).equal_json(output.at("assembly"@))
+        || !row.at("asset"@).equal_json(output.at("asset"@))){
+        (prior,Err(V::diagnostic("compiler shard assembly differs from selected outputs"@)))
+    }else{(Some(output),Ok(output))}
+}
+
+spec fn assemble_packing_shard<V:ArchivedPackingRow,I:PackedAssemblyIo<V>>(
+    io:I,plan:V,selected:&GroupSelections,name:PathText,row:&V,prior:Option<V>,
+)->(I,V,Option<V>,RestoreResult<V,V>){
+    let plan=plan.set_json("shards"@,V::singleton(name,row));
+    match io.assembly_rows(&plan,selected,false){
+        (a,Err(e))=>(a,plan,prior,Err(e)),
+        (a,Ok(rows))=>{
+            let (initial,r)=initial_planned_shard(row,*rows.at(name),prior);
+            (a,plan,initial,r)
+        },
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait ArchivedPackingRow: PackingManifestRow {
+    fn pack_shard_slot(name: &str,row: &Self) -> Self;
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait PackedAssemblyIo<V: ArchivedPackingRow>: PackingCycleIo<V> {
+    fn assemble_shards(&mut self,plan:&V,selected:&GroupSelections,partial:bool) -> RestoreResult<V,V>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(io),*final(plan),*final(initial),r)==assemble_packing_shard(
+        *old(io),*old(plan),selected,name@,row,*old(initial)),
+))]
+fn assemble_pack_output<V:ArchivedPackingRow,I:PackedAssemblyIo<V>>(
+    io:&mut I,plan:&mut V,selected:&GroupSelections,name:&str,row:&V,initial:&mut Option<V>,
+)->RestoreResult<V,V>{
+    *plan.edit("shards")=V::pack_shard_slot(name,row);
+    let rows=io.assemble_shards(plan,selected,false)?;
+    let output=rows.get_field(name).copy_row();
+    if initial.is_none() {
+        if row.has_field("assembly") && (!row.same_field(&output,"assembly") || !row.same_field(&output,"asset")) {
+            return Err(V::problem("compiler shard assembly differs from selected outputs"));
+        }
+        *initial=Some(output.copy_row());
+    }
+    Ok(output)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait PackingInstallIo<V:ArchivedPackingRow>:PackedAssemblyIo<V>{
+    type Publisher;
+    spec fn verified(self,source:PathText)->(Self,RestoreResult<V,()>);
+    spec fn linked(self,path:&Self::Path,dest:&Self::Path)->(Self,RestoreResult<V,()>);
+    spec fn removed(self,path:&Self::Path)->(Self,RestoreResult<V,()>);
+    spec fn appended(dir:&Self::Path,leaf:PathText)->Self::Path;
+    spec fn published(self,p:Self::Publisher,group:PathText,initial:&V,stage:&Self::Path,rows:Map<String,V>)
+        ->(Self,Map<String,V>,RestoreResult<V,()>);
+    spec fn renamed(self,stage:&Self::Path,dest:&Self::Path)->(Self,RestoreResult<V,()>);
+    spec fn outputs(rows:Map<String,V>)->V;
+
+    fn recheck_packing_source(&mut self,source:&str)->(r:RestoreResult<V,()>)
+        ensures (*final(self),r)==old(self).verified(source@);
+    fn link_packed(&mut self,path:&Self::Path,dest:&Self::Path)->(r:RestoreResult<V,()>)
+        ensures (*final(self),r)==old(self).linked(path,dest);
+    fn remove_packed(&mut self,path:&Self::Path)->(r:RestoreResult<V,()>)
+        ensures (*final(self),r)==old(self).removed(path);
+    fn append_pack_path(dir:&Self::Path,leaf:&str)->(r:Self::Path) ensures r==Self::appended(dir,leaf@);
+    fn publish_shard_outputs(&mut self,p:Self::Publisher,group:&str,initial:&V,stage:&Self::Path,rows:&mut Materialized<V>)
+        ->(r:RestoreResult<V,()>) ensures (*final(self),final(rows)@,r)==old(self).published(p,group@,initial,stage,old(rows)@);
+    fn rename_pack_stage(&mut self,stage:&Self::Path,dest:&Self::Path)->(r:RestoreResult<V,()>)
+        ensures (*final(self),r)==old(self).renamed(stage,dest);
+    fn pack_outputs(rows:Materialized<V>)->(r:V) ensures r==Self::outputs(rows@);
+}
+
+spec fn linked_packing_output<V:ArchivedPackingRow,I:PackingInstallIo<V>>(
+    io:I,source:PathText,path:&I::Path,dest:&I::Path,measure:bool,name:PathText,
+)->(I,RestoreResult<V,()>){
+    if !measure{match io.verified(source){
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok(()))=>a.linked(path,dest),
+    }}else{match io.linked(path,&I::appended(dest,name+".tar.gz"@)){
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok(()))=>a.removed(path),
+    }}
+}
+
+spec fn completed_packing_output<V:ArchivedPackingRow,I:PackingInstallIo<V>>(
+    io:I,source:PathText,group:PathText,initial:Option<V>,stage:&I::Path,dest:&I::Path,
+    publisher:Option<I::Publisher>,rows:Map<String,V>,
+)->(I,RestoreResult<V,V>){
+    match io.verified(source){
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok(()))=>match publisher{
+            Some(p)=>match initial{
+                None=>(a,Err(V::diagnostic("missing planned group"@))),
+                Some(row)=>{
+                    let (b,next,r)=a.published(p,group,&row,stage,rows);
+                    (b,match r{Ok(())=>Ok(I::outputs(next)),Err(e)=>Err(e)})
+                },
+            },
+            None=>{
+                let (b,r)=a.renamed(stage,dest);
+                (b,match r{Ok(())=>Ok(I::outputs(rows)),Err(e)=>Err(e)})
+            },
+        },
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait PackingInstallIo<V: ArchivedPackingRow>: PackedAssemblyIo<V> {
+    type Publisher;
+    fn recheck_packing_source(&mut self, source: &str) -> RestoreResult<V, ()>;
+    fn link_packed(&mut self, path: &Self::Path, dest: &Self::Path) -> RestoreResult<V, ()>;
+    fn remove_packed(&mut self, path: &Self::Path) -> RestoreResult<V, ()>;
+    fn append_pack_path(dir: &Self::Path, leaf: &str) -> Self::Path;
+    fn publish_shard_outputs(&mut self, p: Self::Publisher, group: &str, initial: &V,
+        stage: &Self::Path, rows: &mut Materialized<V>) -> RestoreResult<V, ()>;
+    fn rename_pack_stage(&mut self, stage: &Self::Path, dest: &Self::Path) -> RestoreResult<V, ()>;
+    fn pack_outputs(rows: Materialized<V>) -> V;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(io),r)==linked_packing_output(*old(io),source@,path,dest,measure,name@),
+))]
+fn link_packing_output<V: ArchivedPackingRow, I: PackingInstallIo<V>>(
+    io:&mut I,source:&str,path:&I::Path,dest:&I::Path,measure:bool,name:&str,
+)->RestoreResult<V,()> {
+    if !measure {
+        io.recheck_packing_source(source)?;
+        io.link_packed(path,dest)
+    } else {
+        let staged=I::append_pack_path(dest,&with_suffix(name,".tar.gz"));
+        io.link_packed(path,&staged)?;
+        io.remove_packed(path)
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(io),r)==completed_packing_output(*old(io),source@,group@,initial,stage,dest,publisher,rows@),
+))]
+fn finish_packing_output<V: ArchivedPackingRow, I: PackingInstallIo<V>>(
+    io:&mut I,source:&str,group:&str,initial:Option<V>,stage:&I::Path,dest:&I::Path,
+    publisher:Option<I::Publisher>,mut rows:Materialized<V>,
+)->RestoreResult<V,V>{
+    io.recheck_packing_source(source)?;
+    if let Some(p)=publisher {
+        let Some(row)=initial else { return Err(V::problem("missing planned group")); };
+        io.publish_shard_outputs(p,group,&row,stage,&mut rows)?;
+    } else {
+        io.rename_pack_stage(stage,dest)?;
+    }
+    Ok(I::pack_outputs(rows))
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn group_members_count<V:ReleaseRow>(row:&V)->nat{
+    match row.at("members"@).list(){Some(members)=>members@.len(),None=>0}
+}
+spec fn shard_work<V:ReleaseRow>(row:&V)->nat {
+    let count=group_members_count(row);
+    if count==0{1}else{count*count}
+}
+spec fn packing_rank<V:ReleaseRow>(pending:Seq<(String,V)>)->nat decreases pending.len(){
+    if pending.len()==0{0}
+    else{shard_work(&pending[0].1)+packing_rank(pending.drop_first())}
+}
+spec fn packing_member_total<V:ReleaseRow>(pending:Seq<(String,V)>)->nat decreases pending.len(){
+    if pending.len()==0{0}
+    else{group_members_count(&pending[0].1)+packing_member_total(pending.drop_first())}
+}
+proof fn packing_rank_append<V:ReleaseRow>(prior:Seq<(String,V)>,more:Seq<(String,V)>)
+    ensures packing_rank(prior+more)==packing_rank(prior)+packing_rank(more)
+    decreases prior.len()
+{
+    reveal_with_fuel(packing_rank,2);
+    if prior.len()>0{
+        vstd::assert_seqs_equal!((prior+more).drop_first(),prior.drop_first()+more);
+        packing_rank_append(prior.drop_first(),more);
+    }else{vstd::assert_seqs_equal!(prior+more,more);}
+}
+proof fn packing_member_total_push<V:ReleaseRow>(prior:Seq<(String,V)>,name:String,row:V)
+    ensures packing_member_total(prior.push((name,row)))==packing_member_total(prior)+group_members_count(&row)
+    decreases prior.len()
+{
+    reveal_with_fuel(packing_member_total,2);
+    if prior.len()>0 {
+        vstd::assert_seqs_equal!(prior.push((name,row)).drop_first(),prior.drop_first().push((name,row)));
+        packing_member_total_push(prior.drop_first(),name,row);
+    }
+}
+proof fn children_rank<V:ReleaseRow>(children:Seq<(String,V)>,count:nat)
+    requires count>0,
+        forall|i:int|0<=i<children.len() ==> 0<group_members_count(&(#[trigger] children[i]).1)<count,
+    ensures packing_rank(children)<=packing_member_total(children)*(count-1),
+    decreases children.len()
+{
+    reveal_with_fuel(packing_rank,2);
+    reveal_with_fuel(packing_member_total,2);
+    if children.len()>0 {
+        let child=group_members_count(&children[0].1);
+        let rest=children.drop_first();
+        assert forall|i:int|0<=i<rest.len() implies 0<group_members_count(&(#[trigger] rest[i]).1)<count by {
+            assert(rest[i]==children[i+1]);
+        }
+        children_rank(rest,count);
+        let tail=packing_member_total(rest);
+        let rank=packing_rank(rest);
+        assert(child*child+rank<=(child+tail)*(count-1)) by (nonlinear_arith)
+            requires 0<child<count, rank<=tail*(count-1);
+    }
+}
+proof fn partition_rank_decreases<V:ReleaseRow>(children:Seq<(String,V)>,count:nat)
+    requires count>0,
+        packing_member_total(children)<=count,
+        forall|i:int|0<=i<children.len() ==> 0<group_members_count(&(#[trigger] children[i]).1)<count,
+    ensures packing_rank(children)<count*count,
+{
+    children_rank(children,count);
+    let n=packing_member_total(children);
+    assert(n*(count-1)<count*count) by (nonlinear_arith) requires count>0,n<=count;
+}
+}
+
+type PhysicalChildren = Vec<(String, Vec<String>)>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn child_member_total(rows:Seq<(String,Vec<String>)>)->nat decreases rows.len(){
+    if rows.len()==0{0}else{rows[0].1@.len()+child_member_total(rows.drop_first())}
+}
+trait PackingSubdivision<V:ArchivedPackingRow>:PackingInstallIo<V>{
+    spec fn parted(self,parent:PathText,sizes:Map<String,u64>,capacity:u64)
+        ->(Self,RestoreResult<V,PhysicalChildren>);
+    spec fn named_members(names:Seq<String>)->V;
+    spec fn child_row(self,plan:&V,child:PathText,members:&V)->(Self,RestoreResult<V,V>);
+
+    fn measured_groups(&mut self,parent:&str,sizes:PhysicalSizes,capacity:u64)
+        ->(r:RestoreResult<V,PhysicalChildren>)
+        ensures (*final(self),r)==old(self).parted(parent@,sizes@,capacity),
+            r matches Ok(groups) ==> child_member_total(groups@)<=sizes@.dom().len()
+                && forall|i:int|0<=i<groups@.len() ==> 0<(#[trigger] groups@[i]).1@.len()<sizes@.dom().len();
+    fn measured_members(names:&[String])->(r:V)
+        ensures r==Self::named_members(names@),group_members_count(&r)==names@.len();
+    fn describe_measured_child(&mut self,plan:&V,child:&str,members:&V)->(r:RestoreResult<V,V>)
+        ensures (*final(self),r)==old(self).child_row(plan,child@,members),
+            r matches Ok(row) ==> group_members_count(&row)==group_members_count(members);
+}
+type PlannedPhysical<V> = Vec<(String,V)>;
+
+spec fn planned_children<V:ArchivedPackingRow,I:PackingSubdivision<V>>(
+    io:I,plan:&V,rows:Seq<(String,Vec<String>)>,out:Seq<(String,V)>,
+)->(I,RestoreResult<V,Seq<(String,V)>>) decreases rows.len(){
+    if rows.len()==0{(io,Ok(out))}
+    else{
+        let (child,members)=rows[0];
+        match io.child_row(plan,child@,&I::named_members(members@)){
+            (a,Err(e))=>(a,Err(e)),
+            (a,Ok(row))=>planned_children(a,plan,rows.drop_first(),out.push((child,row))),
+        }
+    }
+}
+spec fn split_packing_archive<V:ArchivedPackingRow,I:PackingSubdivision<V>>(
+    io:I,plan:&V,parent:PathText,archive:&I::Path,sizes:PhysicalSizes,capacity:u64,
+)->(I,RestoreResult<V,Seq<(String,V)>>){
+    match io.removed(archive){
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok(()))=>match a.parted(parent,sizes@,capacity){
+            (b,Err(e))=>(b,Err(e)),
+            (b,Ok(groups))=>planned_children(b,plan,groups@,Seq::empty()),
+        },
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+type PlannedPhysical<V> = Vec<(String,V)>;
+
+#[cfg(not(verus_keep_ghost))]
+trait PackingSubdivision<V: ArchivedPackingRow>: PackingInstallIo<V> {
+    fn measured_groups(&mut self,parent:&str,sizes:PhysicalSizes,capacity:u64)->RestoreResult<V,PhysicalChildren>;
+    fn measured_members(names:&[String])->V;
+    fn describe_measured_child(&mut self,plan:&V,child:&str,members:&V)->RestoreResult<V,V>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(io),match r{Ok(children)=>Ok(children@),Err(e)=>Err(e)})
+        ==planned_children(*old(io),plan,rows@,Seq::empty()),
+    r matches Ok(children) ==> children@.len()==rows@.len()
+        && packing_member_total(children@)==child_member_total(rows@)
+        && forall|j:int|0<=j<children@.len() ==>
+            group_members_count(&(#[trigger] children@[j]).1)==rows@[j].1@.len(),
+))]
+fn describe_physical_children<V:ArchivedPackingRow,I:PackingSubdivision<V>>(
+    io:&mut I,plan:&V,rows:&[(String,Vec<String>)],
+)->RestoreResult<V,PlannedPhysical<V>>{
+    let mut next=PlannedPhysical::new();
+    let mut i=0;
+    #[cfg(verus_keep_ghost)]
+    proof! {vstd::assert_seqs_equal!(rows@.skip(0),rows@);}
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=rows.len(),next@.len()==i,
+            packing_member_total(next@)+child_member_total(rows@.skip(i as int))==child_member_total(rows@),
+            forall|j:int|0<=j<i ==> group_members_count(&(#[trigger] next@[j]).1)==rows@[j].1@.len(),
+            planned_children(*old(io),plan,rows@,Seq::empty())==planned_children(*io,plan,rows@.skip(i as int),next@),
+        decreases rows.len()-i,
+    ))]
+    while i<rows.len(){
+        #[cfg(verus_keep_ghost)]
+        proof!{
+            reveal_with_fuel(planned_children,2);
+            reveal_with_fuel(child_member_total,2);
+            let tail=rows@.skip(i as int);
+            assert(tail[0]==rows@[i as int]);
+            assert(tail.drop_first()==rows@.skip(i as int+1));
+        }
+        let (child,members)=&rows[i];
+        let row=io.describe_measured_child(plan,child,&I::measured_members(members))?;
+        let name=child.clone();
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            packing_member_total_push(next@,name,row);
+        }
+        next.push((name,row));
+        i+=1;
+    }
+    Ok(next)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(io),match r{Ok(children)=>Ok(children@),Err(e)=>Err(e)})
+        ==split_packing_archive(*old(io),plan,parent@,&archive.path,archive.sizes,capacity),
+    r matches Ok(children) ==> packing_member_total(children@)<=archive.sizes@.dom().len()
+        && forall|i:int|0<=i<children@.len() ==> 0<group_members_count(&(#[trigger] children@[i]).1)<archive.sizes@.dom().len(),
+))]
+fn subdivide_packed_archive<V:ArchivedPackingRow,I:PackingSubdivision<V>>(
+    io:&mut I,plan:&V,parent:&str,archive:ArchivedPhysical<I::Path>,capacity:u64,
+)->RestoreResult<V,PlannedPhysical<V>>{
+    io.remove_packed(&archive.path)?;
+    let rows=io.measured_groups(parent,archive.sizes,capacity)?;
+    describe_physical_children(io,plan,&rows)
+}
+
+
+struct PhysicalQueue<V> {
+    plan: V,
+    original: Option<V>,
+    reserved: MemberNames,
+    outputs: Materialized<V>,
+}
+
+enum PhysicalProgress<V> {
+    Pending(PlannedPhysical<V>),
+    Complete(V),
+}
+
+struct PackingInputs<'a, V, I: PackingSubdivision<V>>
+where
+    V: ArchivedPackingRow,
+{
+    source: &'a str,
+    scratch: &'a I::Scratch,
+    snapshot: &'a Materialized<V>,
+    owners: &'a GroupOwners,
+    received: &'a V,
+    selected: &'a GroupSelections,
+    destination: &'a I::Path,
+    staging: &'a I::Path,
+    capacity: u64,
+    measure: bool,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type QueueState<V> = (V, Option<V>, Set<PathText>, Map<String, V>);
+type QueueProgress<V> = Result<Result<V, Seq<(String,V)>>, <V as ReleaseRow>::Fault>;
+
+spec fn physical_queue<V>(queue: &PhysicalQueue<V>) -> QueueState<V> {
+    (queue.plan, queue.original, queue.reserved.deep_view(), queue.outputs@)
+}
+
+spec fn advance_physical_shard<V: ArchivedPackingRow, I: PackingSubdivision<V>>(
+    io: I, inputs: &PackingInputs<V,I>, state: QueueState<V>, name: String, row: &V,
+) -> (I, QueueState<V>, QueueProgress<V>) {
+    let (plan, original, reserved, outputs) = state;
+    if plan.at("inherited"@).item(name@).is_some() || reserved.contains(name@) {
+        (io, state, Err(V::diagnostic("colliding measured compiler shard"@)))
+    } else {
+        match prepared_archive_manifest(row, inputs.snapshot, inputs.owners, inputs.received, name@) {
+            Err(e) => (io, state, Err(e)),
+            Ok((manifest, expected)) => {
+                let (a, plan, original, assembled) =
+                    assemble_packing_shard(io, plan, inputs.selected, name@, row, original);
+                let state = (plan, original, reserved, outputs);
+                match assembled {
+                    Err(e) => (a, state, Err(e)),
+                    Ok(output) => match emitted_archive(
+                        a, &plan, &output, inputs.scratch,
+                        manifest, &expected, inputs.capacity,
+                    ) {
+                        (b, Err(e)) => (b, state, Err(e)),
+                        (b, Ok(archive)) => {
+                            if archive.split && inputs.measure {
+                                let (c, children) = split_packing_archive(
+                                    b, &plan, name@, &archive.path, archive.sizes, inputs.capacity,
+                                );
+                                (c, state, match children { Ok(rows) => Ok(Err(rows)), Err(e) => Err(e) })
+                            } else {
+                                let (c, output, hashed) = hashed_archive(b, &archive, output);
+                                match hashed {
+                                    Err(e) => (c, state, Err(e)),
+                                    Ok(()) if !inputs.measure => {
+                                        let (d, linked) = linked_packing_output(
+                                            c, inputs.source@, &archive.path, inputs.destination, false, name@,
+                                        );
+                                        (d, state, match linked { Ok(()) => Ok(Ok(output)), Err(e) => Err(e) })
+                                    },
+                                    Ok(()) => {
+                                        let (d, linked) = linked_packing_output(
+                                            c, inputs.source@, &archive.path, inputs.staging, true, name@,
+                                        );
+                                        let reserved = reserved.insert(name@);
+                                        match linked {
+                                            Ok(()) => (d, (plan, original, reserved, outputs.insert(name, output)),
+                                                Ok(Err(Seq::empty()))),
+                                            Err(e) => (d, (plan, original, reserved, outputs), Err(e)),
+                                        }
+                                    },
+                                }
+                            }
+                        },
+                    },
+                }
+            },
+        }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(io), physical_queue(final(queue)),
+        match r {
+            Ok(PhysicalProgress::Pending(children)) => Ok(Err(children@)),
+            Ok(PhysicalProgress::Complete(output)) => Ok(Ok(output)),
+            Err(e) => Err(e),
+        }) == advance_physical_shard(*old(io), inputs, physical_queue(old(queue)), *name, row),
+    r matches Ok(PhysicalProgress::Pending(children)) ==> packing_rank(children@) < shard_work(row),
+))]
+fn pack_queued_shard<V: ArchivedPackingRow, I: PackingSubdivision<V>>(
+    io: &mut I, inputs: &PackingInputs<V,I>, queue: &mut PhysicalQueue<V>, name: &String, row: &V,
+) -> RestoreResult<V, PhysicalProgress<V>> {
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        reveal(advance_physical_shard);
+        reveal(physical_queue);
+    }
+    let inherited = queue.plan.get_field("inherited").has_field(name.as_str());
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(inherited == queue.plan.at("inherited"@).item(name@).is_some()); }
+    let collision = inherited || V::present(&queue.reserved, name.as_str());
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(collision == (inherited || queue.reserved.deep_view().contains(name@))); }
+    if collision {
+        return Err(V::problem("colliding measured compiler shard"));
+    }
+    let prepared = prepare_archive_manifest(row, inputs.snapshot, inputs.owners, inputs.received, name)?;
+    let mut output = assemble_pack_output(io, &mut queue.plan, inputs.selected, name, row, &mut queue.original)?;
+    let archive = emit_physical_archive(io, &queue.plan, &output, inputs.scratch, &prepared, inputs.capacity)?;
+    if archive.split && inputs.measure {
+        #[cfg(verus_keep_ghost)]
+        let archive_count: Ghost<nat> = verus_exec_expr!(Ghost(archive.sizes@.dom().len()));
+        let children = subdivide_packed_archive(io, &queue.plan, name, archive, inputs.capacity)?;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let archive_count = archive_count@;
+            assert(1 < archive_count <= group_members_count(row));
+            partition_rank_decreases(children@, archive_count);
+            let count = group_members_count(row);
+            assert(archive_count * archive_count <= count * count) by (nonlinear_arith)
+                requires archive_count <= count;
+        }
+        return Ok(PhysicalProgress::Pending(children));
+    }
+    digest_physical_archive(io, &mut output, &archive)?;
+    if !inputs.measure {
+        link_packing_output(io, inputs.source, &archive.path, inputs.destination, false, name)?;
+        return Ok(PhysicalProgress::Complete(output));
+    }
+    V::remember(&mut queue.reserved, name.clone());
+    link_packing_output(io, inputs.source, &archive.path, inputs.staging, true, name)?;
+    V::record(&mut queue.outputs, name, output);
+    #[cfg(verus_keep_ghost)]
+    proof! { positive_shard_work(row); reveal(packing_rank); }
+    Ok(PhysicalProgress::Pending(PlannedPhysical::new()))
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+proof fn positive_shard_work<V: ReleaseRow>(row: &V)
+    ensures shard_work(row) > 0,
+{
+    let count = group_members_count(row);
+    if count != 0 {
+        assert(count * count > 0) by (nonlinear_arith) requires count > 0;
+    }
+}
+
+proof fn pop_packing_rank<V: ReleaseRow>(prior: Seq<(String, V)>)
+    requires prior.len() > 0,
+    ensures packing_rank(prior) == packing_rank(prior.drop_last()) + shard_work(&prior.last().1),
+{
+    let last = seq![prior.last()];
+    vstd::assert_seqs_equal!(prior, prior.drop_last() + last);
+    vstd::assert_seqs_equal!(last.drop_first(), Seq::<(String,V)>::empty());
+    packing_rank_append(prior.drop_last(), last);
+    reveal_with_fuel(packing_rank, 2);
+}
+
+spec fn pack_pending_model<V: ArchivedPackingRow, I: PackingSubdivision<V>>(
+    io: I, inputs: &PackingInputs<V,I>, state: QueueState<V>, pending: Seq<(String,V)>,
+    group: PathText, publisher: Option<I::Publisher>,
+) -> Option<(I, RestoreResult<V,V>)>
+    decreases packing_rank(pending)
+{
+    if pending.len() == 0 {
+        Some(completed_packing_output(
+            io, inputs.source@, group, state.1, inputs.staging, inputs.destination, publisher, state.3,
+        ))
+    } else {
+        let (name, row) = pending.last();
+        match advance_physical_shard(io, inputs, state, name, &row) {
+            (a, _, Err(e)) => Some((a, Err(e))),
+            (a, _, Ok(Ok(output))) => Some((a, Ok(output))),
+            (a, next, Ok(Err(children))) => {
+                let remaining = pending.drop_last() + children;
+                if packing_rank(remaining) < packing_rank(pending) {
+                    pack_pending_model(a, inputs, next, remaining, group, publisher)
+                } else {
+                    None
+                }
+            },
+        }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    Some((*final(io), r)) == pack_pending_model(
+        *old(io), inputs, physical_queue(&old_queue), old_pending@, group@, publisher,
+    ),
+))]
+fn pack_pending_shards<V: ArchivedPackingRow, I: PackingSubdivision<V>>(
+    io: &mut I, inputs: &PackingInputs<V,I>, old_queue: PhysicalQueue<V>, old_pending: PlannedPhysical<V>,
+    group: &str, publisher: Option<I::Publisher>,
+) -> RestoreResult<V, V> {
+    let mut queue = old_queue;
+    let mut pending = old_pending;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant pack_pending_model(*io, inputs, physical_queue(&queue), pending@, group@, publisher)
+            == pack_pending_model(*old(io), inputs, physical_queue(&old_queue), old_pending@, group@, publisher),
+        decreases packing_rank(pending@),
+    ))]
+    loop {
+        #[cfg(verus_keep_ghost)]
+        let before: Ghost<Seq<(String,V)>> = verus_exec_expr!(Ghost(pending@));
+        #[cfg(verus_keep_ghost)]
+        proof! { reveal_with_fuel(pack_pending_model, 2); }
+        let Some((name, row)) = pending.pop() else {
+            return finish_packing_output(
+                io, inputs.source, group, queue.original, inputs.staging,
+                inputs.destination, publisher, queue.outputs,
+            );
+        };
+        match pack_queued_shard(io, inputs, &mut queue, &name, &row)? {
+            PhysicalProgress::Complete(output) => return Ok(output),
+            PhysicalProgress::Pending(mut children) => {
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    pop_packing_rank(before@);
+                    packing_rank_append(pending@, children@);
+                }
+                pending.append(&mut children);
+            }
+        }
+    }
+}
+
+struct PhysicalWorkspace<V, P, S> {
+    scratch: S,
+    snapshot: Materialized<V>,
+    stage: P,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait GroupArchiveIo<V: ArchivedPackingRow>:
+    PackingSubdivision<V> + GroupPlanIo<V, Path = <Self as PackingCycleIo<V>>::Path>
+{
+    type Parent: ?Sized;
+    spec fn as_parent(dest: &<Self as PackingCycleIo<V>>::Path) -> &Self::Parent;
+    spec fn parent_of(dest: &<Self as PackingCycleIo<V>>::Path) -> Option<&Self::Parent>;
+    spec fn created_scratch(self, parent: &Self::Parent, name: PathText)
+        -> (Self, RestoreResult<V, Self::Scratch>);
+    spec fn workspace_root(self) -> (Self, RestoreResult<V, <Self as PackingCycleIo<V>>::Path>);
+    spec fn packed_snapshot(self, root: &<Self as PackingCycleIo<V>>::Path,
+        scratch: &Self::Scratch, modules: &V, members: &[V])
+        -> (Self, RestoreResult<V, Materialized<V>>);
+    spec fn created_stage(self, scratch: &Self::Scratch)
+        -> (Self, RestoreResult<V, <Self as PackingCycleIo<V>>::Path>);
+    fn use_destination(dest: &<Self as PackingCycleIo<V>>::Path) -> (p: &Self::Parent)
+        ensures p == Self::as_parent(dest);
+    fn destination_parent(dest: &<Self as PackingCycleIo<V>>::Path) -> (p: Option<&Self::Parent>)
+        ensures p == Self::parent_of(dest);
+    fn open_packing_scratch(&mut self, parent: &Self::Parent, name: &str)
+        -> (r: RestoreResult<V, Self::Scratch>)
+        ensures (*final(self), r) == old(self).created_scratch(parent, name@);
+    fn current_build(&mut self) -> (r: RestoreResult<V, <Self as PackingCycleIo<V>>::Path>)
+        ensures (*final(self), r) == old(self).workspace_root();
+    fn packing_snapshot(&mut self, root: &<Self as PackingCycleIo<V>>::Path,
+        scratch: &Self::Scratch, modules: &V, members: &[V])
+        -> (r: RestoreResult<V, Materialized<V>>)
+        ensures (*final(self), r) == old(self).packed_snapshot(root, scratch, modules, members);
+    fn make_archive_stage(&mut self, scratch: &Self::Scratch)
+        -> (r: RestoreResult<V, <Self as PackingCycleIo<V>>::Path>)
+        ensures (*final(self), r) == old(self).created_stage(scratch);
+}
+
+spec fn opened_physical_workspace<V: ArchivedPackingRow, I: GroupArchiveIo<V>>(
+    io: I, dest: &<I as PackingCycleIo<V>>::Path, publish: bool, modules: &V, members: &[V],
+) -> (I, RestoreResult<V, PhysicalWorkspace<V, <I as PackingCycleIo<V>>::Path, I::Scratch>>) {
+    let parent = if publish { Some(I::as_parent(dest)) } else { I::parent_of(dest) };
+    match parent {
+        None => (io, Err(V::diagnostic("missing shard parent"@))),
+        Some(parent) => match io.created_scratch(parent, "lean-compiler-shard"@) {
+            (a, Err(e)) => (a, Err(e)),
+            (a, Ok(scratch)) => match a.workspace_root() {
+                (b, Err(e)) => (b, Err(e)),
+                (b, Ok(root)) => match b.packed_snapshot(&root, &scratch, modules, members) {
+                    (c, Err(e)) => (c, Err(e)),
+                    (c, Ok(snapshot)) => match c.created_stage(&scratch) {
+                        (d, Err(e)) => (d, Err(e)),
+                        (d, Ok(stage)) => (d, Ok(PhysicalWorkspace { scratch, snapshot, stage })),
+                    },
+                },
+            },
+        },
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait GroupArchiveIo<V: ArchivedPackingRow>:
+    PackingSubdivision<V> + GroupPlanIo<V, Path = <Self as PackingCycleIo<V>>::Path>
+{
+    type Parent: ?Sized;
+    fn use_destination(dest: &<Self as PackingCycleIo<V>>::Path) -> &Self::Parent;
+    fn destination_parent(dest: &<Self as PackingCycleIo<V>>::Path) -> Option<&Self::Parent>;
+    fn open_packing_scratch(&mut self, parent: &Self::Parent, name: &str) -> RestoreResult<V, Self::Scratch>;
+    fn current_build(&mut self) -> RestoreResult<V, <Self as PackingCycleIo<V>>::Path>;
+    fn packing_snapshot(&mut self, root: &<Self as PackingCycleIo<V>>::Path,
+        scratch: &Self::Scratch, modules: &V, members: &[V]) -> RestoreResult<V, Materialized<V>>;
+    fn make_archive_stage(&mut self, scratch: &Self::Scratch)
+        -> RestoreResult<V, <Self as PackingCycleIo<V>>::Path>;
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    (*final(io), r) == opened_physical_workspace(*old(io), dest, publish, modules, members),
+))]
+fn open_physical_workspace<V: ArchivedPackingRow, I: GroupArchiveIo<V>>(
+    io: &mut I, dest: &<I as PackingCycleIo<V>>::Path, publish: bool, modules: &V, members: &[V],
+) -> RestoreResult<V, PhysicalWorkspace<V, <I as PackingCycleIo<V>>::Path, I::Scratch>> {
+    let parent = if publish { Some(I::use_destination(dest)) } else { I::destination_parent(dest) };
+    let Some(parent) = parent else { return Err(V::problem("missing shard parent")); };
+    let scratch = io.open_packing_scratch(parent, "lean-compiler-shard")?;
+    let root = io.current_build()?;
+    // Reuse one validated snapshot even when a child overflows again.
+    let snapshot = io.packing_snapshot(&root, &scratch, modules, members)?;
+    let stage = io.make_archive_stage(&scratch)?;
+    Ok(PhysicalWorkspace { scratch, snapshot, stage })
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn archived_physical_group<V, I>(
+    io: I, source: &str, plan: V, received: &V, modules: &V, group: PathText,
+    dest: <I as PackingCycleIo<V>>::Path, measure: bool, publisher: Option<I::Publisher>,
+    result: (I, RestoreResult<V, V>),
+) -> bool
+where V: ArchivedPackingRow + for<'a> GroupPackingPlan<'a>,
+    for<'a> BuildRoots<'a>: OutputPaths, I: GroupArchiveIo<V>,
+{
+    match group_packing_inputs(io, &plan, received, group, &dest, publisher.is_some()) {
+        (a, Err(e)) => result == (a, Err(e)),
+        (a, Ok((row, selected, owners, reserved, capacity, members))) =>
+            match opened_physical_workspace(a, &dest, publisher.is_some(), modules, members) {
+                (b, Err(e)) => result == (b, Err(e)),
+                (b, Ok(work)) => exists |keys: GroupSelections, ownership: GroupOwners, name: String|
+                    keys.deep_view() == selected && ownership.deep_view() == owners &&
+                    name == V::owned(group) && Some(result) == #[trigger] pack_pending_model(
+                        b,
+                        &PackingInputs {
+                            source, scratch: &work.scratch, snapshot: &work.snapshot, owners: &ownership,
+                            received, selected: &keys, destination: &dest, staging: &work.stage, capacity, measure,
+                        },
+                        (plan, None, reserved, Map::empty()), seq![(name, row)], group, publisher,
+                    ),
+            },
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    archived_physical_group(*old(io),source,plan,received,modules,group@,dest,measure,publisher,(*final(io),r)),
+))]
+fn archive_physical_group<V, I>(
+    io: &mut I, source: &str, plan: V, received: &V, modules: &V, group: &str,
+    dest: <I as PackingCycleIo<V>>::Path, measure: bool, publisher: Option<I::Publisher>,
+) -> RestoreResult<V, V>
+where
+    V: ArchivedPackingRow + for<'a> GroupPackingPlan<'a>,
+    for<'a> BuildRoots<'a>: OutputPaths,
+    I: GroupArchiveIo<V>,
+{
+    let publish = publisher.is_some();
+    let setup = prepare_group_packing(io, &plan, received, group, &dest, publish)?;
+    let workspace = open_physical_workspace(io, &dest, publish, modules, setup.members)?;
+    let PreparedPhysicalShard { row, selected, owners, reserved, capacity, .. } = setup;
+    let inputs = PackingInputs {
+        source, scratch: &workspace.scratch, snapshot: &workspace.snapshot,
+        owners: &owners, received, selected: &selected, destination: &dest,
+        staging: &workspace.stage, capacity, measure,
+    };
+    let initial = V::owned_member(group);
+    let queue = PhysicalQueue { plan, original: None, reserved, outputs: Materialized::new() };
+    let pending = vec![(initial, row)];
+    #[cfg(verus_keep_ghost)]
+    let witness: Ghost<(I, QueueState<V>, Seq<(String,V)>, Option<I::Publisher>)> = verus_exec_expr!(Ghost((*io, physical_queue(&queue), pending@, publisher)));
+    let result = pack_pending_shards(io, &inputs, queue, pending, group, publisher);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        let (host, state, pending, publish) = witness@;
+        assert(Some((*io, result)) == pack_pending_model(host, &inputs, state, pending, group@, publish));
+        assert(state.1.is_none() && state.3 == Map::empty());
+        assert(pending.len() == 1 && pending[0].0 == V::owned(group@));
+        reveal(archived_physical_group);
+        let starting = group_packing_inputs(*old(io), &state.0, received, group@, &dest, publish.is_some());
+        assert(starting.1.is_ok());
+        let (row, keys, ownership, reserved, capacity, members) = starting.1->Ok_0;
+        assert(opened_physical_workspace(starting.0, &dest, publish.is_some(), modules, members) == (host, Ok(workspace)));
+        assert(pending == seq![(V::owned(group@), row)]);
+        assert(state == (state.0, None, reserved, Map::empty()));
+        assert(selected.deep_view() == keys && owners.deep_view() == ownership);
+        assert(exists |keys: GroupSelections, ownership: GroupOwners, name: String|
+            keys.deep_view() == selected.deep_view() && ownership.deep_view() == owners.deep_view() &&
+            name == V::owned(group@) && Some((*io, result)) == #[trigger] pack_pending_model(
+                host, &PackingInputs { source, scratch: &workspace.scratch, snapshot: &workspace.snapshot,
+                    owners: &ownership, received, selected: &keys, destination: &dest,
+                    staging: &workspace.stage, capacity, measure },
+                state, seq![(name,row)], group@, publish)) by {
+            let keys = selected; let ownership = owners; let name = V::owned(group@);
+            assert(PackingInputs { source, scratch: &workspace.scratch, snapshot: &workspace.snapshot,
+                owners: &ownership, received, selected: &keys, destination: &dest,
+                staging: &workspace.stage, capacity, measure } == inputs);
+        }
+    }
+    result
+}
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -37431,9 +38951,237 @@ pub mod runtime {
         )
     }
 
+    struct PhysicalPacking;
+
+    impl<'a> GroupUnitRows<'a> for Value {
+        // verus-boundary a88a440b1ec9b59f9ef91365ec6a83d10dacc10db7b403de8d7307724ecd344f Record the original checked cache identifier and digest under the unit key.
+        fn assign_selected(selected: &mut GroupSelections, name: &String, id: &str, digest: &str) {
+            selected.insert(name.clone(), (id.to_owned(), digest.to_owned()));
+        }
+        // verus-boundary 08d3d780bad1bba07cbe7fd8331994ba79e4b3e269fa448b9b1b282652b78ec9 Retain the last unit visited for the exact member key in the native tree map.
+        fn assign_owner(owners: &mut GroupOwners, name: &str, unit: &String) {
+            owners.insert(name.to_owned(), unit.clone());
+        }
+    }
+
+    impl<'a> GroupPackingPlan<'a> for Value {
+        // verus-boundary d510ee381cea8fe483f69cb5abdac2fa1f021bdc5144c2aea3ab2e60a2e9193d View the original borrowed BTreeSet as the exact output names.
+        fn pack_names<'b>(names: &'b BuildRoots<'a>) -> &'b BuildRoots<'a> {
+            names
+        }
+        // verus-boundary 63a0bc0d67694293cb58bd7d9ebcbdb4b10285ad0e89eeda484925cde0420c83 Copy keys from the native JSON object in order and remove the original group.
+        fn reserve_peers(shards: &'a Value, group: &str) -> Result<MemberNames> {
+            let mut names = shards.as_object().ok_or("missing shards")?
+                .keys().cloned().collect::<BTreeSet<_>>();
+            names.remove(group);
+            Ok(names)
+        }
+    }
+
+    impl GroupPackingHost<Value> for PhysicalPacking {
+        type Path = PathBuf;
+        // verus-boundary f8f25b5b56515343eb59086f7dec035a96244f4076997f58e79f96a4aec05a02 Return the original native try_exists observation or its error.
+        fn pack_exists(&mut self, dest: &PathBuf) -> Result<bool> {
+            Ok(dest.try_exists()?)
+        }
+        // verus-boundary d25aa2b60bf48a7f9503d12ba992e21a6619ebadacae8843e72c220700c35819 Ask native symlink_metadata whether the named path itself is a directory.
+        fn packing_directory(&mut self, name: &str) -> Result<bool> {
+            Ok(fs::symlink_metadata(name)?.is_dir())
+        }
+    }
+
+    impl GroupPlanIo<Value> for PhysicalPacking {
+        // verus-boundary 9c9fbec9b1de7f40af50078cffee78cb0371f73c1bbe1800042360f2d34b11e5 Pass the unmodified plan, group and members to the existing physical row producer.
+        fn planned_shard(&mut self, plan: &Value, group: &str, members: &Value) -> Result<Value> {
+            crate::compiler_receipts::runtime::physical_row(plan, group, members)
+        }
+    }
+
+    impl PackingManifestRow for Value {
+        // verus-boundary a1de9c3da6908b870d17e9c81e58f3c4e5dbc1d572aed1361468d459af9ff6a8 Compare the complete native JSON values.
+        fn exact_json(&self, other: &Self) -> bool {
+            self == other
+        }
+        // verus-boundary 361ef690dfe18eceffb11e6bb62085b6dddc9b1948e42ae80a686693c1a0f458 Copy the original UTF-8 name into an owned string.
+        fn owned_member(name: &str) -> String {
+            name.to_owned()
+        }
+        // verus-boundary e4648bd223a3b561d9773c12f2cd2991c7076cb3097212c5acf783e4e2bb463d Borrow the original snapshot row by its native map key.
+        fn snapshot_row<'a>(snapshot: &'a Materialized<Self>, name: &str) -> Option<&'a Self> {
+            snapshot.get(name)
+        }
+        // verus-boundary 365d88992ccbe47ad538b2163bbb22d55bda38bf1dc184be9ce6cbce66dda9c4 Borrow the native owner entry by its member key.
+        fn member_owner<'a>(owners: &'a GroupOwners, name: &str) -> Option<&'a String> {
+            owners.get(name)
+        }
+        // verus-boundary bee153f32ea88c6d0198db38a4a6c66668b04742645faf80445da246936cdf54 Encode the three receipt fields in order with native JSON indexing.
+        fn packing_origin(receipt: &Self) -> Self {
+            json!([receipt["cache_id"], receipt["sha256"], receipt["bytes"]])
+        }
+        // verus-boundary ea11e821505b35b16ccebac0fdd369d844560b4be6126f4cba1fce9c84611b38 Encode the exact group and ordered origins in the assembly object.
+        fn packing_assembly(group: &str, origins: &Materialized<Self>) -> Self {
+            json!({"group":group,"origins":origins})
+        }
+        // verus-boundary f34668aad80d6280e834346643a313914a9cde1277f086e60ebac8798a20dc86 Borrow the first row by native tree order without altering the key set.
+        fn first_manifest_row(rows: &mut Materialized<Self>) -> Option<&mut Self> {
+            rows.first_entry().map(|row| row.into_mut())
+        }
+    }
+
+    impl PackingCycleIo<Value> for PhysicalPacking {
+        type Path = PathBuf;
+        type Scratch = Scratch;
+        type Hash = Sha256;
+        // verus-boundary 98ce37dda475e855c0d7b61d8a68e0e104206e0d2a4578b895d036f7e52d6b0b Use the original gzip tar emitter and collect its measured entry sizes.
+        fn emit_physical(&mut self, scratch: &Scratch, manifest: &Materialized<Value>, fp: &str)
+            -> Result<(PathBuf, PhysicalSizes)>
+        {
+            let mut sizes = BTreeMap::new();
+            let archive = write_compiler_archive(scratch, manifest, fp, Some(&mut sizes))?;
+            Ok((archive, sizes))
+        }
+        // verus-boundary 02fda01c0351d695b5a980dae13696778dc0c813199b05cac0f422e91099a994 Open the original archive and read its compiler origins with the existing reader.
+        fn archive_origin(&mut self, path: &PathBuf) -> Result<Value> {
+            crate::compiler_receipts::runtime::origin(fs::File::open(path)?)
+        }
+        // verus-boundary 1e90998ccea219870ff9b00ed1976232e51e4dc25dfbf385a257cad486e5b1a0 Validate origins and asset with the existing physical receipt validator.
+        fn admit_origin(&mut self, plan: &Value, observed: &Value, asset: &str) -> Result<()> {
+            crate::compiler_receipts::runtime::Physical::default().add(plan, observed, asset)?;
+            Ok(())
+        }
+        // verus-boundary 6303decb85d1817ef942bd899db060b9e457fb77a5725e2f0ba132c375ea90ef Return the length observed from native archive metadata.
+        fn archive_bytes(&mut self, path: &PathBuf) -> Result<u64> {
+            Ok(fs::metadata(path)?.len())
+        }
+        // verus-boundary 88195ddab1a378415c9aa5bcefb166849183e91fd4160f74be96150f6f26ec17 Return the number of entries in the native manifest tree.
+        fn member_count(manifest: &Materialized<Value>) -> usize {
+            manifest.len()
+        }
+        // verus-boundary 3a2806fd0f265aaa2c615bcace1120d1c4621a0cc052b5c9653ff484519ec0c4 Reopen the archive and stream the original bytes to the standard SHA-256 implementation.
+        fn hash_archive(&mut self, path: &PathBuf) -> Result<(u64, Sha256)> {
+            let mut digest = Sha256::new();
+            let bytes = std::io::copy(&mut fs::File::open(path)?, &mut digest)?;
+            Ok((bytes, digest))
+        }
+        // verus-boundary 97d83a7bf65239e4e14e2c897276f0de5c6a01d4a56d48e354fa8b1ecd502003 Format the digest as the original lowercase hexadecimal string.
+        fn digest(hash: Sha256) -> String {
+            format!("{:x}", hash.finalize())
+        }
+        // verus-boundary 415a990997b6ddaf5d0d47419900cb25a460a3e17ad7b6945bd1519f62022b1b Encode the verified measurement fields in the original JSON row.
+        fn measured_row(row: &mut Value, size: u64, digest: &str, sizes: &PhysicalSizes, split: bool) {
+            row["bytes"] = json!(size);
+            row["sha256"] = json!(digest);
+            row["module_sizes"] = json!(sizes);
+            row["split_required"] = json!(split);
+        }
+    }
+
+    impl ArchivedPackingRow for Value {
+        // verus-boundary 70d3f7dc209091691bc3f91a373dd5c692f8aa5005a2729bd914d0ca6c1652e8 Encode a single native JSON shard under its exact name.
+        fn pack_shard_slot(name: &str, row: &Self) -> Self {
+            json!({(name):row})
+        }
+    }
+
+    impl PackedAssemblyIo<Value> for PhysicalPacking {
+        // verus-boundary 702104260a309eabdbdfad905398da816b66332c42484456986c8aaa360ea5cb Forward the selected inputs and plan to the existing ordered receipt assembly.
+        fn assemble_shards(&mut self, plan: &Value, selected: &GroupSelections, partial: bool)
+            -> Result<Value>
+        {
+            crate::compiler_receipts::runtime::assembly_rows(plan, selected, partial)
+        }
+    }
+
+    impl PackingInstallIo<Value> for PhysicalPacking {
+        type Publisher = ShardPublisher;
+        // verus-boundary 0658f7dd1764f87fa5779cdb64c2eca92ed300887504f89d56f136e3a7a59345 Reuse the native checkout check with the original source.
+        fn recheck_packing_source(&mut self, source: &str) -> Result<()> {
+            verify_checkout(source)
+        }
+        // verus-boundary cba017f67d9060a18b16504ac780908d4de36eca795628c47525d1727a64a082 Create the native hard link and propagate its first error.
+        fn link_packed(&mut self, path: &PathBuf, dest: &PathBuf) -> Result<()> {
+            Ok(fs::hard_link(path, dest)?)
+        }
+        // verus-boundary 1071dbaccf90f03b3abcc4f5c6c8092b16b3477cf6d6e355ed5986c2e50d6855 Remove only the supplied native archive path.
+        fn remove_packed(&mut self, path: &PathBuf) -> Result<()> {
+            Ok(fs::remove_file(path)?)
+        }
+        // verus-boundary c940d49a892617139d5874c76925e6b9c043fb67cce1f789cf16b3da74cc2bfb Append the exact staging leaf using native path semantics.
+        fn append_pack_path(dir: &PathBuf, leaf: &str) -> PathBuf {
+            dir.join(leaf)
+        }
+        // verus-boundary 8de1e30c81b0d6f56c155422a162c245af3d20c50673b20c24693ce0ecbd4534 Forward the completed ordered outputs to the proved shard publisher.
+        fn publish_shard_outputs(&mut self, publisher: ShardPublisher, group: &str, initial: &Value,
+            stage: &PathBuf, rows: &mut Materialized<Value>) -> Result<()>
+        {
+            publisher.publish(group, initial, stage, rows)
+        }
+        // verus-boundary 79a61b4c4bc7d2ea3e4beef6b423fafbb1781d1d3b5ddc8b8e6040c7b373e719 Rename the native staging directory with the original no-replace flag.
+        fn rename_pack_stage(&mut self, stage: &PathBuf, dest: &PathBuf) -> Result<()> {
+            use rustix::fs::{CWD, RenameFlags, renameat_with};
+            renameat_with(CWD, stage, CWD, dest, RenameFlags::NOREPLACE)?;
+            Ok(())
+        }
+        // verus-boundary 3874231e32c872a37552920994bd48036c1e1a3ea117dabd096df5694eaa53ea Encode the completed native tree map as the original JSON result.
+        fn pack_outputs(rows: Materialized<Value>) -> Value {
+            json!(rows)
+        }
+    }
+
+    impl PackingSubdivision<Value> for PhysicalPacking {
+        // verus-boundary cd86caa9c1d8c11cc53c7b786f4dae7296cfd95138309682d06d2d5e14c47be6 Use the shard planner's checked smaller partition and retain its native key order.
+        fn measured_groups(&mut self, parent: &str, sizes: PhysicalSizes, capacity: u64)
+            -> Result<PhysicalChildren>
+        {
+            Ok(crate::shard_plan::runtime::measured_children(parent, sizes, capacity)?
+                .into_iter().collect())
+        }
+        // verus-boundary f3a2b626b739b699279e5f34e97e729768136e84643243628e01d0b566c4193c Encode the child membership in its original order.
+        fn measured_members(names: &[String]) -> Value {
+            json!(names)
+        }
+        // verus-boundary 354314cb6885b1b399ef038fd1b33e8d73f31548448c46b42de68499aba0e462 Describe the original child name and ordered members using the existing physical row producer.
+        fn describe_measured_child(&mut self, plan: &Value, child: &str, members: &Value) -> Result<Value> {
+            crate::compiler_receipts::runtime::physical_row(plan, child, members)
+        }
+    }
+
+    impl GroupArchiveIo<Value> for PhysicalPacking {
+        type Parent = std::path::Path;
+        // verus-boundary 82076d3cd151d623568a2cbfe1932612425a7f5b62ebe45d6ef15093ccbb6126 Borrow the original native destination path.
+        fn use_destination(dest: &PathBuf) -> &Self::Parent {
+            dest.as_path()
+        }
+        // verus-boundary 07905d9e565038458902ba7d37969761ff412e31ab673f2a57d47463dfb50561 Borrow the native parent or return the original absence.
+        fn destination_parent(dest: &PathBuf) -> Option<&Self::Parent> {
+            dest.parent()
+        }
+        // verus-boundary 97acd58c688d17dafa4fbb4f483435e29fc4164eb081aaaf5e9adbc1f9a562ed Create the original private scratch directory at the computed parent.
+        fn open_packing_scratch(&mut self, parent: &Self::Parent, name: &str) -> Result<Scratch> {
+            Scratch::named(parent, name)
+        }
+        // verus-boundary adfa8c81cb7c3cfb651ca44cb13c6cea5cd0d67837d87c7ad85faa67b376607b Read the working directory and append the actual Lake build root.
+        fn current_build(&mut self) -> Result<PathBuf> {
+            Ok(env::current_dir()?.join(".lake/build"))
+        }
+        // verus-boundary 5f7fbca018da3710bd81332ff2cf33c90b4167509fb64970a4d7f09455a3dfad Create the one snapshot using the existing verified packing manifest.
+        fn packing_snapshot(&mut self, root: &PathBuf, scratch: &Scratch, modules: &Value,
+            members: &[Value]) -> Result<Materialized<Value>>
+        {
+            pack_manifest(root, scratch, modules, members)
+        }
+        // verus-boundary f1e8d0b2529d61ab215a92c064ec8a0911009ee673e58af92cdaedd82c842a33 Create the native archives staging directory with the original name.
+        fn make_archive_stage(&mut self, scratch: &Scratch) -> Result<PathBuf> {
+            let stage = scratch.0.join("archives");
+            fs::create_dir(&stage)?;
+            Ok(stage)
+        }
+    }
+
+    // verus-boundary 7ac6e08ae2ae60097ed8242207915f7963c209ddef8a879595a38a19588d1aae Bind the checked pack-group control flow to native files and publication.
     fn pack_group(
         source: &str,
-        mut plan: Value,
+        plan: Value,
         received: &Value,
         modules: &Value,
         group: &str,
@@ -37441,174 +39189,419 @@ pub mod runtime {
         measure: bool,
         publisher: Option<ShardPublisher>,
     ) -> Result<Value> {
-        use crate::compiler_receipts::runtime::{
-            Physical, Selected, assembly_rows, origin, physical_row,
-        };
-        let capacity = plan["capacity"]
-            .as_u64()
-            .filter(|n| *n > 0)
-            .ok_or("invalid compiler capacity")?;
-        if plan["compiler_dag"]["coherent"] != true
-            || plan["inherited"].get(group).is_some()
-            || (publisher.is_none() && dest.try_exists()?)
-            || !fs::symlink_metadata(".lake")?.is_dir()
+        archive_physical_group(&mut PhysicalPacking, source, plan, received, modules, group,
+            dest, measure, publisher)
+    }
+
+    #[cfg(test)]
+    mod physical_packing_tests {
+mod simulated_shards {
+    use super::*;
+    pub mod runtime {
+        use super::*;
+        pub fn measured_children(parent: &str, sizes: BTreeMap<String, u64>, capacity: u64)
+            -> Result<BTreeMap<String, Vec<String>>>
         {
-            return Err("expected new coherent compiler shard and vacant destination".into());
+            event(json!(["split", parent, sizes, capacity]))?;
+            let mut members = sizes.into_keys().collect::<Vec<_>>();
+            let tail = members.pop().unwrap();
+            let last = if shape() == 8 { "reserved".to_owned() } else { format!("{parent}.z") };
+            Ok(BTreeMap::from([(format!("{parent}.a"), members), (last, vec![tail])]))
         }
-        let row = plan["shards"]
-            .get(group)
-            .ok_or("unknown compiler group")?
-            .clone();
-        let members = row["members"]
-            .as_array()
-            .ok_or("missing compiler members")?;
-        let mut selected = Selected::new();
-        let mut owners = BTreeMap::new();
-        let names = members
-            .iter()
-            .map(|v| v.as_str().ok_or("invalid member"))
-            .collect::<std::result::Result<BTreeSet<_>, _>>()?;
-        if names.len() != members.len() || names.is_empty() || row["artifact_kind"] != "compiler" {
-            return Err("invalid physical compiler members".into());
-        }
-        for (key, unit) in plan["compiler_dag"]["units"]
-            .as_object()
-            .ok_or("missing compiler units")?
-        {
-            let unit_members = unit["members"].as_array().ok_or("missing unit members")?;
-            if !unit_members
-                .iter()
-                .any(|name| name.as_str().is_some_and(|n| names.contains(n)))
-            {
-                continue;
-            }
-            let receipt = &received[key];
-            let id = field(receipt, "cache_id")?;
-            let sha = field(receipt, "sha256")?;
-            selected.insert(key.clone(), (id.to_owned(), sha.to_owned()));
-            for name in unit_members {
-                owners.insert(
-                    name.as_str().ok_or("invalid compiler member")?.to_owned(),
-                    key.clone(),
-                );
-            }
-        }
-        let planned = physical_row(&plan, group, &row["members"])?;
-        if planned["fingerprint"] != row["fingerprint"] || planned["key"] != row["key"] {
-            return Err("compiler shard differs from planned input keys".into());
-        }
-        let mut reserved = plan["shards"]
-            .as_object()
-            .ok_or("missing shards")?
-            .keys()
-            .cloned()
-            .collect::<BTreeSet<_>>();
-        reserved.remove(group);
-        let parent = if publisher.is_some() {
-            dest.as_path()
+    }
+}
+
+    use super::*;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Cursor, Write};
+use std::path::{Path, PathBuf};
+
+type Rows = BTreeMap<String, Value>;
+
+#[derive(Default)]
+struct World {
+    events: Vec<Value>,
+    fault: usize,
+    shape: usize,
+    named: Rows,
+    files: BTreeSet<PathBuf>,
+}
+
+thread_local! {
+    static WORLD: std::cell::RefCell<World> = Default::default();
+}
+
+fn event(args: Value) -> Result<()> {
+    WORLD.with_borrow_mut(|world| {
+        world.events.push(args);
+        if world.fault == world.events.len() {
+            Err(format!("fault {} in {}", world.fault, world.events.last().unwrap()[0]).into())
         } else {
-            dest.parent().ok_or("missing shard parent")?
-        };
-        let scratch = Scratch::named(parent, "lean-compiler-shard")?;
-        let root = env::current_dir()?.join(".lake/build");
-        // Reuse one validated snapshot even when a child overflows again.
-        let snapshot = pack_manifest(&root, &scratch, &modules, members)?;
-        let staging = scratch.0.join("archives");
-        fs::create_dir(&staging)?;
-        let mut outputs = BTreeMap::new();
-        let mut original = None;
-        let mut pending = vec![(group.to_owned(), row)];
-        while let Some((name, shard)) = pending.pop() {
-            if plan["inherited"].get(&name).is_some() || reserved.contains(&name) {
-                return Err("colliding measured compiler shard".into());
-            }
-            let mut origins = BTreeMap::new();
-            let mut manifest = BTreeMap::new();
-            for member in shard["members"].as_array().ok_or("missing members")? {
-                let module = member.as_str().ok_or("invalid compiler member")?;
-                manifest.insert(
-                    module.to_owned(),
-                    snapshot
-                        .get(module)
-                        .ok_or("unknown measured member")?
-                        .clone(),
-                );
-                if let Some(unit) = owners.get(module) {
-                    let receipt = &received[unit];
-                    origins.insert(
-                        unit,
-                        json!([receipt["cache_id"], receipt["sha256"], receipt["bytes"]]),
-                    );
-                }
-            }
-            let assembly = json!({"group":name,"origins":origins});
-            manifest.first_entry().ok_or("empty shard")?.get_mut()["compiler_assembly"] =
-                assembly.clone();
-            let mut expected = assembly;
-            expected["members"] = shard["members"].clone();
-            plan["shards"] = json!({(name.clone()):shard});
-            let rows = assembly_rows(&plan, &selected, false)?;
-            let mut output = rows[&name].clone();
-            if original.is_none() {
-                if shard.get("assembly").is_some()
-                    && (shard["assembly"] != output["assembly"]
-                        || shard["asset"] != output["asset"])
-                {
-                    return Err("compiler shard assembly differs from selected outputs".into());
-                }
-                original = Some(output.clone());
-            }
-            let fp = field(&output, "fingerprint")?;
-            let mut sizes = BTreeMap::new();
-            let archive = write_compiler_archive(&scratch, &manifest, fp, Some(&mut sizes))?;
-            let observed = origin(fs::File::open(&archive)?)?;
-            if observed != expected {
-                return Err("physical compiler origins changed during packing".into());
-            }
-            Physical::default().add(&plan, &observed, field(&output, "asset")?)?;
-            let bytes = fs::metadata(&archive)?.len();
-            let split = crate::shard_plan::split_required(manifest.len(), bytes, capacity);
-            if split && measure {
-                fs::remove_file(archive)?;
-                for (child, members) in
-                    crate::shard_plan::runtime::measured_children(&name, sizes, capacity)?
-                {
-                    let child_row = physical_row(&plan, &child, &json!(members))?;
-                    pending.push((child, child_row));
-                }
-                continue;
-            }
-            let mut digest = Sha256::new();
-            if std::io::copy(&mut fs::File::open(&archive)?, &mut digest)? != bytes {
-                return Err("compiler archive changed during packing".into());
-            }
-            output["bytes"] = json!(bytes);
-            output["sha256"] = json!(format!("{:x}", digest.finalize()));
-            output["module_sizes"] = json!(sizes);
-            output["split_required"] = json!(split);
-            if !measure {
-                verify_checkout(&source)?;
-                fs::hard_link(archive, dest)?;
-                return Ok(output);
-            }
-            reserved.insert(name.clone());
-            fs::hard_link(&archive, staging.join(format!("{name}.tar.gz")))?;
-            fs::remove_file(archive)?;
-            outputs.insert(name, output);
+            Ok(())
         }
+    })
+}
+
+fn shape() -> usize { WORLD.with_borrow(|world| world.shape) }
+
+struct Scratch(PathBuf);
+
+mod fs {
+    use super::*;
+    pub struct File;
+    impl File {
+        pub fn open(path: &Path) -> Result<Cursor<Vec<u8>>> {
+            event(json!(["open", path]))?;
+            let bytes = WORLD.with_borrow(|world| {
+                let count = world.named.len();
+                if world.shape == 6 { 1 } else { count * 2 }
+            });
+            Ok(Cursor::new((0..bytes as u8).collect()))
+        }
+    }
+    pub struct Metadata(u64);
+    impl Metadata { pub fn len(self) -> u64 { self.0 } }
+    pub fn metadata(path: &Path) -> Result<Metadata> {
+        event(json!(["metadata", path]))?;
+        let length = WORLD.with_borrow(|world| world.named.len() as u64 * 2);
+        Ok(Metadata(length))
+    }
+    pub fn hard_link(path: impl AsRef<Path>, target: impl AsRef<Path>) -> Result<()> {
+        let (path, target) = (path.as_ref(), target.as_ref());
+        event(json!(["link", path, target]))?;
+        WORLD.with_borrow_mut(|world| {
+            if !world.files.contains(path) || !world.files.insert(target.to_owned()) {
+                Err("link conflict".into())
+            } else { Ok(()) }
+        })
+    }
+    pub fn remove_file(path: impl AsRef<Path>) -> Result<()> {
+        let path = path.as_ref();
+        event(json!(["remove", path]))?;
+        WORLD.with_borrow_mut(|world| {
+            if world.files.remove(path) { Ok(()) } else { Err("missing archive".into()) }
+        })
+    }
+}
+
+
+#[derive(Default)]
+struct Physical;
+impl Physical {
+    fn add(self, plan: &Value, value: &Value, asset: &str) -> Result<()> {
+        event(json!(["admit", plan["shards"], value, asset]))
+    }
+}
+
+#[derive(Default)]
+struct Sha256(Vec<u8>);
+impl Sha256 {
+    fn new() -> Self { Self::default() }
+    fn finalize(self) -> u64 {
+        self.0.into_iter().fold(0u64, |n, byte| n.wrapping_mul(257) + u64::from(byte))
+    }
+}
+impl Write for Sha256 {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.extend(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+}
+
+
+fn assembly_rows(plan: &Value, selected: &Selected, partial: bool) -> Result<Value> {
+    event(json!(["assemble", plan["shards"], selected, partial]))?;
+    let (name, row) = plan["shards"].as_object().unwrap().iter().next().unwrap();
+    let fp = if shape() == 9 { Value::Null } else { json!(format!("fp-{name}")) };
+    let asset = if shape() == 10 { Value::Null } else { json!(format!("asset-{name}")) };
+    Ok(json!({(name):{"assembly": {"name":name}, "asset":asset, "fingerprint":fp, "members":row["members"]}}))
+}
+
+fn physical_row(plan: &Value, child: &str, members: &Value) -> Result<Value> {
+    event(json!(["child", plan["shards"], child, members]))?;
+    Ok(json!({"members": members}))
+}
+
+fn write_compiler_archive(scratch: &Scratch, manifest: &Rows, fp: &str,
+                         sizes: Option<&mut BTreeMap<String, u64>>) -> Result<PathBuf> {
+    event(json!(["emit", scratch.0, manifest, fp]))?;
+    if let Some(sizes) = sizes {
+        sizes.extend(manifest.keys().map(|name| (name.clone(), 2)));
+    }
+    WORLD.with_borrow_mut(|world| {
+        world.named = manifest.clone();
+        let path = scratch.0.join(fp);
+        world.files.insert(path.clone());
+        Ok(path)
+    })
+}
+
+fn origin(_: Cursor<Vec<u8>>) -> Result<Value> {
+    event(json!(["origin"]))?;
+    if shape() == 5 { return Ok(Value::Null); }
+    WORLD.with_borrow(|world| {
+        let mut assembly = world.named.first_key_value().unwrap().1["compiler_assembly"].clone();
+        assembly["members"] = json!(world.named.keys().collect::<Vec<_>>());
+        Ok(assembly)
+    })
+}
+
+fn verify_checkout(source: &str) -> Result<()> { event(json!(["checkout", source])) }
+
+struct ShardPublisher;
+impl ShardPublisher {
+    fn publish(self, group: &str, initial: &Value, stage: &Path, outputs: &mut Rows) -> Result<()> {
+        event(json!(["publish", group, initial, stage, outputs]))?;
+        outputs.values_mut().for_each(|row| row["uploaded"] = json!(true));
+        event(json!(["published"]))
+    }
+}
+
+mod rustix {
+    pub mod fs {
+        use super::super::*;
+        pub const CWD: () = ();
+        pub enum RenameFlags { NOREPLACE }
+        pub fn renameat_with(_: (), stage: &Path, _: (), dest: PathBuf, _: RenameFlags) -> Result<()> {
+            event(json!(["rename", stage, dest]))
+        }
+    }
+}
+
+type Selected = BTreeMap<String,(String,String)>;
+
+struct MockPacking;
+impl PackingCycleIo<Value> for MockPacking {
+    type Path = PathBuf;
+    type Scratch = Scratch;
+    type Hash = Sha256;
+    fn emit_physical(&mut self, scratch: &Scratch, manifest: &Rows, fp: &str)
+        -> Result<(PathBuf, PhysicalSizes)>
+    {
+        let mut sizes = BTreeMap::new();
+        let path = write_compiler_archive(scratch, manifest, fp, Some(&mut sizes))?;
+        Ok((path, sizes))
+    }
+    fn archive_origin(&mut self, path: &PathBuf) -> Result<Value> { origin(fs::File::open(path)?) }
+    fn admit_origin(&mut self, plan: &Value, value: &Value, asset: &str) -> Result<()> {
+        Physical::default().add(plan, value, asset)
+    }
+    fn archive_bytes(&mut self, path: &PathBuf) -> Result<u64> { Ok(fs::metadata(path)?.len()) }
+    fn member_count(manifest: &Rows) -> usize { manifest.len() }
+    fn hash_archive(&mut self, path: &PathBuf) -> Result<(u64, Sha256)> {
+        let mut hash = Sha256::new();
+        let bytes = std::io::copy(&mut fs::File::open(path)?, &mut hash)?;
+        Ok((bytes, hash))
+    }
+    fn digest(hash: Sha256) -> String { format!("{:x}", hash.finalize()) }
+    fn measured_row(row: &mut Value, size: u64, digest: &str, sizes: &PhysicalSizes, split: bool) {
+        row["bytes"] = json!(size);
+        row["sha256"] = json!(digest);
+        row["module_sizes"] = json!(sizes);
+        row["split_required"] = json!(split);
+    }
+}
+impl PackedAssemblyIo<Value> for MockPacking {
+    fn assemble_shards(&mut self, plan: &Value, selected: &Selected, partial: bool) -> Result<Value> {
+        assembly_rows(plan, selected, partial)
+    }
+}
+impl PackingInstallIo<Value> for MockPacking {
+    type Publisher = ShardPublisher;
+    fn recheck_packing_source(&mut self, source: &str) -> Result<()> { verify_checkout(source) }
+    fn link_packed(&mut self, path: &PathBuf, dest: &PathBuf) -> Result<()> { fs::hard_link(path, dest) }
+    fn remove_packed(&mut self, path: &PathBuf) -> Result<()> { fs::remove_file(path) }
+    fn append_pack_path(dir: &PathBuf, leaf: &str) -> PathBuf { dir.join(leaf) }
+    fn publish_shard_outputs(&mut self, p: ShardPublisher, group: &str, initial: &Value,
+        stage: &PathBuf, rows: &mut Rows) -> Result<()> { p.publish(group, initial, stage, rows) }
+    fn rename_pack_stage(&mut self, stage: &PathBuf, dest: &PathBuf) -> Result<()> {
         use rustix::fs::{CWD, RenameFlags, renameat_with};
-        verify_checkout(&source)?;
-        if let Some(publisher) = publisher {
-            publisher.publish(
-                group,
-                &original.ok_or("missing planned group")?,
-                &staging,
-                &mut outputs,
-            )?;
-            return Ok(json!(outputs));
+        renameat_with(CWD, stage, CWD, dest.clone(), RenameFlags::NOREPLACE)
+    }
+    fn pack_outputs(rows: Rows) -> Value { json!(rows) }
+}
+impl PackingSubdivision<Value> for MockPacking {
+    fn measured_groups(&mut self,parent:&str,sizes:PhysicalSizes,capacity:u64) -> Result<PhysicalChildren> {
+        Ok(simulated_shards::runtime::measured_children(parent, sizes, capacity)?.into_iter().collect())
+    }
+    fn measured_members(names: &[String]) -> Value { json!(names) }
+    fn describe_measured_child(&mut self,plan:&Value,child:&str,members:&Value) -> Result<Value> {
+        physical_row(plan, child, members)
+    }
+}
+
+impl GroupPackingHost<Value> for MockPacking {
+    type Path = PathBuf;
+
+    fn pack_exists(&mut self, path: &PathBuf) -> Result<bool> {
+        event(json!(["exists", path]))?;
+        Ok(shape() == 1)
+    }
+
+    fn packing_directory(&mut self, name: &str) -> Result<bool> {
+        event(json!(["directory", name]))?;
+        Ok(shape() != 2)
+    }
+}
+
+impl GroupPlanIo<Value> for MockPacking {
+    fn planned_shard(&mut self, plan: &Value, group: &str, members: &Value) -> Result<Value> {
+        event(json!(["planned", group, members]))?;
+        let mut row = plan["shards"][group].clone();
+        if shape() == 3 {
+            row["fingerprint"] = json!("wrong");
         }
-        renameat_with(CWD, &staging, CWD, dest, RenameFlags::NOREPLACE)?;
-        Ok(json!(outputs))
+        Ok(row)
+    }
+}
+
+impl GroupArchiveIo<Value> for MockPacking {
+    type Parent = Path;
+
+    fn use_destination(dest: &PathBuf) -> &Path {
+        dest.as_path()
+    }
+
+    fn destination_parent(dest: &PathBuf) -> Option<&Path> {
+        dest.parent()
+    }
+
+    fn open_packing_scratch(&mut self, parent: &Path, name: &str) -> Result<Scratch> {
+        event(json!(["scratch", parent, name]))?;
+        Ok(Scratch(PathBuf::from("temp")))
+    }
+
+    fn current_build(&mut self) -> Result<PathBuf> {
+        event(json!(["root"]))?;
+        Ok("checkout/.lake/build".into())
+    }
+
+    fn packing_snapshot(
+        &mut self,
+        root: &PathBuf,
+        scratch: &Scratch,
+        modules: &Value,
+        members: &[Value],
+    ) -> Result<Rows> {
+        event(json!(["snapshot", root, scratch.0, modules, members]))?;
+        Ok(BTreeMap::from([
+            ("A".into(), json!({"value":1})),
+            ("B".into(), json!({"value":2})),
+            ("ζ".into(), json!({"value":3})),
+        ]))
+    }
+
+    fn make_archive_stage(&mut self, scratch: &Scratch) -> Result<PathBuf> {
+        event(json!(["staging", scratch.0]))?;
+        Ok(scratch.0.join("archives"))
+    }
+}
+
+fn fixture(capacity: u64) -> (Value, Value) {
+    let plan = json!({
+        "capacity":capacity,
+        "inherited":{},
+        "compiler_dag":{"coherent":true,"units":{
+            "a":{"members":["A","B"]},
+            "b":{"members":["ζ"]},
+            "irrelevant":{"members":["unused",null]},
+        }},
+        "shards":{"x":{"members":["A","B","ζ"],"artifact_kind":"compiler","fingerprint":"original"}}
+    });
+    let received = json!({
+        "a":{"cache_id":"1","sha256":"first","bytes":4},
+        "b":{"cache_id":"2","sha256":"second","bytes":2},
+    });
+    (plan, received)
+}
+
+fn pack_fixture(plan: Value, received: &Value, measure: bool, publish: bool) -> Result<Value> {
+    archive_physical_group(
+        &mut MockPacking, "source", plan, received, &json!({"received":"modules"}),
+        "x", "output/destination".into(), measure, publish.then_some(ShardPublisher),
+    )
+}
+
+fn events() -> Vec<Value> {
+    WORLD.with_borrow(|world| world.events.clone())
+}
+
+fn labels(events: &[Value]) -> Vec<&str> {
+    events.iter().map(|event| event[0].as_str().unwrap()).collect()
+}
+
+pub(super) fn pack_group_admission_order() {
+    for (shape, want, expected) in [
+        (1, &["exists"][..], "expected new coherent compiler shard and vacant destination"),
+        (2, &["exists","directory"][..], "expected new coherent compiler shard and vacant destination"),
+        (3, &["exists","directory","planned"][..], "compiler shard differs from planned input keys"),
+    ] {
+        WORLD.with_borrow_mut(|world| *world = World { shape, ..World::default() });
+        let (plan, received) = fixture(6);
+        assert_eq!(pack_fixture(plan, &received, true, false).unwrap_err().to_string(), expected);
+        assert_eq!(labels(&events()), want);
+    }
+    WORLD.with_borrow_mut(|world| *world = World::default());
+    let (mut plan, received) = fixture(6);
+    plan["shards"]["x"]["members"] = json!(["A","A",null]);
+    assert_eq!(pack_fixture(plan, &received, true, false).unwrap_err().to_string(), "invalid member");
+    assert_eq!(labels(&events()), ["exists","directory"]);
+}
+
+pub(super) fn pack_group_reuses_snapshot_and_visits_children() -> Result<()> {
+    WORLD.with_borrow_mut(|world| *world = World::default());
+    let (plan, received) = fixture(1);
+    let output = pack_fixture(plan, &received, true, true)?;
+    let called = events();
+    assert_eq!(&labels(&called)[..6], ["directory","planned","scratch","root","snapshot","staging"]);
+    assert_eq!(called[2], json!(["scratch","output/destination","lean-compiler-shard"]));
+    assert_eq!(called.iter().filter(|event| event[0] == "snapshot").count(), 1);
+    let assembled: Vec<_> = called.iter().filter(|event| event[0] == "assemble")
+        .map(|event| event[1].as_object().unwrap().keys().next().unwrap().as_str()).collect();
+    assert_eq!(assembled, ["x","x.z","x.a","x.a.z","x.a.a"]);
+    assert_eq!(&labels(&called)[called.len()-3..], ["checkout","publish","published"]);
+    assert_eq!(output["x.a.a"]["module_sizes"], json!({"A":2}));
+    assert_eq!(output["x.z"]["uploaded"], true);
+    Ok(())
+}
+
+pub(super) fn pack_group_checks_first_failure_before_link_or_publish() -> Result<()> {
+    for (measure, publish) in [(false,false),(true,false),(true,true)] {
+        WORLD.with_borrow_mut(|world| *world = World::default());
+        let (plan, received) = fixture(1);
+        let result = pack_fixture(plan, &received, measure, publish)?;
+        let baseline = events();
+        if !measure {
+            assert_eq!(result["split_required"], true);
+            assert_eq!(&labels(&baseline)[baseline.len()-2..], ["checkout","link"]);
+        }
+        for (index, call) in baseline.iter().enumerate() {
+            let fault = index + 1;
+            WORLD.with_borrow_mut(|world| *world = World { fault, ..World::default() });
+            let (plan, received) = fixture(1);
+            let error = pack_fixture(plan, &received, measure, publish).unwrap_err();
+            assert_eq!(error.to_string(), format!("fault {fault} in {}", call[0]));
+            assert_eq!(events(), baseline[..=index]);
+        }
+    }
+    Ok(())
+}
+    }
+
+    #[test]
+    fn worker_archive_pack_group_admission_order() {
+        physical_packing_tests::pack_group_admission_order()
+    }
+
+    #[test]
+    fn worker_archive_pack_group_reuses_snapshot_and_visits_children() -> Result<()> {
+        physical_packing_tests::pack_group_reuses_snapshot_and_visits_children()
+    }
+
+    #[test]
+    fn worker_archive_pack_group_checks_first_failure_before_link_or_publish() -> Result<()> {
+        physical_packing_tests::pack_group_checks_first_failure_before_link_or_publish()
     }
 
     pub fn pack_shard_command(args: &[OsString]) -> ExitCode {
