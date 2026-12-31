@@ -22,6 +22,7 @@ native_platform() {
 
 publisher=trureturing-compiler-publication
 coordinator=compiler-release-coordinator
+notices='LICENSE.txt SOURCES.md THIRD-PARTY-NOTICES.txt RUST-COPYRIGHT-library.html'
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
 platform=$(native_platform)
 operation=${1:-}
@@ -39,17 +40,27 @@ verified_source() {
     test "$(digest "$1/compiler-cache/Cargo.lock")" = "$(jq -er '.lockfiles["compiler-cache/Cargo.lock"]' "$plan")"
 }
 
-notice_digest() {
-    jq -er --arg name "$1" '.notices[$name].sha256' "$plan"
+verify_notice() {
+    test -f "$1" && test ! -L "$1" || fail "missing or nonregular $2"
+    expected_bytes=$(jq -er --arg name "$2" '.notices[$name].bytes' "$plan")
+    test "$(wc -c < "$1")" -eq "$expected_bytes" || fail "size mismatch for $2"
+    expected_sha=$(jq -er --arg name "$2" '.notices[$name].sha256' "$plan")
+    test "$(digest "$1")" = "$expected_sha" || fail "SHA-256 mismatch for $2"
 }
 
 verify_notices() {
-    for notice in LICENSE.txt SOURCES.md; do
-        test -f "$1/$notice" && test ! -L "$1/$notice" ||
-            fail "missing or nonregular $notice"
-        test "$(digest "$1/$notice")" = "$(notice_digest "$notice")" ||
-            fail "SHA-256 mismatch for $notice"
+    for notice in $notices; do
+        verify_notice "$1/$notice" "$notice"
     done
+}
+
+notice_source() {
+    source_path=$(jq -er --arg name "$2" '.notices[$name].path' "$plan")
+    case "$(jq -er --arg name "$2" '.notices[$name].origin // "source"' "$plan")" in
+        source) printf '%s/%s\n' "$1" "$source_path" ;;
+        recipe) printf '%s/../../../%s\n' "$here" "$source_path" ;;
+        *) fail "invalid origin for $2" ;;
+    esac
 }
 
 check_executable() {
@@ -71,15 +82,16 @@ stage_assets() {
         check_executable "$build_dir/$tool"
         cp "$build_dir/$tool" "$stage_dir/$tool-$platform"
     done > "$stage_dir/executable-types"
-    for notice in LICENSE.txt SOURCES.md; do
-        source_path=$(jq -er --arg name "$notice" '.notices[$name].path' "$plan")
-        cp "$source_root/$source_path" "$stage_dir/$notice"
+    for notice in $notices; do
+        input=$(notice_source "$source_root" "$notice")
+        verify_notice "$input" "$notice"
+        cp "$input" "$stage_dir/$notice"
     done
     verify_notices "$stage_dir"
     cp "$plan" "$stage_dir/build-plan.json"
     (
         cd "$stage_dir"
-        shasum -a 256 "$publisher-$platform" "$coordinator-$platform" LICENSE.txt SOURCES.md build-plan.json > SHA256SUMS
+        shasum -a 256 "$publisher-$platform" "$coordinator-$platform" $notices build-plan.json > SHA256SUMS
     )
 }
 
@@ -137,8 +149,11 @@ case "$operation" in
         mkdir -m 700 "$out"
         cp "$assets/$publisher-$platform" "$out/$publisher"
         cp "$assets/$coordinator-$platform" "$out/$coordinator"
-        cp "$assets/LICENSE.txt" "$assets/SOURCES.md" "$assets/build-plan.json" "$out/"
         chmod 600 "$out/$publisher" "$out/$coordinator"
+        for notice in $notices; do
+            cp "$assets/$notice" "$out/$notice"
+        done
+        cp "$assets/build-plan.json" "$out/"
         test "$(digest "$out/$publisher")" = "$publisher_digest" || fail "SHA-256 mismatch after copying $publisher"
         test "$(digest "$out/$coordinator")" = "$coordinator_digest" || fail "SHA-256 mismatch after copying $coordinator"
         verify_notices "$out"
@@ -146,7 +161,7 @@ case "$operation" in
         chmod 700 "$out/$publisher" "$out/$coordinator"
         (
             cd "$out"
-            shasum -a 256 "$publisher" "$coordinator" LICENSE.txt SOURCES.md build-plan.json > installed.sha256
+            shasum -a 256 "$publisher" "$coordinator" $notices build-plan.json > installed.sha256
         )
         ;;
     *) fail 'expected build, stage or install' ;;

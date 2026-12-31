@@ -4,11 +4,14 @@
 
 ## 编译缓存发布候选
 
-[原包移植](compiler-cache/) 正在做 [宿主联验](https://github.com/the-omega-institute/lean-build-cache/issues/19)，
-尚有运行时函数缺少严格证明。把库的固定提交检出到 Lean 工作区之外。
+[原包移植](compiler-cache/) 正在做 [宿主联验](https://github.com/the-omega-institute/lean-build-cache/issues/19)。
+登记的严格 Verus 检查覆盖 Rust 发布与协调器的判断路径。操作系统、Git、GitHub 和 Lean/Lake 的 I/O
+仍通过指定边界提供观察结果。把库的固定提交检出到 Lean 工作区之外。
 由受信工作流在**构建时**把 `LEAN_CACHE_REPOSITORY` 固定为目标组织和仓名，
 把 `LEAN_CACHE_BRANCH` 固定为受保护分支名。两者都不设时保留上游原配置，
 只设一个会编译失败。运行时传入的同名变量无法改写这些值。
+
+安装公开发行的双工具时，见[编译工具安装说明](compiler-cache/TOOLS.md)。
 
 在已设置这两项的 Linux runner 上，从库根执行以下命令，将两个程序放在同一目录。
 
@@ -45,7 +48,8 @@ v1 计划、索引、布局、目录和分片清单仍受原有的 128 MiB 限�
 
 `LEAN_COMPILER_WORKERS` 影响新计划和物理分片分组，重放时沿用已保存的分组。
 `COMPILER_MAX_ACTIVE` 单独限制同时派发的任务数。按[固定版本说明](SOURCES.md#compiler-publication-package)
-准备外部工具。首次暂存可能没有摘要输出。恢复会跳过空文件，只统计图中存在的根及其传递依赖。
+准备外部工具。首次暂存可能没有摘要输出。精确恢复会跳过空目标文件。图校验通过后，显式请求的根若不在图中，
+会在选择分片前报 `unknown Lean module: NAME` 并退出 1。统计包括请求的根及其传递依赖。
 晋升前须复查暂存资产，在禁止补编的条件下用 Lake 核对全部预期目标，再采信独立验证的索引摘要。
 只完成计划或派发仍不能确认正式索引已发布。
 

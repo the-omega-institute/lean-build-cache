@@ -1,0 +1,97 @@
+# Install the compiler publication tools
+
+A tool archive contains `trureturing-compiler-publication` and
+`compiler-release-coordinator`. Install them into the same versioned directory.
+Choose the archive by native platform and the repository and branch it was
+built for.
+
+| Build-time repository and branch | Qualified systems |
+| --- | --- |
+| `the-omega-institute/gln`, `main` (default build plan) | Ubuntu 24.04 x86-64 and arm64, macOS 15 arm64 |
+| `the-omega-institute/lean-build-cache`, `main` | Ubuntu 24.04 x86-64 |
+| `the-omega-institute/omegamath`, `dev` | Ubuntu 24.04 x86-64 |
+
+These are the systems used for candidate qualification. The download
+procedure applies once a public release lists a matching archive. The Linux
+publisher uses system zlib. For another binding, use a trusted source build with both
+`LEAN_CACHE_REPOSITORY` and `LEAN_CACHE_BRANCH` set at build time. Use the full
+source commit and locked dependencies from the build plan. Building with both
+variables absent selects the original `the-omega-institute/trureturing` and
+`dev` binding. A partial binding fails compilation.
+
+## Pin the library
+
+For a Rust consumer, set the Git revision to the **source** commit recorded
+in the selected build plan. For example, the plan for the first compiler
+tool set uses this dependency.
+
+```toml
+[dependencies]
+lean-build-cache = { git = "https://github.com/the-omega-institute/lean-build-cache.git", rev = "94397d9410ca431dfedd07318615eb764a9110eb" }
+```
+
+Commit the consumer's Cargo.lock and build it with `cargo build --locked`.
+The separate recipe commit identifies the installer and packaging inputs.
+
+## Download and verify
+
+Pin `TAG` and the SHA-256 of `versions.json` in your trusted workflow or
+version record. Choose `BUNDLE` for the repository, branch and native
+platform. For example, the gln Linux x86-64 build uses
+`gln-main-linux-x86_64`. The other bindings use the prefixes
+`lean-build-cache-main` and `omegamath-dev`. The other platform suffixes
+are `linux-aarch64` and `macos-aarch64`.
+
+Use an empty working directory and a new absolute installation path. This
+example uses sh, curl, jq, shasum, unzip, file, realpath and standard Unix
+utilities. It downloads public assets without credentials.
+
+```sh
+set -eu
+: "${TAG:?}" "${VERSIONS_SHA256:?}" "${BUNDLE:?}" "${DESTINATION:?}"
+base="https://github.com/the-omega-institute/lean-build-cache/releases/download/$TAG"
+fetch_asset() {
+    env -i PATH=/usr/bin:/bin curl -q --fail --silent --show-error --location \
+        --output "$1" "$base/$1"
+    printf '%s  %s\n' "$2" "$1" | shasum -a 256 -c
+}
+fetch_asset versions.json "$VERSIONS_SHA256"
+jq -e --arg t "$TAG" --arg b "$BUNDLE" \
+    'select(.tag == $t) | .bundles[$b] // error("unknown bundle")' \
+    versions.json > selected.json
+plan=$(jq -er .plan selected.json)
+archive=$(jq -er .archive selected.json)
+fetch_asset candidate.sh "$(jq -er .installer_sha256 versions.json)"
+fetch_asset "$plan" "$(jq -er .plan_sha256 selected.json)"
+fetch_asset "$archive" "$(jq -er .archive_sha256 selected.json)"
+jq -er '.tools | to_entries[] | .value + "  " + .key' selected.json > trusted.sha256
+mkdir assets
+unzip -q "$archive" -d assets
+sh candidate.sh install assets trusted.sha256 "$DESTINATION" "$plan"
+(cd "$DESTINATION" && shasum -a 256 -c installed.sha256)
+```
+
+The installer checks the native format, both tool digests, the fixed plan, and
+the length and digest of each notice. Read the bundled `LICENSE.txt`,
+`SOURCES.md`, `THIRD-PARTY-NOTICES.txt` and `RUST-COPYRIGHT-library.html` for
+the license, source attribution and dependency notices included with the
+archive. [Source attribution](../SOURCES.md)
+
+## Use the bound pair and roll back
+
+The default gln/main pair rejects a different `GITHUB_REPOSITORY` at
+`pin-compiler` with exit 1 and `unexpected compiler repository`. Its shared
+cache writer rejects the wrong branch with exit 1 and
+`shared cache writes require the protected main Release publisher`.
+Changing `LEAN_CACHE_REPOSITORY` or `LEAN_CACHE_BRANCH` when running an
+installed binary cannot change those decisions. The host must separately
+satisfy its normal source, protected-branch and credential checks to write
+shared cache data. [Compiler publication workflow](../README.md#compiler-publication-candidate)
+
+Keep the previous verified directory for the same platform and binding.
+If you need to revert, restore the previous host pin or point it at that entire
+tool directory. Check its own `installed.sha256` and run the host's read-only
+qualification before resuming writes. If you rebuild the prior pair, use its
+own full source commit, locked dependencies and original binding. Use matching
+plan and cache formats when reverting. A tool rollback alone does not make a
+newer index readable by an older reader.

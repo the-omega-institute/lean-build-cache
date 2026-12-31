@@ -5,12 +5,16 @@
 ## Compiler publication candidate
 
 The [compiler-cache port](compiler-cache/) is under [integration testing](https://github.com/the-omega-institute/lean-build-cache/issues/19).
-The package still has unverified runtime functions. Keep its checkout at a
+The registered strict Verus checks cover the Rust publication and coordinator
+decision paths. The checks use designated boundaries for OS, Git, GitHub and
+Lean/Lake I/O and rely on those observations. Keep the tool checkout at a
 fixed revision outside the Lean workspace. The trusted workflow must set
 `LEAN_CACHE_REPOSITORY` to the intended owner/repository and
 `LEAN_CACHE_BRANCH` to its protected branch name at **build time**.
 Omitting both retains the original upstream installation. A partial binding
 fails to build. Values supplied at execution cannot change this policy.
+
+For a published binary pair, see the [compiler tools installation guide](compiler-cache/TOOLS.md).
 
 From the library checkout in a Linux runner with those settings, build both
 binaries in one directory.
@@ -53,10 +57,12 @@ not authorize cold planning.
 saved plan preserves its lanes. `COMPILER_MAX_ACTIVE` separately limits concurrent
 dispatches. Use the [pinned external tools](SOURCES.md#compiler-publication-package).
 The first stage can omit the digest output. Verify the staged assets separately.
-The restore operation skips an empty file and counts the dependency closure
-of roots present in the graph. Verify every intended target with Lake builds
-disabled before accepting the digest. A successful plan or dispatch alone
-gives no assurance of a published index.
+Exact restore skips an empty targets file. After validating the graph, it
+rejects an explicitly requested root absent from the graph with exit 1 and
+`unknown Lean module: NAME` before choosing shards. It counts the requested
+roots and their transitive dependencies. Verify every intended target with
+Lake builds disabled before accepting the digest. A successful plan or
+dispatch alone gives no assurance of a published index.
 
 ## Local probe
 

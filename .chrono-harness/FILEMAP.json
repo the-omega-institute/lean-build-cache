@@ -223,6 +223,38 @@
       }
     },
     {
+      "owner": "host",
+      "surface": "documentation",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/release/qualification/candidate.sh"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      },
+      "path": ".chrono-harness/licenses/compiler-tools/RUST-COPYRIGHT-library.html"
+    },
+    {
+      "owner": "host",
+      "surface": "documentation",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/release/qualification/candidate.sh"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      },
+      "path": ".chrono-harness/licenses/compiler-tools/THIRD-PARTY-NOTICES.txt"
+    },
+    {
       "path": ".chrono-harness/licenses/methodology-attribution.md",
       "owner": "host",
       "surface": "documentation",
@@ -1469,6 +1501,17 @@
     },
     {
       "path": "compiler-cache/README.md",
+      "owner": "host",
+      "surface": "documentation",
+      "cost": "unmeasured",
+      "edges": [],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "compiler-cache/TOOLS.md",
       "owner": "host",
       "surface": "documentation",
       "cost": "unmeasured",
