@@ -118,6 +118,27 @@ unsupported plans keep their original error.
 | `legacy_receipt.rs`, `legacy_frames.rs`, `legacy_install.rs` | Keep the [requested subset](https://github.com/the-omega-institute/trureturing-tools/blob/46ede580147cee8cf0cf0f717e274ee7b7e017a7/tools/scripts/worktree/lean_module_cache.py#L628-L649), [physical order and install scope](https://github.com/the-omega-institute/trureturing-tools/blob/46ede580147cee8cf0cf0f717e274ee7b7e017a7/tools/scripts/worktree/lean_cache_generation.py#L184-L243) and [frame inventory](https://github.com/the-omega-institute/trureturing-tools/blob/46ede580147cee8cf0cf0f717e274ee7b7e017a7/tools/scripts/worktree/lean_release_index.py#L217-L257). Frame and installation tests exercise the reader side of [inherited volumes](https://github.com/the-omega-institute/trureturing-tools/blob/46ede580147cee8cf0cf0f717e274ee7b7e017a7/tools/scripts/worktree/test_lean_cache_generation.py#L113) and [bad digests](https://github.com/the-omega-institute/trureturing-tools/blob/46ede580147cee8cf0cf0f717e274ee7b7e017a7/tools/scripts/worktree/test_lean_cache_generation.py#L614). |
 | `legacy_discovery.rs`, `staged_asset.rs` | Resolve the [volume](https://github.com/the-omega-institute/trureturing-tools/blob/46ede580147cee8cf0cf0f717e274ee7b7e017a7/tools/scripts/worktree/lean_generation_remote.py#L93-L111) and [read its byte range](https://github.com/the-omega-institute/trureturing-tools/blob/46ede580147cee8cf0cf0f717e274ee7b7e017a7/tools/scripts/worktree/lean_generation_objects.py#L130-L215). Rust doubles cover [redirects, explicit ranges and short reads](https://github.com/the-omega-institute/trureturing-tools/blob/46ede580147cee8cf0cf0f717e274ee7b7e017a7/tools/scripts/worktree/test_lean_cache_generation.py#L207-L360). |
 
+For [#93](https://github.com/the-omega-institute/lean-build-cache/issues/93),
+`compiler_pending.rs` keeps the [batch launcher's installation check](https://github.com/the-omega-institute/trureturing-harness-lean/blob/da8716313f1d27c0ddf4d7dee3299e275fb01a2f/compiler-cache/src/compiler_pending.rs#L501-L582).
+Ordinary compiler DAGs with missing or false `coherent` follow the
+[historical worker](https://github.com/the-omega-institute/trureturing-tools/blob/865a9dbfa61b368ce78cde0dca1eda9e8f088400/tools/scripts/worktree/lean_module_cache.py#L960-L1097)
+in Rust when a [worker snapshot](https://github.com/the-omega-institute/trureturing-tools/blob/865a9dbfa61b368ce78cde0dca1eda9e8f088400/tools/scripts/worktree/lean_module_dag.py#L177-L213)
+is present. Any of `environment`, `files` or `modules` starts validation,
+including null or incomplete input. The checkout still handles layouts
+without any snapshot fields, plans without a DAG, and snapshots with
+[extra or shared build directories](https://github.com/the-omega-institute/trureturing-tools/blob/865a9dbfa61b368ce78cde0dca1eda9e8f088400/tools/scripts/worktree/lean_module_cache.py#L210-L252).
+`assigned_units.rs` restores [owned members and rebuilds misses](https://github.com/the-omega-institute/trureturing-tools/blob/865a9dbfa61b368ce78cde0dca1eda9e8f088400/tools/scripts/worktree/lean_module_dag.py#L473-L604).
+`module_promotion.rs` preserves the [split address](https://github.com/the-omega-institute/trureturing-tools/blob/865a9dbfa61b368ce78cde0dca1eda9e8f088400/tools/scripts/worktree/lean_module_remote.py#L1077-L1089)
+and [Release then Actions writes](https://github.com/the-omega-institute/trureturing-tools/blob/865a9dbfa61b368ce78cde0dca1eda9e8f088400/tools/scripts/worktree/lean_module_remote.py#L891-L910)
+without adding assembly data. [Timeout validation](https://github.com/the-omega-institute/trureturing-tools/blob/865a9dbfa61b368ce78cde0dca1eda9e8f088400/tools/scripts/worktree/lean_module_remote.py#L308-L327)
+precedes reading the receipt file. The legacy session sees the same setting
+and has no volume requests for an empty unit assignment. Every valid lane
+prepares its output directory. Only a saved group updates `worker.json`.
+The proof models the observed snapshot, receipt,
+free space, Lake, filesystem and publication results. Native adapters supply
+those observations and encode the worker counters.
+[Tools license, Apache-2.0](https://github.com/the-omega-institute/trureturing-tools/blob/865a9dbfa61b368ce78cde0dca1eda9e8f088400/LICENSE)
+
 The strict publication proof covers decisions over observed worker exits,
 read progress, frame selection and install outcomes. Its external assumptions
 include process and clock observations, JSON and HTTP decoding, gzip, tar,

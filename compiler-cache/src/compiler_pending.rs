@@ -923,6 +923,8 @@ pub(crate) mod runtime {
     type Selected=BTreeMap<String,(String,String)>;
     enum Observation<V:PendingValue> {
         Plan(Seq<u8>,Checked<V,(String,V)>),
+        Timeout(Option<Vec<u8>>),
+        Raw(Seq<u8>,Checked<V,V>),
         Checked(V,Seq<u8>,Checked<V,V>),
         Assignment(Seq<u8>,Checked<V,Vec<usize>>),
         Metadata(Name,Checked<V,(bool,bool)>),
@@ -2994,6 +2996,14 @@ pub(crate) mod runtime {
         Modules(V,Checked<V,V>),
         Install(A,V,Seq<String>,Seq<String>,bool,bool,Seq<String>,Checked<V,bool>),
         Publish(V,V,V,Name,L,Checked<V,V>),
+        Validate(V,V,Checked<V,V>),
+        Output(L,Checked<V,()>),
+        InstallOld(A,V,Seq<String>,Seq<String>,Seq<String>,Checked<V,usize>),
+        PublishOld(V,V,V,Name,L,Checked<V,V>),
+        Free(Checked<V,u64>),
+        Clear(Seq<String>,V,Checked<V,()>),
+        Checkpoint(L,CountsForLane,Checked<V,()>),
+        Report(CountsForLane,Checked<V,()>),
     }
     type PublishedSteps<V,I>=Seq<PublishStep<V,<I as Publication<V>>::Archive,<I as Publication<V>>::Arg>>;
 
@@ -4596,7 +4606,78 @@ pub(crate) mod runtime {
         ))
     }
 
-    type BatchInput = (String, Vec<usize>, bool);
+    // A lane layout can have units and seeds without a worker snapshot.
+    // Preserve its checkout launcher. Once any snapshot field is present,
+    // validate in Rust unless the checkout owns extra or shared outputs.
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn overlay_items<V:PendingValue>(xs:Items<V>)->bool
+        decreases xs.len()
+    {
+        xs.len()>0 && ((xs[0].1.as_list() matches Some(a) && a.len()==7 &&
+            ((a[3].as_list() matches Some(extra) && extra.len()>0)
+            || (a[5].as_list() matches Some(shared) && shared.len()>0)))
+            || overlay_items(xs.drop_first()))
+    }
+    spec fn ordinary_dag<V:for<'a> Entries<'a>>(plan:&V)->bool {
+        let dag = plan.at("compiler_dag"@);
+        (dag.item("environment"@).is_some() || dag.item("files"@).is_some() || dag.item("modules"@).is_some())
+        && match dag.at("modules"@).as_rows() {
+            None=>true,
+            Some(rows)=>!overlay_items(V::ordered(rows)),
+        }
+    }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==ordinary_dag(plan)))]
+    fn ordinary_historical_dag<V: for<'a> Entries<'a>>(plan: &V) -> bool {
+        let dag = plan.field("compiler_dag");
+        if dag.lookup("environment").is_none()
+            && dag.lookup("files").is_none()
+            && dag.lookup("modules").is_none()
+        {
+            return false;
+        }
+        let Some(modules) = dag.field("modules").object() else {
+            return true;
+        };
+        let mut it = V::entries(modules);
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant *dag==*plan.at("compiler_dag"@),
+                dag.item("environment"@).is_some() || dag.item("files"@).is_some() || dag.item("modules"@).is_some(),
+                dag.at("modules"@).as_rows()==Some(modules),
+                overlay_items(V::remaining(&it))==overlay_items(V::ordered(modules)),
+            decreases V::remaining(&it).len(),
+        ))]
+        loop {
+            let Some((_, row)) = V::next(&mut it) else {
+                return true;
+            };
+            if let Some(a) = row.list() {
+                if a.len() == 7 {
+                    if let Some(extra) = a[3].list() {
+                        if !extra.is_empty() {
+                            return false;
+                        }
+                    }
+                    if let Some(shared) = a[5].list() {
+                        if !shared.is_empty() {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg_attr(not(verus_keep_ghost), derive(Debug))]
+    struct BatchPlan<V> {
+        source: String,
+        plan: V,
+        coherent: bool,
+        ordinary: bool,
+    }
+
+    type BatchInput<V> = (BatchPlan<V>, Vec<usize>);
 
     #[cfg(verus_keep_ghost)]
     verus! {
@@ -4619,8 +4700,8 @@ pub(crate) mod runtime {
         }
     }
 
-    spec fn batch_read<V:PendingValue,C:Assignments<V>>(args:Seq<C::Arg>,prefix:Seq<Observation<V>>,log:Seq<Observation<V>>,
-        out:Checked<V,BatchInput>)->bool{
+    spec fn batch_read<V:for<'a> Entries<'a>,C:Assignments<V>>(args:Seq<C::Arg>,prefix:Seq<Observation<V>>,log:Seq<Observation<V>>,
+        out:Checked<V,BatchInput<V>>)->bool{
         let i=prefix.len() as int;
         &&& prefix.is_prefix_of(log)
         &&& if args.len()!=4 {
@@ -4636,7 +4717,7 @@ pub(crate) mod runtime {
                                 Err(e)=>out==Err(e),
                                 Ok(xs)=>out==match requested_mode(&p,xs@,lanes@.len()) {
                                     Err(e)=>Err(e),
-                                    Ok(b)=>Ok((source,xs,b)),
+                                    Ok(b)=>Ok((BatchPlan{source:source,plan:p,coherent:b,ordinary:!b && ordinary_dag(&p)},xs)),
                                 }
                             },
                             _=>false,
@@ -4688,12 +4769,12 @@ pub(crate) mod runtime {
 
     #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
         batch_read::<V,C>(args@,old(io).log(),final(io).log(),out),
-        out matches Ok((_,xs,_)) ==> args.len()==4 && xs@.len()>0,
+        out matches Ok((_,xs)) ==> args.len()==4 && xs@.len()>0,
     ))]
-    fn batch_input<V: PendingValue, C: Assignments<V>>(
+    fn batch_input<V: for<'a> Entries<'a>, C: Assignments<V>>(
         args: &[C::Arg],
         io: &mut C,
-    ) -> Checked<V, BatchInput> {
+    ) -> Checked<V, BatchInput<V>> {
         if args.len() != 4 {
             return Err(V::error(
                 "usage: run-compiler-shard-batch PLAN ASSIGNMENT RECEIPTS RESULT",
@@ -4705,7 +4786,8 @@ pub(crate) mod runtime {
         };
         let requested = io.assignment(&args[1])?;
         let coherent = batch_mode(&plan, &requested, lanes.len())?;
-        Ok((source, requested, coherent))
+        let ordinary = !coherent && ordinary_historical_dag(&plan);
+        Ok((BatchPlan { source, plan, coherent, ordinary }, requested))
     }
 
     #[cfg(verus_keep_ghost)]
@@ -5052,9 +5134,476 @@ pub(crate) mod runtime {
         Ok(receipt)
     }
 
+    type CountsForLane = (usize, usize);
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    trait HistoricalPublication<V:PendingValue>:Publication<V> {
+        fn prepare_output(&mut self,dir:&Self::Arg)->(r:Checked<V,()>)
+            ensures final(self).steps()==old(self).steps().push(PublishStep::Output(*dir,r));
+        fn validate(&mut self,plan:&V,raw:&V)->(r:Checked<V,V>)
+            ensures final(self).steps()==old(self).steps().push(PublishStep::Validate(*plan,*raw,r));
+        fn install_old(&mut self,archive:&Self::Archive,modules:&V,installed:&mut Vec<String>,members:&[String])->(r:Checked<V,usize>)
+            ensures final(self).steps()==old(self).steps().push(PublishStep::InstallOld(*archive,*modules,old(installed)@,members@,final(installed)@,r));
+        fn publish_old(&mut self,plan:&V,checked:&V,modules:&V,group:&String,lane:&Self::Arg)->(r:Checked<V,V>)
+            ensures final(self).steps()==old(self).steps().push(PublishStep::PublishOld(*plan,*checked,*modules,group@,*lane,r));
+        fn free(&mut self)->(r:Checked<V,u64>)
+            ensures final(self).steps()==old(self).steps().push(PublishStep::Free(r));
+        fn clear(&mut self,installed:&[String],modules:&V)->(r:Checked<V,()>)
+            ensures final(self).steps()==old(self).steps().push(PublishStep::Clear(installed@,*modules,r));
+        fn checkpoint(&mut self,dir:&Self::Arg,counts:CountsForLane)->(r:Checked<V,()>)
+            ensures final(self).steps()==old(self).steps().push(PublishStep::Checkpoint(*dir,counts,r));
+        fn report(&mut self,counts:CountsForLane)->(r:Checked<V,()>)
+            ensures final(self).steps()==old(self).steps().push(PublishStep::Report(counts,r));
+    }
+    }
+
+    #[cfg(not(verus_keep_ghost))]
+    trait HistoricalPublication<V: PendingValue>: Publication<V> {
+        fn prepare_output(&mut self, dir: &Self::Arg) -> Checked<V, ()>;
+        fn validate(&mut self, plan: &V, raw: &V) -> Checked<V, V>;
+        fn install_old(&mut self, archive: &Self::Archive, modules: &V, installed: &mut Vec<String>, members: &[String]) -> Checked<V, usize>;
+        fn publish_old(&mut self, plan: &V, checked: &V, modules: &V, group: &String, lane: &Self::Arg) -> Checked<V, V>;
+        fn free(&mut self) -> Checked<V, u64>;
+        fn clear(&mut self, installed: &[String], modules: &V) -> Checked<V, ()>;
+        fn checkpoint(&mut self, dir: &Self::Arg, counts: CountsForLane) -> Checked<V, ()>;
+        fn report(&mut self, counts: CountsForLane) -> Checked<V, ()>;
+    }
+
+    #[cfg(not(verus_keep_ghost))]
+    impl HistoricalPublication<Value> for Published {
+        // verus-boundary b78c75ae263674493cd548dde23df6e07b51c9fbbccf1499cb5c149238d9ebb9 Create the lane output directory through the original recursive mkdir operation.
+        fn prepare_output(&mut self, dir: &OsString) -> Result<()> {
+            Ok(std::fs::create_dir_all(dir)?)
+        }
+        // verus-boundary 957d10ddaf5554d1e741a9ecf9b91d9ebd49feb8120e77d18c68624bd4f94990 Forward the complete decoded receipts to the existing unit and physical address verifier.
+        fn validate(&mut self, plan: &Value, raw: &Value) -> Result<Value> {
+            crate::compiler_receipts::runtime::checked(plan, raw)
+        }
+        // verus-boundary c48d9a264dcdd17af70c8c7cdfbe2b26f5121f8924898578297a1fdd6b5deb11 Forward the checked archive and current installation to the historical member installer.
+        fn install_old(&mut self, archive: &Self::Archive, modules: &Value, installed: &mut Vec<String>, members: &[String]) -> Result<usize> {
+            crate::assigned_units::runtime::install_historical(archive, modules, installed, members)
+        }
+        // verus-boundary eb9fb7f84fd5822087c8a16334c76771261e76a2ed1950e6d2a87a901a18b358 Bind the lane argument to the historical packer and return its physical rows.
+        fn publish_old(&mut self, plan: &Value, checked: &Value, modules: &Value, group: &String, lane: &OsString) -> Result<Value> {
+            crate::module_promotion::runtime::publish_historical_group(plan, checked, modules, group, lane)
+        }
+        // verus-boundary 244150d6a10609089a39896c46eb3c7b2ece40f9e0ea2ef5eb3b2c7ad824e0e2 Observe available checkout bytes through the same filesystem adapter used by archive installation.
+        fn free(&mut self) -> Result<u64> {
+            crate::module_promotion::runtime::checkout_free_bytes()
+        }
+        // verus-boundary 687fdcd172e4d780bba2ab897f68c3f1445bc6f833cbf865c605c55ed669dca8 Restrict the existing descriptor-based conflict remover to the installed names in the project build tree.
+        fn clear(&mut self, installed: &[String], modules: &Value) -> Result<()> {
+            crate::module_promotion::runtime::clear_conflicts(
+                &std::env::current_dir()?.join(".lake/build"), installed, modules,
+            )
+        }
+        // verus-boundary 8be3d95a8ee76d9679037f999d28a8398227744804cd8e4dd53761694e0e8857 Write the two decimal counters as compact JSON plus LF. Rename from a private sibling to replace the prior checkpoint.
+        fn checkpoint(&mut self, dir: &OsString, (compiled, saved): CountsForLane) -> Result<()> {
+            let output = std::path::Path::new(dir);
+            std::fs::create_dir_all(output)?;
+            let scratch = crate::module_promotion::runtime::Scratch::named(output, "worker")?;
+            let path = scratch.0.join("worker.json");
+            let mut bytes = serde_json::to_vec(&json!({"compiled_modules":compiled,"saved_shards":saved}))?;
+            bytes.push(b'\n');
+            std::fs::write(&path, bytes)?;
+            Ok(std::fs::rename(path, output.join("worker.json"))?)
+        }
+        // verus-boundary 2fb15dc5fc4526e7a6bd06a44d7f30afb1ec5bedd02a762f91a9be76ffd75582 Emit the original worker's spaced JSON line to the inherited standard output.
+        fn report(&mut self, (compiled, saved): CountsForLane) -> Result<()> {
+            Ok(writeln!(std::io::stdout().lock(), "{{\"compiled_modules\": {compiled}, \"saved_shards\": {saved}}}")?)
+        }
+    }
+
+    // The old worker checkpoints only after saving every physical row for this
+    // group. A low-space eviction must finish before the count becomes visible.
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn checkpointed<V:PendingValue,I:HistoricalPublication<V>>(
+        modules:&V,dir:&I::Arg,counts:CountsForLane,names:Seq<String>,after:Seq<String>,
+        prefix:PublishedSteps<V,I>,log:PublishedSteps<V,I>,out:Checked<V,()>)->bool{
+        let i=prefix.len() as int;
+        &&& prefix.is_prefix_of(log)
+        &&& i<log.len()
+        &&& match log[i] {
+            PublishStep::Free(Err(e))=>log.len()==i+1 && names==after && out==Err(e),
+            PublishStep::Free(Ok(bytes))=>if bytes<4294967296 {
+                i+1<log.len() && match log[i+1] {
+                    PublishStep::Clear(xs,m,r)=>xs==names && m==*modules && match r {
+                        Err(e)=>log.len()==i+2 && names==after && out==Err(e),
+                        Ok(())=>after.len()==0 && log.len()==i+3 && log[i+2]==PublishStep::Checkpoint(*dir,counts,out),
+                    },
+                    _=>false,
+                }
+            } else {names==after && log.len()==i+2 && log[i+1]==PublishStep::Checkpoint(*dir,counts,out)},
+            _=>false,
+        }
+    }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        checkpointed::<V,I>(modules,dir,counts,old(installed)@,final(installed)@,old(io).steps(),final(io).steps(),out),
+        old(io).steps().is_prefix_of(final(io).steps()),
+    ))]
+    fn checkpoint_group<V: PendingValue, I: HistoricalPublication<V>>(
+        modules: &V, dir: &I::Arg, counts: CountsForLane,
+        installed: &mut Vec<String>, io: &mut I,
+    ) -> Checked<V, ()> {
+        if io.free()? < 4 * 1024 * 1024 * 1024 {
+            io.clear(installed, modules)?;
+            *installed = Vec::new();
+        }
+        io.checkpoint(dir, counts)
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn historical_group<V:PendingValue,I:HistoricalPublication<V>>(
+        plan:&V,checked:&V,modules:&V,archive:&I::Archive,lane:&I::Arg,dir:&I::Arg,name:Name,
+        installed:Seq<String>,after:Seq<String>,prefix:PublishedSteps<V,I>,log:PublishedSteps<V,I>,
+        counts:CountsForLane,out:Checked<V,CountsForLane>)->bool {
+        let i=prefix.len() as int;
+        &&& prefix.is_prefix_of(log)
+        &&& match I::decoded(plan.at("shards"@).at(name).at("members"@)){
+            Err(e)=>log==prefix && installed==after && out==Err(e),
+            Ok(members)=>i<log.len() && match log[i] {
+                PublishStep::InstallOld(a,m,before,input,end,r)=>
+                    a==*archive && m==*modules && before==installed && input==members@ &&
+                    match r {
+                        Err(e)=>log.len()==i+1 && end==after && out==Err(e),
+                        Ok(n)=>if counts.0+n>usize::MAX {
+                            log.len()==i+1 && end==after && out==Err(V::message("compiler worker count overflow"@))
+                        } else { i+1<log.len() && match log[i+1] {
+                            PublishStep::PublishOld(p,c,m,g,l,r)=>p==*plan && c==*checked && m==*modules && g==name && l==*lane && match r {
+                                Err(e)=>log.len()==i+2 && end==after && out==Err(e),
+                                Ok(v)=>match v.as_rows() {
+                                    None=>log.len()==i+2 && end==after && out==Err(V::message("expected compiler map"@)),
+                                    Some(rows)=>{
+                                        let saved=counts.1+V::table(rows).len();
+                                        if saved>usize::MAX {
+                                            log.len()==i+2 && end==after && out==Err(V::message("compiler worker count overflow"@))
+                                        } else {
+                                            let next=((counts.0+n) as usize,saved as usize);
+                                            let seen=prefix.push(log[i]).push(log[i+1]);
+                                            checkpointed::<V,I>(modules,dir,next,end,after,seen,log,match out{Ok(_)=>Ok(()),Err(e)=>Err(e)}) &&
+                                            (out.is_ok() ==> out==Ok(next))
+                                        }
+                                    }
+                                },
+                            },
+                            _=>false,
+                        }},
+                    },
+                _=>false,
+            },
+        }
+    }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        historical_group::<V,I>(plan,checked,modules,archive,lane,dir,group@,old(installed)@,final(installed)@,old(io).steps(),final(io).steps(),counts,out),
+        old(io).steps().is_prefix_of(final(io).steps()),
+    ))]
+    fn save_historical<V: PendingValue, I: HistoricalPublication<V>>(
+        plan: &V, checked: &V, modules: &V, archive: &I::Archive,
+        lane: &I::Arg, dir: &I::Arg, group: &String, installed: &mut Vec<String>,
+        counts: CountsForLane, io: &mut I,
+    ) -> Checked<V, CountsForLane> {
+        let members = I::members(plan.field("shards").field(group.as_str()).field("members"))?;
+        let compiled = io.install_old(archive, modules, installed, &members)?;
+        if compiled > usize::MAX - counts.0 {
+            return Err(V::error("compiler worker count overflow"));
+        }
+        let published = io.publish_old(plan, checked, modules, group, lane)?;
+        let saved = V::length(rows(&published)?);
+        if saved > usize::MAX - counts.1 {
+            return Err(V::error("compiler worker count overflow"));
+        }
+        let next = (counts.0 + compiled, counts.1 + saved);
+        #[cfg(verus_keep_ghost)]
+        let prior: Ghost<PublishedSteps<V,I>> = verus_exec_expr!(Ghost(io.steps()));
+        let checkpoint = checkpoint_group(modules, dir, next, installed, io);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let i = old(io).steps().len() as int;
+            assert(io.steps()[i]==prior@[i]);
+            assert(io.steps()[i+1]==prior@[i+1]);
+            assert(old(io).steps().is_prefix_of(io.steps()));
+        }
+        checkpoint?;
+        Ok(next)
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn historical_prefix<V:PendingValue,I:HistoricalPublication<V>>(
+        plan:&V,checked:&V,modules:&V,archive:&I::Archive,lane:&I::Arg,dir:&I::Arg,groups:Seq<Name>,
+        initial:PublishedSteps<V,I>,log:PublishedSteps<V,I>,installed:Seq<String>,counts:CountsForLane)->bool
+        decreases groups.len()
+    {
+        if groups.len()==0 {log==initial && installed.len()==0 && counts==(0usize,0usize)}
+        else {
+            exists |prior:PublishedSteps<V,I>,before:Seq<String>,prev:CountsForLane|
+                historical_prefix::<V,I>(plan,checked,modules,archive,lane,dir,groups.drop_last(),initial,prior,before,prev)
+                && #[trigger] historical_group::<V,I>(plan,checked,modules,archive,lane,dir,groups.last(),before,installed,prior,log,prev,Ok(counts))
+        }
+    }
+
+    spec fn historical_groups<V:PendingValue,I:HistoricalPublication<V>>(
+        plan:&V,checked:&V,modules:&V,archive:&I::Archive,lane:&I::Arg,dir:&I::Arg,groups:Seq<Name>,
+        initial:PublishedSteps<V,I>,log:PublishedSteps<V,I>,out:Checked<V,()>)->bool{
+        (exists|seen:PublishedSteps<V,I>,installed:Seq<String>,counts:CountsForLane|
+            #[trigger] historical_prefix::<V,I>(plan,checked,modules,archive,lane,dir,groups,initial,seen,installed,counts)
+            && log==seen.push(PublishStep::Report(counts,out)))
+        || (out matches Err(e) && exists|i:int,prior:PublishedSteps<V,I>,before:Seq<String>,counts:CountsForLane,after:Seq<String>|
+            0<=i<groups.len() &&
+            #[trigger] historical_prefix::<V,I>(plan,checked,modules,archive,lane,dir,groups.take(i),initial,prior,before,counts)
+            && #[trigger] historical_group::<V,I>(plan,checked,modules,archive,lane,dir,groups[i],before,after,prior,log,counts,Err(e)))
+    }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        historical_groups::<V,I>(plan,checked,modules,archive,lane,dir,pending.deep_view(),old(io).steps(),final(io).steps(),out),
+        old(io).steps().is_prefix_of(final(io).steps()),
+    ))]
+    fn historical_children<V: PendingValue, I: HistoricalPublication<V>>(
+        plan: &V, checked: &V, modules: &V, archive: &I::Archive,
+        lane: &I::Arg, dir: &I::Arg, pending: &Vec<&String>, io: &mut I,
+    ) -> Checked<V, ()> {
+        let mut counts = (0usize, 0usize);
+        let mut installed = Vec::new();
+        let mut i = 0;
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant i<=pending.len(),old(io).steps().is_prefix_of(io.steps()),
+                historical_prefix::<V,I>(plan,checked,modules,archive,lane,dir,pending.deep_view().take(i as int),
+                    old(io).steps(),io.steps(),installed@,counts),
+            decreases pending.len()-i,
+        ))]
+        while i < pending.len() {
+            let group = pending[i];
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(pending.deep_view()[i as int]==group@);
+                assert(pending.deep_view().take(i+1).drop_last()==pending.deep_view().take(i as int));
+                assert(pending.deep_view().take(i+1).last()==group@);
+            }
+            counts = save_historical(plan, checked, modules, archive, lane, dir, group, &mut installed, counts, io)?;
+            i += 1;
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {assert(pending.deep_view().take(i as int)==pending.deep_view());}
+        io.report(counts)
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn historical_ready<V:PendingValue,I:HistoricalPublication<V>>(plan:&V,source:&String,raw:&V,
+        modules:&V,lane:&I::Arg,dir:&I::Arg,pending:Seq<Name>,prefix:PublishedSteps<V,I>,log:PublishedSteps<V,I>,out:Checked<V,()>)->bool{
+        let i=prefix.len() as int;
+        &&& prefix.is_prefix_of(log)
+        &&& i<log.len()
+        &&& match log[i] {
+            PublishStep::Validate(p,v,r)=>p==*plan && v==*raw && match r {
+                Err(e)=>log.len()==i+1 && out==Err(e),
+                Ok(checked)=>i+1<log.len() && match log[i+1] {
+                    PublishStep::Restore(q,order,c,r)=>q==*plan && order==V::empty_list() && c==checked && match r {
+                        Err(e)=>log.len()==i+2 && out==Err(e),
+                        Ok(inputs)=>{
+                            let prior=prefix.push(log[i]).push(log[i+1]);
+                            let archive=I::packed(source,plan.at("compiler_dag"@),&inputs);
+                            let opened=prior.push(PublishStep::Output(*dir,Ok(())));
+                            (out matches Err(e) && log==prior.push(PublishStep::Output(*dir,Err(e)))) ||
+                            if pending.len()==0 {
+                                historical_groups::<V,I>(plan,&checked,modules,&archive,lane,dir,pending,opened,log,out)
+                            } else {
+                                (out matches Err(e) && log==opened.push(PublishStep::Worker(Err(e)))) ||
+                                historical_groups::<V,I>(plan,&checked,modules,&archive,lane,dir,pending,opened.push(PublishStep::Worker(Ok(()))),log,out)
+                            }
+                        }
+                    },
+                    _=>false,
+                }
+            },
+            _=>false,
+        }
+    }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        historical_ready::<V,I>(plan,source,raw,modules,lane,dir,pending.deep_view(),old(io).steps(),final(io).steps(),out),
+    ))]
+    fn restore_historical_lane<V: PendingValue, I: HistoricalPublication<V>>(
+        plan: &V, source: &String, raw: &V, modules: &V, lane: &I::Arg, dir: &I::Arg,
+        pending: &Vec<&String>, io: &mut I,
+    ) -> Checked<V, ()> {
+        let checked = io.validate(plan, raw)?;
+        let mut inputs = io.restore(plan, &V::empty_order(), checked.copy_json())?;
+        let archive = I::archive(source, plan.field("compiler_dag"), &mut inputs);
+        io.prepare_output(dir)?;
+        if !pending.is_empty() {
+            io.authorize()?;
+        }
+        #[cfg(verus_keep_ghost)]
+        let start: Ghost<PublishedSteps<V,I>> = verus_exec_expr!(Ghost(io.steps()));
+        let result = historical_children(plan, &checked, modules, &archive, lane, dir, pending, io);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let i=old(io).steps().len() as int;
+            assert(io.steps()[i]==start@[i]);
+            assert(io.steps()[i+1]==start@[i+1]);
+            assert(old(io).steps().is_prefix_of(io.steps()));
+        }
+        result
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn historical_layout<V:for<'a> Entries<'a>,I:HistoricalPublication<V>>(
+        plan:&V,all:V,groups:Seq<Name>,source:&String,raw:&V,modules:&V,lane:usize,arg:&I::Arg,dir:&I::Arg,
+        splits:&BTreeMap<String,V>,complete:Map<Name,V>,before:PublishedSteps<V,I>,after:PublishedSteps<V,I>,out:Checked<V,()>)->bool{
+        match assigned_children(splits,groups,Seq::empty()) {
+            Err(e)=>before==after && out==Err(e),
+            Ok(assigned)=>{
+                let (replaced,result)=replacement(plan,all,groups);
+                match result {
+                    Err(e)=>before==after && out==Err(e),
+                    Ok(())=>{
+                        let full=replaced.with_lane(lane,assigned);
+                        match missing_children(&full,false,complete,assigned,Seq::empty()){
+                            Err(e)=>before==after && out==Err(e),
+                            Ok(pending)=>historical_ready::<V,I>(&full,source,raw,modules,arg,dir,pending,before,after,out),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    spec fn historical_recovery<V:for<'a> Entries<'a>>(
+        plan:&V,lane:usize,prefix:Seq<Observation<V>>,log:Seq<Observation<V>>,end:&V,
+        out:Checked<V,(Vec<String>,LaneReady<V>)>)->bool {
+        match lane_scope(plan,lane) {
+            Err(e)=>*end==*plan && prefix==log && out==Err(e),
+            Ok((groups,scope))=>{
+                let scoped=plan.set_json("shards"@,V::from_table(scope));
+                match out {
+                    Err(e)=>recovery(&scoped,None,prefix,log,end,Err(e)),
+                    Ok((names,(all,splits,complete)))=>groups==names.deep_view()
+                        && all==*plan.at("shards"@) && recovery(&scoped,None,prefix,log,end,Ok((splits,complete))),
+                }
+            }
+        }
+    }
+
+    spec fn historical_work<V:for<'a> Entries<'a>,I:HistoricalPublication<V>>(
+        input:&BatchPlan<V>,raw:&V,modules:&V,lane:usize,arg:&I::Arg,dir:&I::Arg,
+        prefix:Seq<Observation<V>>,log:Seq<Observation<V>>,before:PublishedSteps<V,I>,after:PublishedSteps<V,I>,out:Checked<V,()>)->bool{
+        (out matches Err(e) && before==after && exists|p:V| #[trigger] historical_recovery(&input.plan,lane,prefix,log,&p,Err(e)))
+        || exists|p:V,groups:Vec<String>,all:V,splits:BTreeMap<String,V>,complete:V::Rows|
+            #[trigger] historical_recovery(&input.plan,lane,prefix,log,&p,Ok((groups,(all,splits,complete)))) &&
+            historical_layout::<V,I>(&p,all,groups.deep_view(),&input.source,raw,modules,lane,arg,dir,&splits,
+                V::table(&complete),before,after,out)
+    }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        historical_recovery(old(plan),lane,old(io).log(),final(io).log(),final(plan),out),
+    ))]
+    fn recover_historical<V: for<'a> Entries<'a>, C: Recovery<V>>(
+        plan: &mut V, lane: usize, io: &mut C,
+    ) -> Checked<V, (Vec<String>, LaneReady<V>)> {
+        let (groups, scope) = assigned_groups(plan, lane)?;
+        let all = plan.replace_shards(V::into_value(scope));
+        let (splits, complete) = recover(plan, None, io)?;
+        Ok((groups, (all, splits, complete)))
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        historical_work::<V,I>(input,raw,modules,lane,arg,dir,old(io).log(),final(io).log(),old(publisher).steps(),final(publisher).steps(),out),
+    ))]
+    fn work_historical<V: for<'a> Entries<'a>, C: BatchWorker<V>, I: HistoricalPublication<V, Arg = C::Arg>>(
+        input: &BatchPlan<V>, raw: &V, modules: &V, lane: usize, arg: &C::Arg, dir: &C::Arg,
+        io: &mut C, publisher: &mut I,
+    ) -> Checked<V, ()> {
+        let mut plan = input.plan.copy_json();
+        let (groups, (all, splits, complete)) = recover_historical(&mut plan, lane, io)?;
+        let assigned = lane_children(&splits, &groups)?;
+        replace_scope(&mut plan, all, &groups)?;
+        plan.set_lane(lane, &assigned);
+        let pending = pending_children(&plan, false, &complete, &assigned)?;
+        restore_historical_lane(&plan, &input.source, raw, modules, arg, dir, &pending, publisher)
+    }
+
+    // The worker reads the receipt file at entry but validates the rows after
+    // recovering this lane. Snapshot and receipt errors also apply to full hits.
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn lane_deadline(setting:Option<Vec<u8>>)->bool {
+        match setting {
+            None=>true,
+            Some(bytes)=>crate::operation_budget::timeout_prefix(bytes@,bytes@.len()) matches Some(n) && n>0,
+        }
+    }
+    spec fn historical_call<V:for<'a> Entries<'a>,C:BatchWorker<V>,I:HistoricalPublication<V,Arg=C::Arg>>(
+        path:&C::Arg,receipts:&C::Arg,input:&BatchPlan<V>,lane:usize,start:Seq<Observation<V>>,log:Seq<Observation<V>>,
+        before:PublishedSteps<V,I>,after:PublishedSteps<V,I>,out:Checked<V,()>)->bool{
+        let file=C::raw(receipts);
+        let dag=input.plan.at("compiler_dag"@);
+        match C::parent_of(path) {
+            None=>log==start && before==after && out==Err(V::message("missing compiler plan parent"@)),
+            Some(dir)=>exists|setting:Option<Vec<u8>>| {
+                let prefix=#[trigger] start.push(Observation::Timeout(setting));
+                if !lane_deadline(setting) {
+                    log==prefix && before==after && out==Err(V::message(LANE_TIMEOUT@))
+                } else {
+                (out matches Err(e) && before==after && log==prefix.push(Observation::Raw(file,Err(e))))
+                || (out matches Err(e) && before==after && exists|raw:V| log==
+                    (#[trigger] prefix.push(Observation::Raw(file,Ok(raw)))).push(Observation::Verify(input.source@,Err(e))))
+                || (out matches Err(e) && after==before.push(PublishStep::Modules(*dag,Err(e)))
+                    && exists|raw:V| log==(#[trigger] prefix.push(Observation::Raw(file,Ok(raw)))).push(Observation::Verify(input.source@,Ok(()))))
+                || exists|raw:V,modules:V| #[trigger] historical_work::<V,I>(input,&raw,&modules,lane,
+                    &C::literal(V::decimal_key(lane as u64)),&C::shard_dir(&dir,lane),
+                    prefix.push(Observation::Raw(file,Ok(raw))).push(Observation::Verify(input.source@,Ok(()))),
+                    log,before.push(PublishStep::Modules(*dag,Ok(modules))),after,out)
+                }
+            }
+        }
+    }
+    }
+
+    const LANE_TIMEOUT: &str = "STRATALINT_LEAN_CACHE_RELEASE_TIMEOUT_SECONDS must be 1..21600";
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        historical_call::<V,C,I>(path,receipts,input,lane,old(io).log(),final(io).log(),old(publisher).steps(),final(publisher).steps(),out),
+    ))]
+    fn historical_dag<V: for<'a> Entries<'a>, C: BatchWorker<V>, I: HistoricalPublication<V, Arg = C::Arg>>(
+        path: &C::Arg, receipts: &C::Arg, input: &BatchPlan<V>, lane: usize,
+        io: &mut C, publisher: &mut I,
+    ) -> Checked<V, ()> {
+        let Some(parent) = C::parent(path) else {
+            return Err(V::error("missing compiler plan parent"));
+        };
+        // The old Remote validates this setting before opening the receipt file.
+        // An empty unit assignment never uses a legacy volume.
+        let setting = io.release_timeout();
+        let timeout = match &setting {
+            Some(bytes) => Some(bytes.as_slice()),
+            None => None,
+        };
+        if crate::operation_budget::operation_timeout(timeout).is_none() {
+            return Err(V::error(LANE_TIMEOUT));
+        }
+        let raw = io.raw_receipts(receipts)?;
+        io.verify(input.source.as_str())?;
+        let modules = publisher.modules(input.plan.field("compiler_dag"))?;
+        let arg = C::native(V::decimal(lane as u64).as_str());
+        let dir = C::shard_path(&parent, lane);
+        work_historical(input, &raw, &modules, lane, &arg, &dir, io, publisher)
+    }
+
     #[cfg(verus_keep_ghost)]
     verus! {
     trait BatchWorker<V:PendingValue>:ReceiptFiles<V>+Lane<V>{
+        fn release_timeout(&mut self)->(r:Option<Vec<u8>>)
+            ensures final(self).log()==old(self).log().push(Observation::Timeout(r));
+        fn raw_receipts(&mut self,path:&Self::Arg)->(r:Checked<V,V>)
+            ensures final(self).log()==old(self).log().push(Observation::Raw(Self::raw(path),r));
         spec fn literal(s:Name)->Self::Arg;
         spec fn shard_dir(dir:&Self::Arg,lane:usize)->Self::Arg;
         fn native(text:&str)->(a:Self::Arg)
@@ -5086,15 +5635,17 @@ pub(crate) mod runtime {
         }
     }
 
-    spec fn batch_member<V:for<'a> Entries<'a>,C:BatchWorker<V>,I:Publication<V,Arg=C::Arg>>(
-        path:&C::Arg,receipts:&C::Arg,coherent:bool,script:Name,lane:usize,prefix:Seq<Observation<V>>,log:Seq<Observation<V>>,
+    spec fn batch_member<V:for<'a> Entries<'a>,C:BatchWorker<V>,I:HistoricalPublication<V,Arg=C::Arg>>(
+        path:&C::Arg,receipts:&C::Arg,input:&BatchPlan<V>,script:Name,lane:usize,prefix:Seq<Observation<V>>,log:Seq<Observation<V>>,
         before:PublishedSteps<V,I>,after:PublishedSteps<V,I>,out:Checked<V,()>)->bool{
-        if coherent {
+        if input.coherent {
             let args=seq![*path,C::literal(V::decimal_key(lane as u64)),*receipts];
             match out{
                 Err(e)=>laid_out::<V,C,I>(args,true,prefix,log,before,after,Err(e)),
                 Ok(())=>exists|v:V| #[trigger] laid_out::<V,C,I>(args,true,prefix,log,before,after,Ok(v)),
             }
+        } else if input.ordinary {
+            historical_call::<V,C,I>(path,receipts,input,lane,prefix,log,before,after,out)
         } else {
             before==after && legacy_call::<V,C>(path,receipts,script,lane,prefix,log,out)
         }
@@ -5102,6 +5653,8 @@ pub(crate) mod runtime {
     }
     #[cfg(not(verus_keep_ghost))]
     trait BatchWorker<V: PendingValue>: ReceiptFiles<V> + Lane<V> {
+        fn release_timeout(&mut self) -> Option<Vec<u8>>;
+        fn raw_receipts(&mut self, path: &Self::Arg) -> Checked<V, V>;
         fn native(text: &str) -> Self::Arg;
         fn copy_arg(arg: &Self::Arg) -> Self::Arg;
         fn shard_path(dir: &Self::Arg, lane: usize) -> Self::Arg;
@@ -5109,6 +5662,15 @@ pub(crate) mod runtime {
     }
     #[cfg(not(verus_keep_ghost))]
     impl BatchWorker<Value> for Published {
+        // verus-boundary 32e5870b0bb04da88e5a7d7e69613f27adc6ba24858f21ac730e4c2967ed3451 Observe the native Release timeout bytes without lossy conversion.
+        fn release_timeout(&mut self) -> Option<Vec<u8>> {
+            std::env::var_os("STRATALINT_LEAN_CACHE_RELEASE_TIMEOUT_SECONDS")
+                .map(OsString::into_encoded_bytes)
+        }
+        // verus-boundary 588b74b7f3cc81597f1749f29758f0dc1ba3be55a16381fd45f404e018554019 Read and decode the native receipt file without validating any unit rows yet.
+        fn raw_receipts(&mut self, path: &OsString) -> Result<Value> {
+            Ok(serde_json::from_slice(&std::fs::read(path)?)?)
+        }
         // verus-boundary 55119292289166a3112c2ef4f57524d26b6c1a273f285e23e6f761fa2cc38335 Convert UTF-8 text to a native OsString without parsing or inspecting it.
         fn native(text: &str) -> OsString {
             text.into()
@@ -5171,18 +5733,18 @@ pub(crate) mod runtime {
     }
 
     #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
-        batch_member::<V,C,I>(path,receipts,coherent,script@,lane,old(io).log(),final(io).log(),old(publisher).steps(),final(publisher).steps(),out),
+        batch_member::<V,C,I>(path,receipts,input,script@,lane,old(io).log(),final(io).log(),old(publisher).steps(),final(publisher).steps(),out),
     ))]
-    fn run_member<V: for<'a> Entries<'a>, C: BatchWorker<V>, I: Publication<V, Arg = C::Arg>>(
+    fn run_member<V: for<'a> Entries<'a>, C: BatchWorker<V>, I: HistoricalPublication<V, Arg = C::Arg>>(
         path: &C::Arg,
         receipts: &C::Arg,
-        coherent: bool,
+        input: &BatchPlan<V>,
         script: &str,
         lane: usize,
         io: &mut C,
         publisher: &mut I,
     ) -> Checked<V, ()> {
-        if coherent {
+        if input.coherent {
             let args = [
                 C::copy_arg(path),
                 C::native(V::decimal(lane as u64).as_str()),
@@ -5191,6 +5753,8 @@ pub(crate) mod runtime {
             #[cfg(verus_keep_ghost)]
             proof! {vstd::assert_seqs_equal!(args@,seq![*path,C::literal(V::decimal_key(lane as u64)),*receipts]);}
             lane_layout(&args, true, io, publisher)?;
+        } else if input.ordinary {
+            historical_dag(path, receipts, input, lane, io, publisher)?;
         } else {
             historical_lane(path, receipts, script, lane, io)?;
         }
@@ -5199,40 +5763,40 @@ pub(crate) mod runtime {
 
     #[cfg(verus_keep_ghost)]
     verus! {
-    spec fn batch_prefix<V:for<'a> Entries<'a>,C:BatchWorker<V>,I:Publication<V,Arg=C::Arg>>(
-        path:&C::Arg,receipts:&C::Arg,coherent:bool,script:Name,lanes:Seq<usize>,prefix:Seq<Observation<V>>,log:Seq<Observation<V>>,
+    spec fn batch_prefix<V:for<'a> Entries<'a>,C:BatchWorker<V>,I:HistoricalPublication<V,Arg=C::Arg>>(
+        path:&C::Arg,receipts:&C::Arg,input:&BatchPlan<V>,script:Name,lanes:Seq<usize>,prefix:Seq<Observation<V>>,log:Seq<Observation<V>>,
         before:PublishedSteps<V,I>,after:PublishedSteps<V,I>)->bool
         decreases lanes.len()
     {
         if lanes.len()==0 {prefix==log && before==after}
         else {
             exists|seen:Seq<Observation<V>>,prior:PublishedSteps<V,I>|
-                batch_prefix::<V,C,I>(path,receipts,coherent,script,lanes.drop_last(),prefix,seen,before,prior)
-                && #[trigger] batch_member::<V,C,I>(path,receipts,coherent,script,lanes.last(),seen,log,prior,after,Ok(()))
+                batch_prefix::<V,C,I>(path,receipts,input,script,lanes.drop_last(),prefix,seen,before,prior)
+                && #[trigger] batch_member::<V,C,I>(path,receipts,input,script,lanes.last(),seen,log,prior,after,Ok(()))
         }
     }
-    spec fn batch_lanes<V:for<'a> Entries<'a>,C:BatchWorker<V>,I:Publication<V,Arg=C::Arg>>(
-        path:&C::Arg,receipts:&C::Arg,coherent:bool,script:Name,lanes:Seq<usize>,prefix:Seq<Observation<V>>,log:Seq<Observation<V>>,
+    spec fn batch_lanes<V:for<'a> Entries<'a>,C:BatchWorker<V>,I:HistoricalPublication<V,Arg=C::Arg>>(
+        path:&C::Arg,receipts:&C::Arg,input:&BatchPlan<V>,script:Name,lanes:Seq<usize>,prefix:Seq<Observation<V>>,log:Seq<Observation<V>>,
         before:PublishedSteps<V,I>,after:PublishedSteps<V,I>,out:Checked<V,Vec<usize>>)->bool {
         match out {
-            Ok(xs)=>xs@==lanes && batch_prefix::<V,C,I>(path,receipts,coherent,script,lanes,prefix,log,before,after),
+            Ok(xs)=>xs@==lanes && batch_prefix::<V,C,I>(path,receipts,input,script,lanes,prefix,log,before,after),
             Err(e)=>exists|i:int,seen:Seq<Observation<V>>,prior:PublishedSteps<V,I>| 0<=i<lanes.len() &&
-                #[trigger] batch_prefix::<V,C,I>(path,receipts,coherent,script,lanes.take(i),prefix,seen,before,prior)
-                && #[trigger] batch_member::<V,C,I>(path,receipts,coherent,script,lanes[i],seen,log,prior,after,Err(e)),
+                #[trigger] batch_prefix::<V,C,I>(path,receipts,input,script,lanes.take(i),prefix,seen,before,prior)
+                && #[trigger] batch_member::<V,C,I>(path,receipts,input,script,lanes[i],seen,log,prior,after,Err(e)),
         }
     }
     }
     #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
-        batch_lanes::<V,C,I>(path,receipts,coherent,script@,requested@,old(io).log(),final(io).log(),old(publisher).steps(),final(publisher).steps(),out),
+        batch_lanes::<V,C,I>(path,receipts,input,script@,requested@,old(io).log(),final(io).log(),old(publisher).steps(),final(publisher).steps(),out),
     ))]
     fn run_batch_lanes<
         V: for<'a> Entries<'a>,
         C: BatchWorker<V>,
-        I: Publication<V, Arg = C::Arg>,
+        I: HistoricalPublication<V, Arg = C::Arg>,
     >(
         path: &C::Arg,
         receipts: &C::Arg,
-        coherent: bool,
+        input: &BatchPlan<V>,
         script: &str,
         requested: &Vec<usize>,
         io: &mut C,
@@ -5242,7 +5806,7 @@ pub(crate) mod runtime {
         let mut i = 0;
         #[cfg_attr(verus_keep_ghost,verus_spec(
             invariant i<=requested.len(),completed@==requested@.take(i as int),
-                batch_prefix::<V,C,I>(path,receipts,coherent,script@,requested@.take(i as int),old(io).log(),io.log(),old(publisher).steps(),publisher.steps()),
+                batch_prefix::<V,C,I>(path,receipts,input,script@,requested@.take(i as int),old(io).log(),io.log(),old(publisher).steps(),publisher.steps()),
             decreases requested.len()-i,
         ))]
         while i < requested.len() {
@@ -5253,7 +5817,7 @@ pub(crate) mod runtime {
                 assert(requested@.take(i+1).last()==lane);
                 assert(completed@.push(lane)==requested@.take(i+1));
             }
-            run_member(path, receipts, coherent, script, lane, io, publisher)?;
+            run_member(path, receipts, input, script, lane, io, publisher)?;
             completed.push(lane);
             i += 1;
         }
@@ -5264,37 +5828,37 @@ pub(crate) mod runtime {
 
     #[cfg(verus_keep_ghost)]
     verus! {
-    spec fn workers_and_receipt<V:for<'a> Entries<'a>,C:BatchWorker<V>,I:Publication<V,Arg=C::Arg>>(
-        path:&C::Arg,receipts:&C::Arg,source:&String,requested:&Vec<usize>,coherent:bool,script:Name,result:&C::Arg,scratch:&C::Scratch,
+    spec fn workers_and_receipt<V:for<'a> Entries<'a>,C:BatchWorker<V>,I:HistoricalPublication<V,Arg=C::Arg>>(
+        path:&C::Arg,receipts:&C::Arg,input:&BatchPlan<V>,requested:&Vec<usize>,script:Name,result:&C::Arg,scratch:&C::Scratch,
         prefix:Seq<Observation<V>>,log:Seq<Observation<V>>,before:PublishedSteps<V,I>,after:PublishedSteps<V,I>,out:Checked<V,V>)->bool{
-        (out matches Err(e) && batch_lanes::<V,C,I>(path,receipts,coherent,script,requested@,prefix,log,before,after,Err(e)))
+        (out matches Err(e) && batch_lanes::<V,C,I>(path,receipts,input,script,requested@,prefix,log,before,after,Err(e)))
         || exists|seen:Seq<Observation<V>>,done:Vec<usize>|
-            #[trigger] batch_lanes::<V,C,I>(path,receipts,coherent,script,requested@,prefix,seen,before,after,Ok(done))
-            && done@==requested@ && receipt_closed::<V,C>(source,requested@.len() as usize,done@,result,scratch,seen,log,out)
+            #[trigger] batch_lanes::<V,C,I>(path,receipts,input,script,requested@,prefix,seen,before,after,Ok(done))
+            && done@==requested@ && receipt_closed::<V,C>(&input.source,requested@.len() as usize,done@,result,scratch,seen,log,out)
     }
-    spec fn reserved_batch<V:for<'a> Entries<'a>,C:BatchWorker<V>,I:Publication<V,Arg=C::Arg>>(
-        args:Seq<C::Arg>,source:&String,requested:&Vec<usize>,coherent:bool,script:Name,prefix:Seq<Observation<V>>,
+    spec fn reserved_batch<V:for<'a> Entries<'a>,C:BatchWorker<V>,I:HistoricalPublication<V,Arg=C::Arg>>(
+        args:Seq<C::Arg>,input:&BatchPlan<V>,requested:&Vec<usize>,script:Name,prefix:Seq<Observation<V>>,
         log:Seq<Observation<V>>,before:PublishedSteps<V,I>,after:PublishedSteps<V,I>,out:Checked<V,V>)->bool{
         (out matches Err(e) && before==after && receipt_open::<V,C>(&args[3],prefix,log,Err(e)))
         || exists|seen:Seq<Observation<V>>,result:C::Arg,scratch:C::Scratch|
             #[trigger] receipt_open::<V,C>(&args[3],prefix,seen,Ok((result,scratch)))
-            && workers_and_receipt::<V,C,I>(&args[0],&args[2],source,requested,coherent,script,&result,&scratch,seen,log,before,after,out)
+            && workers_and_receipt::<V,C,I>(&args[0],&args[2],input,requested,script,&result,&scratch,seen,log,before,after,out)
     }
-    spec fn selected_batch<V:for<'a> Entries<'a>,C:BatchWorker<V>,I:Publication<V,Arg=C::Arg>>(
-        args:Seq<C::Arg>,source:&String,requested:&Vec<usize>,coherent:bool,prefix:Seq<Observation<V>>,
+    spec fn selected_batch<V:for<'a> Entries<'a>,C:BatchWorker<V>,I:HistoricalPublication<V,Arg=C::Arg>>(
+        args:Seq<C::Arg>,input:&BatchPlan<V>,requested:&Vec<usize>,prefix:Seq<Observation<V>>,
         log:Seq<Observation<V>>,before:PublishedSteps<V,I>,after:PublishedSteps<V,I>,out:Checked<V,V>)->bool{
         let script="tools/scripts/worktree/lean_module_cache.py"@;
-        (out matches Err(e) && before==after && history(coherent,script,prefix,log,Err(e)))
-        || exists|seen:Seq<Observation<V>>| #[trigger] history(coherent,script,prefix,seen,Ok(()))
-            && reserved_batch::<V,C,I>(args,source,requested,coherent,script,seen,log,before,after,out)
+        (out matches Err(e) && before==after && history(input.coherent,script,prefix,log,Err(e)))
+        || exists|seen:Seq<Observation<V>>| #[trigger] history(input.coherent,script,prefix,seen,Ok(()))
+            && reserved_batch::<V,C,I>(args,input,requested,script,seen,log,before,after,out)
     }
-    spec fn batch_result<V:for<'a> Entries<'a>,C:BatchWorker<V>+Assignments<V>,I:Publication<V,Arg=C::Arg>>(
+    spec fn batch_result<V:for<'a> Entries<'a>,C:BatchWorker<V>+Assignments<V>,I:HistoricalPublication<V,Arg=C::Arg>>(
         args:Seq<C::Arg>,prefix:Seq<Observation<V>>,log:Seq<Observation<V>>,
         before:PublishedSteps<V,I>,after:PublishedSteps<V,I>,out:Checked<V,V>)->bool{
         (out matches Err(e) && before==after && batch_read::<V,C>(args,prefix,log,Err(e)))
-        || (args.len()==4 && exists|source:String,requested:Vec<usize>,coherent:bool,seen:Seq<Observation<V>>|
-            #[trigger] batch_read::<V,C>(args,prefix,seen,Ok((source,requested,coherent))) && requested@.len()>0
-            && selected_batch::<V,C,I>(args,&source,&requested,coherent,seen,log,before,after,out))
+        || (args.len()==4 && exists|input:BatchPlan<V>,requested:Vec<usize>,seen:Seq<Observation<V>>|
+            #[trigger] batch_read::<V,C>(args,prefix,seen,Ok((input,requested))) && requested@.len()>0
+            && selected_batch::<V,C,I>(args,&input,&requested,seen,log,before,after,out))
     }
     }
 
@@ -5304,20 +5868,20 @@ pub(crate) mod runtime {
     fn batch<
         V: for<'a> Entries<'a>,
         C: BatchWorker<V> + Assignments<V> + Historical<V>,
-        I: Publication<V, Arg = C::Arg>,
+        I: HistoricalPublication<V, Arg = C::Arg>,
     >(
         args: &[C::Arg],
         io: &mut C,
         publisher: &mut I,
     ) -> Checked<V, V> {
-        let (source, requested, coherent) = batch_input(args, io)?;
+        let (input, requested) = batch_input(args, io)?;
         let (path, receipts, result) = (&args[0], &args[2], &args[3]);
         let script = "tools/scripts/worktree/lean_module_cache.py";
-        check_history(coherent, script, io)?;
+        check_history(input.coherent, script, io)?;
         let (result, scratch) = begin_receipt(result, io)?;
         let completed =
-            run_batch_lanes(path, receipts, coherent, script, &requested, io, publisher)?;
-        finish_receipt(&source, requested.len(), &completed, &result, &scratch, io)
+            run_batch_lanes(path, receipts, &input, script, &requested, io, publisher)?;
+        finish_receipt(&input.source, requested.len(), &completed, &result, &scratch, io)
     }
 
     #[cfg(not(verus_keep_ghost))]
@@ -5807,6 +6371,14 @@ pub(crate) mod runtime {
         }
 
         enum WorkerStep {
+            Output(Result<()>),
+            Snapshot(Value, Result<Value>),
+            Validate(Result<Value>),
+            Recover(&'static str, Vec<&'static str>, Result<usize>),
+            Space(Result<u64>),
+            Clear(Vec<&'static str>, Result<()>),
+            Checkpoint(CountsForLane, Result<()>),
+            Report(CountsForLane, Result<()>),
             Authorize(Result<()>),
             Restore(Result<Value>),
             Modules(Result<Value>),
@@ -5833,6 +6405,11 @@ pub(crate) mod runtime {
                 r
             }
             fn modules(&mut self, dag: &Value) -> Result<Value> {
+                if matches!(self.0.front(),Some(WorkerStep::Snapshot(_, _))) {
+                    let Some(WorkerStep::Snapshot(expected,r)) = self.0.pop_front() else { unreachable!() };
+                    assert_eq!(dag, &expected);
+                    return r;
+                }
                 assert_eq!(dag, &json!({"coherent":true}));
                 let Some(WorkerStep::Modules(r)) = self.0.pop_front() else {
                     panic!("unexpected modules")
@@ -5841,7 +6418,7 @@ pub(crate) mod runtime {
             }
             fn archive(source: &String, dag: &Value, inputs: &mut Value) -> Value {
                 assert_eq!(source, "source");
-                assert_eq!(dag, &json!({"coherent":true}));
+                assert_eq!(dag, inputs.get("dag").unwrap_or(&json!({"coherent":true})));
                 assert_eq!(inputs["rows"], json!({"shard":1}));
                 json!("archive")
             }
@@ -5884,6 +6461,69 @@ pub(crate) mod runtime {
                 assert_eq!(group, expected);
                 assert_eq!(checked, &json!({"verified":true}));
                 assert!(plan["shards"][group].is_object());
+                r
+            }
+        }
+        impl HistoricalPublication<Value> for WorkerScript {
+            fn prepare_output(&mut self, dir: &OsString) -> Result<()> {
+                assert!(dir == "compiler-shards-0" || dir == "compiler-shards-1");
+                let Some(WorkerStep::Output(r)) = self.0.pop_front() else {
+                    panic!("unexpected output directory")
+                };
+                r
+            }
+            fn validate(&mut self, plan: &Value, raw: &Value) -> Result<Value> {
+                assert_eq!(plan["lanes"], json!([["left", "right"], ["other"]]));
+                assert!(plan["shards"]["other"].is_object());
+                assert_eq!(raw, &json!({"raw":"all"}));
+                let Some(WorkerStep::Validate(r)) = self.0.pop_front() else {
+                    panic!("unexpected receipt validation")
+                };
+                r
+            }
+            fn install_old(&mut self, archive: &Value, modules: &Value, installed: &mut Vec<String>, members: &[String]) -> Result<usize> {
+                assert_eq!(archive, &json!("archive"));
+                assert_eq!(modules, &json!("modules"));
+                let Some(WorkerStep::Recover(member, prior, r)) = self.0.pop_front() else {
+                    panic!("unexpected historical install")
+                };
+                assert_eq!(members, &[member]);
+                assert_eq!(installed.as_slice(), prior);
+                installed.extend_from_slice(members);
+                r
+            }
+            fn publish_old(&mut self, plan: &Value, checked: &Value, modules: &Value, group: &String, lane: &OsString) -> Result<Value> {
+                assert_ne!(plan["compiler_dag"]["coherent"], true);
+                assert!(plan["shards"][group].get("assembly").is_none());
+                self.publish(plan, checked, modules, group, lane)
+            }
+            fn free(&mut self) -> Result<u64> {
+                let Some(WorkerStep::Space(r)) = self.0.pop_front() else {
+                    panic!("unexpected space observation")
+                };
+                r
+            }
+            fn clear(&mut self, installed: &[String], modules: &Value) -> Result<()> {
+                assert_eq!(modules, &json!("modules"));
+                let Some(WorkerStep::Clear(names, r)) = self.0.pop_front() else {
+                    panic!("unexpected removal")
+                };
+                assert_eq!(installed, names);
+                r
+            }
+            fn checkpoint(&mut self, dir: &OsString, counts: CountsForLane) -> Result<()> {
+                assert_eq!(dir, "compiler-shards-0");
+                let Some(WorkerStep::Checkpoint(expected, r)) = self.0.pop_front() else {
+                    panic!("unexpected checkpoint")
+                };
+                assert_eq!(counts, expected);
+                r
+            }
+            fn report(&mut self, counts: CountsForLane) -> Result<()> {
+                let Some(WorkerStep::Report(expected, r)) = self.0.pop_front() else {
+                    panic!("unexpected historical worker report")
+                };
+                assert_eq!(counts, expected);
                 r
             }
         }
@@ -6026,6 +6666,8 @@ pub(crate) mod runtime {
         }
 
         enum Step {
+            Timeout(Option<Vec<u8>>),
+            Raw(Result<Value>),
             Command(usize, Result<bool>),
             Absolute(Result<&'static str>),
             Exists(Result<bool>),
@@ -6486,15 +7128,21 @@ pub(crate) mod runtime {
                     "invalid compiler assembly mode"
                 );
             }
-            for (mode, b) in [
-                (json!({}), false),
-                (json!({"coherent":false}), false),
-                (json!({"coherent":true}), true),
+            for (mode, coherent, ordinary) in [
+                (json!({}), false, false),
+                (json!({"coherent":false}), false, false),
+                (json!({"coherent":true}), true, false),
+                (json!({"modules":{}}), false, true),
+                (json!({"coherent":false,"files":{}}), false, true),
+                (json!({"coherent":true,"modules":{}}), true, false),
             ] {
+                let (input, xs) = run(mode.clone(), json!([1, 0])).unwrap();
                 assert_eq!(
-                    run(mode, json!([1, 0])).unwrap(),
-                    ("source".into(), vec![1, 0], b)
+                    (input.source, xs, input.coherent),
+                    ("source".into(), vec![1, 0], coherent)
                 );
+                assert_eq!(input.plan["compiler_dag"], mode);
+                assert_eq!(input.ordinary, ordinary);
             }
         }
 
@@ -6734,6 +7382,19 @@ pub(crate) mod runtime {
         }
 
         impl BatchWorker<Value> for Script {
+            fn release_timeout(&mut self) -> Option<Vec<u8>> {
+                let Some(Step::Timeout(setting)) = self.0.pop_front() else {
+                    panic!("unexpected timeout observation")
+                };
+                setting
+            }
+            fn raw_receipts(&mut self, path: &OsString) -> Result<Value> {
+                assert_eq!(path, "receipts");
+                let Some(Step::Raw(r)) = self.0.pop_front() else {
+                    panic!("unexpected historical receipt read")
+                };
+                r
+            }
             fn native(text: &str) -> OsString {
                 Published::native(text)
             }
@@ -6794,6 +7455,172 @@ pub(crate) mod runtime {
             ));
             steps
         }
+        fn dag_batch(dag: Value, lanes: Value) -> Vec<Step> {
+            let mut steps = historical_batch(lanes);
+            steps[0] = Step::Plan(Ok(json!({
+                "compiler_dag":dag,"lanes":[["left","right"],["other"]],
+                "shards":{"left":{"members":["A"]},"right":{"members":["B"]},"other":{"members":["C"]}},
+                "inherited":{}
+            })));
+            steps.extend(open_steps());
+            steps
+        }
+
+        #[test]
+        fn historical_dag_batch_opens_receipts_without_starting_a_script() {
+            for dag in [
+                json!({"modules":{}}), json!({"coherent":false,"modules":{}}),
+                json!({"environment":null}), json!({"files":null}), json!({"modules":null}),
+            ] {
+                let mut steps = dag_batch(dag, json!([1,0]));
+                steps.push(Step::Timeout(Some(b"21600".to_vec())));
+                steps.push(Step::Raw(Err("bad receipt file".into())));
+                assert_eq!(scripted_batch(steps).unwrap_err().to_string(), "bad receipt file");
+            }
+        }
+        fn old_lane(steps: &mut Vec<Step>, lane: usize, done: bool) {
+            use Step::*;
+            let shards = if lane == 0 {
+                json!({"left":{"members":["A"]},"right":{"members":["B"]}})
+            } else {
+                json!({"other":{"members":["C"]}})
+            };
+            let read = if done { shards.clone() } else { json!({}) };
+            steps.extend([
+                Timeout(None),
+                Raw(Ok(json!({"raw":"all"}))),
+                Verify(Ok(())),
+                Load(shards.clone(), Ok(Splits::new())),
+                Expand(shards.clone(), Splits::new(), shards.clone(), Ok(())),
+                Read(shards, Ok(read)),
+            ]);
+        }
+
+        fn old_inputs(dag: &Value) -> Vec<WorkerStep> {
+            use WorkerStep::*;
+            vec![
+                Snapshot(dag.clone(), Ok(json!("modules"))),
+                Validate(Ok(json!({"verified":true}))),
+                Restore(Ok(json!({"rows":{"shard":1},"dag":dag}))),
+                Output(Ok(())),
+            ]
+        }
+
+        fn old_batch(steps: Vec<Step>, work: Vec<WorkerStep>) -> Result<Value> {
+            let mut io = Script(steps.into());
+            let mut publisher = WorkerScript(work.into());
+            let result = batch(&batch_args(), &mut io, &mut publisher);
+            assert!(io.0.is_empty() && publisher.0.is_empty());
+            result
+        }
+
+        #[test]
+        fn historical_dag_batch_checks_complete_lanes_and_keeps_the_first_error() {
+            use WorkerStep::*;
+            let dag = json!({"modules":{}});
+            let start = || dag_batch(dag.clone(), json!([1,0]));
+            let mut steps = start();
+            steps.push(Step::Timeout(Some(b"0".to_vec())));
+            assert_eq!(old_batch(steps, vec![]).unwrap_err().to_string(), LANE_TIMEOUT);
+            let mut steps = start();
+            steps.extend([Step::Timeout(None),Step::Raw(Ok(json!({}))),Step::Verify(Ok(()))]);
+            assert_eq!(old_batch(steps, vec![Snapshot(dag.clone(),Err("snapshot".into()))]).unwrap_err().to_string(),"snapshot");
+            let mut steps = start();
+            old_lane(&mut steps, 1, true);
+            let mut work = old_inputs(&dag);
+            work.truncate(1);
+            work.push(Validate(Err("bad unrelated row".into())));
+            assert_eq!(old_batch(steps,work).unwrap_err().to_string(),"bad unrelated row");
+            let mut steps = start();
+            old_lane(&mut steps, 1, true);
+            let mut work = old_inputs(&dag);
+            work.pop();
+            work.push(Output(Err("output is a file".into())));
+            assert_eq!(old_batch(steps,work).unwrap_err().to_string(),"output is a file");
+            let mut steps = start();
+            old_lane(&mut steps, 1, true);
+            old_lane(&mut steps, 0, false);
+            let mut work = old_inputs(&dag);
+            work.push(Report((0,0),Ok(())));
+            work.extend(old_inputs(&dag));
+            work.push(Authorize(Err("denied".into())));
+            assert_eq!(old_batch(steps,work).unwrap_err().to_string(),"denied");
+        }
+
+        #[test]
+        fn historical_dag_batch_counts_physical_rows_and_evicts_only_below_four_gib() {
+            use WorkerStep::*;
+            for (dag, free, changed) in [
+                (json!({"modules":{}}), 1u64<<32, false),
+                (json!({"coherent":false,"modules":{}}), (1u64<<32)-1, true),
+            ] {
+                let mut steps = dag_batch(dag.clone(),json!([1,0]));
+                old_lane(&mut steps,1,true);
+                old_lane(&mut steps,0,false);
+                let mut work = old_inputs(&dag);
+                work.push(Report((0,0),Ok(())));
+                work.extend(old_inputs(&dag));
+                work.extend([Authorize(Ok(())),Recover("A",vec![],Ok(1)),
+                    Publish("left",Ok(json!({"a":1,"b":2}))),Space(Ok(free))]);
+                let prior = if changed {
+                    work.push(Clear(vec!["A"],Ok(())));
+                    vec![]
+                } else { vec!["A"] };
+                work.extend([
+                    Checkpoint((1,2),Ok(())),Recover("B",prior,Ok(0)),
+                    Publish("right",Ok(json!({"c":3}))),Space(Ok(u64::MAX)),
+                    Checkpoint((1,3),Ok(())),Report((1,3),Ok(())),
+                ]);
+                if changed {
+                    steps.push(Step::Verify(Err("changed".into())));
+                    assert_eq!(old_batch(steps,work).unwrap_err().to_string(),"changed");
+                } else {
+                    let expected = json!({"lanes":[1,0]});
+                    steps.extend([Step::Verify(Ok(())),Step::Write(expected.clone(),Ok(())),Step::Link(Ok(()))]);
+                    assert_eq!(old_batch(steps,work).unwrap(),expected);
+                }
+            }
+        }
+
+        #[test]
+        fn historical_dag_batch_stops_before_the_next_child_or_lane() {
+            use WorkerStep::*;
+            let dag=json!({"coherent":false,"modules":{}});
+            for (index,error) in ["member","save","space","cleanup","checkpoint","second"].into_iter().enumerate() {
+                let mut steps=dag_batch(dag.clone(),json!([0,1]));
+                old_lane(&mut steps,0,false);
+                let mut work=old_inputs(&dag);
+                work.push(Authorize(Ok(())));
+                let result = |n| if n == index {Err(error.into())} else {Ok(())};
+                work.extend([
+                    Recover("A",vec![],result(0).map(|_|1)),
+                    Publish("left",result(1).map(|_|json!({"a":1}))),
+                    Space(result(2).map(|_|0)),
+                    Clear(vec!["A"],result(3)),
+                    Checkpoint((1,1),result(4)),
+                    Recover("B",vec![],result(5).map(|_|0)),
+                ].into_iter().take(index+1));
+                assert_eq!(old_batch(steps,work).unwrap_err().to_string(),error);
+            }
+        }
+
+        #[test]
+        fn historical_dag_overlay_snapshots_keep_the_checkout_builder() {
+            for dag in [json!({}), json!({"coherent":false,"units":{},"seeds":{}})] {
+                let mut steps = dag_batch(dag, json!([1]));
+                steps.push(Step::Command(1, Err("checkout builder".into())));
+                assert_eq!(scripted_batch(steps).unwrap_err().to_string(), "checkout builder");
+            }
+            for index in [3,5] {
+                let mut row=json!(["pkg","A.lean",".",[],false,[],false]);
+                assert!(ordinary_historical_dag(&json!({"compiler_dag":{"modules":{"A":row}}})));
+                row[index]=json!(["overlay"]);
+                let mut steps=dag_batch(json!({"modules":{"A":row}}),json!([1]));
+                steps.push(Step::Command(1,Err("checkout builder".into())));
+                assert_eq!(scripted_batch(steps).unwrap_err().to_string(),"checkout builder");
+            }
+        }
+
         #[test]
         fn batch_workers_preserve_assignment_order_and_stop_without_receipt_on_first_failure() {
             use Step::*;

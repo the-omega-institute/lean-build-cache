@@ -3756,6 +3756,18 @@
       "edges": [
         {
           "kind": "runtime-input",
+          "to": "file:compiler-cache/src/operation_budget.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/assigned_units.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/compiler_workers.rs"
+        },
+        {
+          "kind": "runtime-input",
           "to": "file:compiler-cache/src/module_publication.rs"
         },
         {
