@@ -774,8 +774,38 @@ const PUBLIC_TYPE: &str = "Accept: application/vnd.github+json";
 const ASSET_TYPE: &str = "Accept: application/octet-stream";
 const NO_CACHE: &str = "Cache-Control: no-cache";
 
+// An explicit interval is streamed. Only inactivity, not progress, consumes
+// a socket wait. Buffered whole-asset requests keep their existing total cap.
+#[cfg_attr(verus_keep_ghost,verus_spec(ms=>ensures
+    ms == if remaining > 120000 {120000u64} else {remaining as u64},
+))]
+fn wait_millis(remaining: u128) -> u64 {
+    if remaining > 120_000 { 120_000 } else { remaining as u64 }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ms=>ensures
+    ms == if streaming || remaining <= 120000 {remaining} else {120000u128},
+))]
+fn transfer_millis(remaining: u128, streaming: bool) -> u128 {
+    if streaming { remaining } else { u128::from(wait_millis(remaining)) }
+}
+
+// A timeout ends the current stream without a successful child status.
+// The existing block decision retains only previously committed bytes.
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    *final(expired) == (*old(expired) || (result is Err && timeout)),
+    out == if result is Err && timeout {Ok(0usize)} else {result},
+))]
+fn range_receive<E>(result: Result<usize, E>, timeout: bool, expired: &mut bool) -> Result<usize, E> {
+    if result.is_err() && timeout {
+        *expired = true;
+        Ok(0)
+    } else {
+        result
+    }
+}
+
 struct Options<T> {
-    millis: u128,
     input: T,
     headers: Vec<&'static str>,
     range: Option<(u64, u64)>,
@@ -796,8 +826,7 @@ spec fn intended<T>(req:&Request,token:&str,timeout:u128,trusted:bool,leaked:boo
         let all=if req.no_cache{auth+seq!["--header",NO_CACHE]}else{auth};
         match out{
             Err(_)=>false,
-            Ok(p)=>p.millis==(if timeout>120000{120000u128}else{timeout})
-                && p.input==(if api{piped}else{closed})
+            Ok(p)=>p.input==(if api{piped}else{closed})
                 && (p.headers@ =~= all)
                 && p.range==(if req.cursor==0{None}else{Some((req.cursor,(req.size-1) as u64))}),
         }
@@ -819,8 +848,7 @@ fn options<T>(
     piped: T,
     closed: T,
 ) -> Result<Options<T>, &'static str> {
-    let millis = if timeout > 120_000 { 120_000 } else { timeout };
-    if millis == 0 {
+    if timeout == 0 {
         return Err(DEADLINE);
     }
     let bytes = token.as_bytes();
@@ -856,7 +884,6 @@ fn options<T>(
         Some((req.cursor, req.size - 1))
     };
     Ok(Options {
-        millis,
         input: if api { piped } else { closed },
         headers,
         range,
@@ -1856,7 +1883,7 @@ pub(crate) mod runtime {
         RangeSource, Request, Running, SHORT_BODY, WireResponse, decode_wire, download_asset,
         exchange, finish_response, first_hop, legacy_end, options, range_address, range_hop,
         range_source, record_range_bytes, refresh_range_hop, release_range_child, request,
-        segment, tail_exceeds_range,
+        segment, tail_exceeds_range, transfer_millis, wait_millis, range_receive,
     };
     #[cfg(test)]
     use super::{LIMIT, append, headers_only, signed_address};
@@ -1866,9 +1893,9 @@ pub(crate) mod runtime {
     use std::{
         error::Error,
         io::{self, BufRead, BufReader, Read, Write},
-        os::unix::process::CommandExt,
+        os::{fd::OwnedFd, unix::{net::UnixStream, process::CommandExt}},
         path::Path,
-        process::{Child, ChildStdout, Command, Stdio},
+        process::{Child, Command, Stdio},
         thread,
         time::{Duration, Instant},
     };
@@ -1908,7 +1935,7 @@ pub(crate) mod runtime {
         request_command(root, token, req, timeout, None)
     }
 
-    // verus-boundary fecd12225dac312dffe9fd73d25af840a48a0ea78860fbbe1ec6d92a0150bdd8 Bind checked request options to curl and format the explicit closed HTTP interval when supplied.
+    // verus-boundary 3fe775f44a4a527c439b96d070409cee827e57d2dddba92da75e170af8a43d94 Bind checked request options to curl and format the explicit closed HTTP interval when supplied.
     fn request_command(
         root: &Path,
         token: &str,
@@ -1925,7 +1952,7 @@ pub(crate) mod runtime {
             Stdio::piped(),
             Stdio::null(),
         )?;
-        let millis = opts.millis;
+        let millis = transfer_millis(timeout.as_millis(), explicit.is_some());
         let mut curl = Command::new("curl");
         curl.current_dir(root)
             .process_group(0)
@@ -1947,6 +1974,7 @@ pub(crate) mod runtime {
                 "--max-time",
             ])
             .arg(format!("{}.{:03}", millis / 1000, millis % 1000))
+            .args(explicit.map(|_| "--no-buffer"))
             .args([
                 "--request",
                 "GET",
@@ -2297,22 +2325,37 @@ pub(crate) mod runtime {
         }
     }
 
-    struct RangeProcess {
-        child: RangeGuard<Child>,
-        output: BufReader<ChildStdout>,
+    struct RangeOutput<S> {
+        stream: S,
+        expired: bool,
     }
 
-    impl Read for RangeProcess {
-        // verus-boundary 6cd372f86bdb63b5bbd3898fc98eafefe91f64b0c986885d969ce85131cb34d1 Read the curl stdout pipe into the caller's bounded block.
+    impl<S: Read> Read for RangeOutput<S> {
+        // verus-boundary 3922e7c541621e4b2711269111d88c35f844dedbb3d1a93c1a7efac15993515a Observe the native socket's receive result and its platform-dependent timeout error kind.
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let result = self.stream.read(buffer);
+            let timeout = matches!(result.as_ref().err().map(io::Error::kind),
+                Some(io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut));
+            range_receive(result, timeout, &mut self.expired)
+        }
+    }
+
+    struct RangeProcess<S, C: RangeChild> {
+        child: RangeGuard<C>,
+        output: BufReader<RangeOutput<S>>,
+    }
+
+    impl<S: Read, C: RangeChild> Read for RangeProcess<S, C> {
+        // verus-boundary 6cd372f86bdb63b5bbd3898fc98eafefe91f64b0c986885d969ce85131cb34d1 Read the buffered unmodified curl output into the caller's bounded block.
         fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
             self.output.read(buffer)
         }
     }
 
-    impl RangeBody for RangeProcess {
-        // verus-boundary d2637364020157e8de9f102fac6f24e3fa1254927c4bb3c0652b68b70c7180d1 Wait for the same curl child after observing the end of its stdout.
+    impl<S: Read, C: RangeChild> RangeBody for RangeProcess<S, C> {
+        // verus-boundary 0a1d52858e70991f66e519203b1cbf6b5585fc8b54ad40d0076208044f2dca38 Wait only after real EOF. On timeout the still-owned process is stopped by RangeGuard on drop.
         fn finish(&mut self) -> io::Result<Option<i32>> {
-            self.child.finish()
+            if self.output.get_ref().expired { Ok(None) } else { self.child.finish() }
         }
     }
 
@@ -2352,27 +2395,32 @@ pub(crate) mod runtime {
         }
     }
 
-    // verus-boundary e03f837ba9be9037f34e747d87ab1b3925ee56c9e87cf7be42b6803e0567d236 Run the existing private curl command with a range and return only its parsed head plus the owned success stream, or the bounded authenticated error prefix.
+    // verus-boundary 6e5b9e310f783fc51921f31d4481a9964ec95b220e1e3ce3ede00c3c86de0f75 Bind the remaining deadline and per-receive timeout to curl and a local socket pair, then read its HTTP head and bounded error prefix.
     fn fetch_range(
         root: &Path,
         token: &str,
         req: &Request<'_>,
         end: u64,
         deadline: Instant,
-    ) -> Result<Option<(Response, Option<RangeProcess>)>> {
+    ) -> Result<Option<(Response, Option<RangeProcess<UnixStream, Child>>)>> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
         let mut command = request_command(
             root,
             token,
             req,
-            deadline.saturating_duration_since(Instant::now()),
+            remaining,
             Some((req.cursor, end - 1)),
         )?;
+        let (stream, writer) = UnixStream::pair()?;
+        stream.set_read_timeout(Some(Duration::from_millis(wait_millis(remaining.as_millis()))))?;
+        command.stdout(OwnedFd::from(writer));
         let mut child = command.spawn().map_err(|_| "cannot start GitHub asset transport")?;
-        let stdout = child.stdout.take().expect("piped curl output");
+        // Command retains the writer after spawn. Close that copy before any read.
+        drop(command);
         let input = child.stdin.take();
         let mut process = RangeProcess {
             child: RangeGuard(Some(child)),
-            output: BufReader::new(stdout),
+            output: BufReader::new(RangeOutput { stream, expired: false }),
         };
         if let Some(mut pipe) = input {
             if writeln!(pipe, "Authorization: Bearer {token}").is_err() {
@@ -2387,6 +2435,9 @@ pub(crate) mod runtime {
         }
         if req.origin == Origin::Api && reply.status >= 400 {
             (&mut process).take(8192).read_to_end(&mut reply.body)?;
+            if process.output.get_ref().expired {
+                return Ok(None);
+            }
         }
         Ok(Some((reply, None)))
     }
@@ -2870,6 +2921,31 @@ pub(crate) mod runtime {
         }
 
         #[test]
+        fn legacy_range_keeps_streaming_past_one_wait() -> Result<()> {
+            let asset = range_fixture();
+            let request = Request {
+                origin: Origin::Public,
+                url: &asset.public,
+                cursor: PARENT_START,
+                size: asset.size,
+                no_cache: false,
+            };
+            // 9,114 bytes at 64 B/s take 143 s, with at most 1 s between writes.
+            // A single wait may time out, but this transfer is making progress.
+            for (budget, maximum) in [(180_000, "180.000"), (120_000, "120.000"), (875, "0.875")] {
+                let command = request_command(
+                    Path::new("."), "", &request, Duration::from_millis(budget),
+                    Some((PARENT_START, PARENT_END - 1)),
+                )?;
+                let args: Vec<_> = command.get_args().map(|s| s.to_str().unwrap()).collect();
+                assert!(args.windows(2).any(|p| p == ["--max-time", maximum]), "{args:?}");
+                assert!(args.contains(&"--no-buffer"));
+                assert!(args.contains(&"Range: bytes=9917180-9926293"));
+            }
+            Ok(())
+        }
+
+        #[test]
         fn legacy_range_reads_only_headers_before_exposing_stream() -> Result<()> {
             let wire = b"HTTP/2 103\r\nLink: early\r\n\r\nHTTP/2 206\r\nContent-Range: bytes 0-1/4\r\n\r\nab";
             let mut input = BufReader::new(&wire[..]);
@@ -2947,6 +3023,61 @@ pub(crate) mod runtime {
                 self.calls.borrow_mut().push(RangeChildCall::CancelAndReap);
                 Ok(())
             }
+        }
+
+        #[test]
+        fn legacy_range_receive_timeout_retries_from_last_complete_block() -> Result<()> {
+            assert_eq!(wait_millis(875), 875);
+            assert_eq!(wait_millis(180_000), 120_000);
+            let calls = std::cell::RefCell::new(Vec::new());
+            let mut waits = Vec::new();
+            let mut cursors = Vec::new();
+            let mut open_writer = None;
+            let mut reader = RangeReader::open(
+                Redirects::default(), range_fixture(), 0, 2,
+                Instant::now() + Duration::from_secs(180),
+                |req: &Request<'_>, end, _| {
+                    cursors.push(req.cursor);
+                    let (stream, mut writer) = UnixStream::pair()?;
+                    stream.set_read_timeout(Some(Duration::from_millis(25)))?;
+                    match cursors.len() {
+                        1 => {
+                            writer.write_all(b"a")?;
+                            open_writer = Some(writer);
+                        }
+                        2 => writer.write_all(b"ab")?,
+                        _ => panic!("unexpected additional retry"),
+                    }
+                    let body = RangeProcess {
+                        child: RangeGuard(Some(RangeChildMock { calls: &calls, broken_wait: false })),
+                        output: BufReader::new(RangeOutput { stream, expired: false }),
+                    };
+                    Ok(Some((range_reply(req.cursor, end, req.size, true), Some(body))))
+                },
+                |delay| waits.push(delay.as_secs()),
+            )?;
+            let mut bytes = Vec::new();
+            reader.read_to_end(&mut bytes)?;
+            drop(reader);
+            assert_eq!(bytes, b"ab");
+            assert_eq!(cursors, [0, 0]);
+            assert_eq!(waits, [1]);
+            assert_eq!(*calls.borrow(), [RangeChildCall::CancelAndReap, RangeChildCall::Wait]);
+            struct FaultingRead(io::ErrorKind);
+            impl Read for FaultingRead {
+                fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                    Err(self.0.into())
+                }
+            }
+            for kind in [io::ErrorKind::TimedOut, io::ErrorKind::WouldBlock] {
+                let mut stalled = RangeOutput { stream: FaultingRead(kind), expired: false };
+                assert_eq!(stalled.read(&mut [0])?, 0);
+                assert!(stalled.expired);
+            }
+            let mut failed = RangeOutput { stream: FaultingRead(io::ErrorKind::Other), expired: false };
+            assert_eq!(failed.read(&mut [0]).unwrap_err().kind(), io::ErrorKind::Other);
+            assert!(!failed.expired);
+            Ok(())
         }
 
         #[test]
