@@ -160,6 +160,10 @@ mod legacy_discovery;
 mod legacy_keys;
 #[path = "../legacy_receipt.rs"]
 mod legacy_receipt;
+#[path = "../legacy_frames.rs"]
+mod legacy_frames;
+#[path = "../legacy_install.rs"]
+mod legacy_install;
 
 #[path = "../sparse_base.rs"]
 mod sparse_base;

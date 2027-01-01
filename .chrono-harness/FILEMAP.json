@@ -3358,6 +3358,88 @@
       }
     },
     {
+      "path": "compiler-cache/src/legacy_frames.rs",
+      "owner": "compiler-cache",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/bin/trureturing-compiler-publication.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/legacy_discovery.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/legacy_install.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/legacy_receipt.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/module_promotion.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/staged_asset.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/operation_budget.rs"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:compiler-cache-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "compiler-cache/src/bin/trureturing-compiler-publication.rs",
+            "operation": "verify.compiler-cache-publication"
+          }
+        ]
+      }
+    },
+    {
+      "path": "compiler-cache/src/legacy_install.rs",
+      "owner": "compiler-cache",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/bin/trureturing-compiler-publication.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/module_promotion.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:tools/shared/scoped_install.rs"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:compiler-cache-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "compiler-cache/src/bin/trureturing-compiler-publication.rs",
+            "operation": "verify.compiler-cache-publication"
+          }
+        ]
+      }
+    },
+    {
       "path": "compiler-cache/src/compiler_alias.rs",
       "owner": "compiler-cache",
       "surface": "product",
@@ -3771,6 +3853,10 @@
           "to": "file:compiler-cache/src/staged_compiler.rs"
         },
         {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/legacy_frames.rs"
+        },
+        {
           "kind": "test-execution",
           "to": "test:compiler-cache-tests"
         }
@@ -4164,6 +4250,10 @@
         {
           "kind": "runtime-input",
           "to": "file:compiler-cache/src/staged_compiler.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/operation_budget.rs"
         },
         {
           "kind": "test-execution",
@@ -5695,6 +5785,18 @@
           "to": "file:compiler-cache/src/release_catalog.rs"
         },
         {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/module_promotion.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/operation_budget.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/publication_policy.rs"
+        },
+        {
           "kind": "test-execution",
           "to": "test:compiler-cache-tests"
         }
@@ -5768,6 +5870,10 @@
         {
           "kind": "runtime-input",
           "to": "file:compiler-cache/src/bin/trureturing-compiler-publication.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/assigned_units.rs"
         },
         {
           "kind": "test-execution",

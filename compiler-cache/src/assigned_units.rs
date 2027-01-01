@@ -8,6 +8,30 @@ fn ordinary_assignment(coherent: bool, legacy: bool, special: bool) -> bool {
     coherent && !legacy && !special
 }
 
+#[derive(Clone, Copy)]
+enum AssignmentMode {
+    Direct,
+    Legacy { lookup: bool },
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(use_legacy => ensures
+    use_legacy == (mode is Legacy)
+))]
+fn legacy_mode(mode: AssignmentMode) -> bool {
+    matches!(mode, AssignmentMode::Legacy { .. })
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    out == if code == 0 {Ok(true)} else if code == 5 {Ok(false)} else {Err(code)}
+))]
+fn handoff_complete(code: u8) -> Result<bool, u8> {
+    match code {
+        0 => Ok(true),
+        5 => Ok(false),
+        other => Err(other),
+    }
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(shared => ensures
     shared == (plugin && initializer)
 ))]
@@ -1043,7 +1067,9 @@ const INVALID_MODULE: &str = "invalid compiler module";
 verus! {
 trait Assignment:ReleaseRow{
     spec fn decoded(&self)->Result<Vec<String>,Self::Fault>;
+    spec fn nonempty_object(&self)->bool;
     fn names(&self)->(r:Result<Vec<String>,Self::Fault>) ensures r==self.decoded();
+    fn has_fields(&self)->(r:bool) ensures r==self.nonempty_object();
 }
 spec fn included(members:Seq<String>,name:Seq<char>)->bool{
     exists|i:int| 0<=i<members.len() && #[trigger] members[i]@==name
@@ -1088,6 +1114,28 @@ spec fn needs_other<V:Assignment>(modules:&V,names:Seq<String>)->Result<bool,V::
 #[cfg(not(verus_keep_ghost))]
 trait Assignment: ReleaseRow {
     fn names(&self) -> Result<Vec<String>, Self::Fault>;
+    fn has_fields(&self) -> bool;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    out == if mode is Legacy {coherent && !special && legacy.nonempty_object()}
+        else {coherent && !special && legacy.shape()==JsonShape::Null},
+))]
+fn accepts_assignment<V: Assignment>(
+    mode: AssignmentMode,
+    coherent: bool,
+    legacy: &V,
+    special: bool,
+) -> bool {
+    if legacy_mode(mode) {
+        coherent && !special && legacy.has_fields()
+    } else {
+        ordinary_assignment(
+            coherent,
+            !matches!(legacy.json_shape(), JsonShape::Null),
+            special,
+        )
+    }
 }
 
 #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==included(members@,name@)))]
@@ -1240,28 +1288,34 @@ fn special_step<V: Assignment>(dag: &V, rows: &V, modules: &V, step: &V) -> Resu
 // code 5 after any write.
 #[cfg(verus_keep_ghost)]
 verus! {
-spec fn worker_steps<'a,V:Assignment>(plan:&V,inputs:&'a V,rows:&V,modules:&V)
+spec fn worker_steps<'a,V:Assignment>(plan:&V,inputs:&'a V,rows:&V,modules:&V,mode:AssignmentMode)
     ->Result<Option<&'a [V]>,V::Fault>{
     match inputs.at("steps"@).list(){
         None=>Err(V::diagnostic(MISSING_STEPS@)),
         Some(steps)=>if steps.len()==0{Err(V::diagnostic(NO_STEPS@))}
         else{match special_steps(plan.at("compiler_dag"@),rows,modules,steps@){
             Err(e)=>Err(e),
-            Ok(special)=>if plan.at("compiler_dag"@).at("coherent"@).shape()==JsonShape::Bool(true)
-                && plan.at("legacy"@).shape()==JsonShape::Null && !special {Ok(Some(steps))}else{Ok(None)},
+            Ok(special)=>{
+                let coherent=plan.at("compiler_dag"@).at("coherent"@).shape()==JsonShape::Bool(true);
+                let legacy=plan.at("legacy"@);
+                if coherent && !special && (if mode is Legacy {legacy.nonempty_object()} else {legacy.shape()==JsonShape::Null}) {
+                    Ok(Some(steps))
+                }else{Ok(None)}
+            },
         }},
     }
 }
 }
 
 #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
-    out==worker_steps(plan,inputs,rows,modules)
+    out==worker_steps(plan,inputs,rows,modules,mode)
 ))]
 fn preflight<'a, V: Assignment>(
     plan: &V,
     inputs: &'a V,
     rows: &V,
     modules: &V,
+    mode: AssignmentMode,
 ) -> Result<Option<&'a [V]>, V::Fault> {
     let Some(steps) = inputs.get_field("steps").array() else {
         return Err(V::problem(MISSING_STEPS));
@@ -1309,8 +1363,7 @@ fn preflight<'a, V: Assignment>(
         dag.get_field("coherent").json_shape(),
         JsonShape::Bool(true)
     );
-    let legacy = !matches!(plan.get_field("legacy").json_shape(), JsonShape::Null);
-    if ordinary_assignment(coherent, legacy, special) {
+    if accepts_assignment(mode, coherent, plan.get_field("legacy"), special) {
         Ok(Some(steps))
     } else {
         Ok(None)
@@ -1483,6 +1536,9 @@ verus! {
 spec fn cold(names:Seq<String>,installed:Seq<String>)->bool{
     forall|j:int| 0<=j<names.len() ==> !included(installed,#[trigger] names[j]@)
 }
+spec fn missing_member(names:Seq<String>,installed:Seq<String>)->bool{
+    exists|j:int| 0<=j<names.len() && !included(installed,#[trigger] names[j]@)
+}
 spec fn including(installed:Seq<String>,names:Seq<String>)->Seq<String>
     decreases names.len()
 {
@@ -1508,6 +1564,24 @@ fn uninstalled(names: &[String], installed: &[String]) -> bool {
         i += 1;
     }
     true
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==missing_member(names@,installed@)))]
+fn has_missing_member(names: &[String], installed: &[String]) -> bool {
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=names.len(),forall|j:int|0<=j<i ==> included(installed@,#[trigger] names@[j]@),
+        decreases names.len()-i,
+    ))]
+    while i < names.len() {
+        if !member(installed, names[i].as_str()) {
+            #[cfg(verus_keep_ghost)]
+            proof! {assert(!included(installed@,names@[i as int]@));}
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 #[cfg_attr(verus_keep_ghost,verus_spec(ensures final(installed)@==including(old(installed)@,old(names)@)))]
@@ -1653,6 +1727,8 @@ trait Compiler<V:Assignment>:Checkpoint<V>{
     spec fn known(&self,key:Seq<char>)->Option<V>;
     spec fn pinned(self,scope:Seq<String>)->(Self,Result<Self::Pins,V::Fault>);
     spec fn pending(&self,key:Seq<char>)->Result<V,V::Fault>;
+    spec fn legacy_restored(self,members:Seq<String>)->(Self,Result<(),V::Fault>);
+    spec fn legacy_warned(self,error:V::Fault)->Self;
     spec fn targets(self,roots:Seq<String>)->(Self,Result<(),V::Fault>);
     spec fn built_plugins(self,members:Seq<String>)->(Self,Result<(),V::Fault>);
     spec fn archived(self,key:Seq<char>,row:V,scope:Seq<String>,members:Seq<String>,before:&Self::Pins)->(Self,Result<V,V::Fault>);
@@ -1662,6 +1738,10 @@ trait Compiler<V:Assignment>:Checkpoint<V>{
     fn received(&self,key:&str)->(row:Option<V>) ensures row==self.known(key@);
     fn pin(&mut self,scope:&[String])->(r:Result<Self::Pins,V::Fault>) ensures (*final(self),r)==old(self).pinned(scope@);
     fn prepare(&self,key:&str)->(r:Result<V,V::Fault>) ensures r==self.pending(key@);
+    fn restore_legacy(&mut self,members:&[String])->(r:Result<(),V::Fault>)
+        ensures (*final(self),r)==old(self).legacy_restored(members@);
+    fn warn_legacy(&mut self,error:V::Fault)
+        ensures *final(self)==old(self).legacy_warned(error);
     fn roots(&mut self,roots:&[String])->(r:Result<(),V::Fault>) ensures (*final(self),r)==old(self).targets(roots@);
     fn plugins(&mut self,members:&[String])->(r:Result<(),V::Fault>) ensures (*final(self),r)==old(self).built_plugins(members@);
     fn save(&mut self,key:&str,row:V,scope:&[String],members:&[String],before:&Self::Pins)->(r:Result<V,V::Fault>)
@@ -1679,6 +1759,8 @@ trait Compiler<V: Assignment>: Checkpoint<V> {
     fn received(&self, key: &str) -> Option<V>;
     fn pin(&mut self, scope: &[String]) -> Result<Self::Pins, V::Fault>;
     fn prepare(&self, key: &str) -> Result<V, V::Fault>;
+    fn restore_legacy(&mut self, members: &[String]) -> Result<(), V::Fault>;
+    fn warn_legacy(&mut self, error: V::Fault);
     fn roots(&mut self, roots: &[String]) -> Result<(), V::Fault>;
     fn plugins(&mut self, members: &[String]) -> Result<(), V::Fault>;
     fn save(
@@ -1696,21 +1778,32 @@ trait Compiler<V: Assignment>: Checkpoint<V> {
 
 #[cfg(verus_keep_ghost)]
 verus! {
-spec fn compile_result<V:Assignment,W:Compiler<V>>(io:W,unit:&V,members:Seq<String>,scope:Seq<String>,before:&W::Pins)
-    ->(W,Result<(),V::Fault>){
+spec fn legacy_seed<V:Assignment,W:Compiler<V>>(io:W,enabled:bool,members:Seq<String>)->(W,bool){
+    if enabled && missing_member(members,io.active()){
+        let (restored,r)=io.legacy_restored(members);
+        match r {
+            Ok(())=>(restored,true),
+            Err(error)=>(restored.legacy_warned(error),false),
+        }
+    }else{(io,enabled)}
+}
+spec fn compile_result<V:Assignment,W:Compiler<V>>(io:W,legacy:bool,unit:&V,members:Seq<String>,scope:Seq<String>,before:&W::Pins)
+    ->(W,bool,Result<(),V::Fault>){
     let (primary,r)=io.restored(members,true,false);
-    if r is Err { (primary,Err(r->Err_0)) } else {
+    if r is Err { (primary,legacy,Err(r->Err_0)) } else {
         let (fallback,r)=primary.restored(members,true,true);
-        if r is Err { (fallback,Err(r->Err_0)) } else {
-            let (checked,r)=fallback.confirmed(before,scope);
-            if r is Err { (checked,r) } else {
+        if r is Err { (fallback,legacy,Err(r->Err_0)) } else {
+            let (seeded,enabled)=legacy_seed::<V,W>(fallback,legacy,members);
+            let (checked,r)=seeded.confirmed(before,scope);
+            if r is Err { (checked,enabled,r) } else {
                 let roots=unit.at("roots"@).decoded();
-                if roots is Err { (checked,Err(roots->Err_0)) } else {
+                if roots is Err { (checked,enabled,Err(roots->Err_0)) } else {
                     let (built,r)=checked.targets((roots->Ok_0)@);
-                    if r is Err { (built,r) } else {
+                    if r is Err { (built,enabled,r) } else {
                         let (plugins,r)=built.built_plugins(members);
-                        if r is Err { (plugins,r) } else {
-                            plugins.confirmed(before,scope)
+                        if r is Err { (plugins,enabled,r) } else {
+                            let (confirmed,r)=plugins.confirmed(before,scope);
+                            (confirmed,enabled,r)
                         }
                     }
                 }
@@ -1718,23 +1811,23 @@ spec fn compile_result<V:Assignment,W:Compiler<V>>(io:W,unit:&V,members:Seq<Stri
         }
     }
 }
-spec fn make_unit<V:Assignment,W:Compiler<V>>(io:W,key:Seq<char>,unit:&V,members:Seq<String>,scope:Seq<String>,before:&W::Pins)
-    ->(W,Result<V,V::Fault>){
+spec fn make_unit<V:Assignment,W:Compiler<V>>(io:W,legacy:bool,key:Seq<char>,unit:&V,members:Seq<String>,scope:Seq<String>,before:&W::Pins)
+    ->(W,bool,Result<V,V::Fault>){
     let row=io.pending(key);
-    if row is Err { (io,row) } else {
+    if row is Err { (io,legacy,row) } else {
         let (probed,r)=checkpoint_result::<V,W>(io,key,&(row->Ok_0),members,scope,before);
         match r{
-            Err(e)=>(probed,Err(e)),
-            Ok(Some(hit))=>(probed,Ok(hit)),
+            Err(e)=>(probed,legacy,Err(e)),
+            Ok(Some(hit))=>(probed,legacy,Ok(hit)),
             Ok(None)=>{
-                let (compiled,r)=compile_result::<V,W>(probed,unit,members,scope,before);
+                let (compiled,enabled,r)=compile_result::<V,W>(probed,legacy,unit,members,scope,before);
                 match r{
-                    Err(e)=>(compiled,Err(e)),
+                    Err(e)=>(compiled,enabled,Err(e)),
                     Ok(())=>{
                         let (saved,r)=compiled.archived(key,row->Ok_0,scope,members,before);
                         match r{
-                            Err(e)=>(saved,Err(e)),
-                            Ok(value)=>(saved.chosen(key,value,members).installed_more(members),Ok(value)),
+                            Err(e)=>(saved,enabled,Err(e)),
+                            Ok(value)=>(saved.chosen(key,value,members).installed_more(members),enabled,Ok(value)),
                         }
                     }
                 }
@@ -1742,31 +1835,31 @@ spec fn make_unit<V:Assignment,W:Compiler<V>>(io:W,key:Seq<char>,unit:&V,members
         }
     }
 }
-spec fn process_unit<V:Assignment,W:Compiler<V>>(io:W,dag:&V,step:&V)->(W,Result<(),V::Fault>){
+spec fn process_unit<V:Assignment,W:Compiler<V>>(io:W,legacy:bool,dag:&V,step:&V)->(W,bool,Result<(),V::Fault>){
     let unit_name=step.at("unit"@).as_name();
-    if unit_name is None { (io,Err(V::diagnostic(INVALID_UNIT@))) } else {
+    if unit_name is None { (io,legacy,Err(V::diagnostic(INVALID_UNIT@))) } else {
         let key=unit_name.unwrap()@;
         let known=io.known(key);
-        if known is Some { (io.done(key,known.unwrap()),Ok(())) } else {
+        if known is Some { (io.done(key,known.unwrap()),legacy,Ok(())) } else {
             let unit=dag.at("units"@).at(key);
             let members=unit.at("members"@).decoded();
-            if members is Err { (io,Err(members->Err_0)) } else {
+            if members is Err { (io,legacy,Err(members->Err_0)) } else {
                 let restore=step.at("restore"@).decoded();
-                if restore is Err { (io,Err(restore->Err_0)) } else {
+                if restore is Err { (io,legacy,Err(restore->Err_0)) } else {
                     let scope=(restore->Ok_0)@;
                     let (loaded,r)=io.restored(scope,false,false);
                     match r{
-                        Err(e)=>(loaded,Err(e)),
-                        Ok(false)=>(loaded,Err(V::diagnostic(MISSING_REQUIRED@))),
+                        Err(e)=>(loaded,legacy,Err(e)),
+                        Ok(false)=>(loaded,legacy,Err(V::diagnostic(MISSING_REQUIRED@))),
                         Ok(true)=>{
                             let (pinned,r)=loaded.pinned(scope);
                             match r{
-                                Err(e)=>(pinned,Err(e)),
+                                Err(e)=>(pinned,legacy,Err(e)),
                                 Ok(before)=>{
-                                    let (produced,r)=make_unit::<V,W>(pinned,key,unit,(members->Ok_0)@,scope,&before);
+                                    let (produced,enabled,r)=make_unit::<V,W>(pinned,legacy,key,unit,(members->Ok_0)@,scope,&before);
                                     match r{
-                                        Err(e)=>(produced,Err(e)),
-                                        Ok(row)=>(produced.kept(key,row).done(key,row),Ok(()))
+                                        Err(e)=>(produced,enabled,Err(e)),
+                                        Ok(row)=>(produced.kept(key,row).done(key,row),enabled,Ok(()))
                                     }
                                 }
                             }
@@ -1777,21 +1870,35 @@ spec fn process_unit<V:Assignment,W:Compiler<V>>(io:W,dag:&V,step:&V)->(W,Result
         }
     }
 }
-spec fn processed_steps<V:Assignment,W:Compiler<V>>(io:W,dag:&V,steps:Seq<V>)->(W,Result<(),V::Fault>)
+spec fn processed_steps<V:Assignment,W:Compiler<V>>(io:W,legacy:bool,dag:&V,steps:Seq<V>)->(W,bool,Result<(),V::Fault>)
     decreases steps.len()
 {
-    if steps.len()==0{(io,Ok(()))}else{
-        let (next,r)=process_unit::<V,W>(io,dag,&steps[0]);
-        if r is Err{(next,r)}else{processed_steps::<V,W>(next,dag,steps.drop_first())}
+    if steps.len()==0{(io,legacy,Ok(()))}else{
+        let (next,enabled,r)=process_unit::<V,W>(io,legacy,dag,&steps[0]);
+        if r is Err{(next,enabled,r)}else{processed_steps::<V,W>(next,enabled,dag,steps.drop_first())}
     }
 }
 }
 
+#[cfg_attr(verus_keep_ghost,verus_spec(ensures
+    (*final(io),*final(legacy))==legacy_seed::<V,W>(*old(io),*old(legacy),members@),
+    !*old(legacy) ==> !*final(legacy),
+))]
+fn seed_legacy<V: Assignment, W: Compiler<V>>(io: &mut W, legacy: &mut bool, members: &[String]) {
+    if *legacy && has_missing_member(members, io.installed()) {
+        if let Err(error) = io.restore_legacy(members) {
+            io.warn_legacy(error);
+            *legacy = false;
+        }
+    }
+}
+
 #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
-    (*final(io),out)==compile_result::<V,W>(*old(io),unit,members@,scope@,before),
+    (*final(io),*final(legacy),out)==compile_result::<V,W>(*old(io),*old(legacy),unit,members@,scope@,before),
 ))]
 fn compile_unit<V: Assignment, W: Compiler<V>>(
     io: &mut W,
+    legacy: &mut bool,
     unit: &V,
     members: &[String],
     scope: &[String],
@@ -1799,6 +1906,7 @@ fn compile_unit<V: Assignment, W: Compiler<V>>(
 ) -> Result<(), V::Fault> {
     io.restore(members, true, false)?;
     io.restore(members, true, true)?;
+    seed_legacy(io, legacy, members);
     io.confirm(before, scope)?;
     let roots = unit.get_field("roots").names()?;
     io.roots(&roots)?;
@@ -1807,10 +1915,11 @@ fn compile_unit<V: Assignment, W: Compiler<V>>(
 }
 
 #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
-    (*final(io),out)==make_unit::<V,W>(*old(io),key@,unit,members@,scope@,before),
+    (*final(io),*final(legacy),out)==make_unit::<V,W>(*old(io),*old(legacy),key@,unit,members@,scope@,before),
 ))]
 fn obtain_unit<V: Assignment, W: Compiler<V>>(
     io: &mut W,
+    legacy: &mut bool,
     key: &str,
     unit: &V,
     members: Vec<String>,
@@ -1821,7 +1930,7 @@ fn obtain_unit<V: Assignment, W: Compiler<V>>(
     if let Some(hit) = try_checkpoint(io, key, &row, &members, scope, before)? {
         return Ok(hit);
     }
-    compile_unit(io, unit, &members, scope, before)?;
+    compile_unit(io, legacy, unit, &members, scope, before)?;
     let saved = io.save(key, row, scope, &members, before)?;
     io.select(key, &saved, &members);
     io.include(members);
@@ -1829,9 +1938,14 @@ fn obtain_unit<V: Assignment, W: Compiler<V>>(
 }
 
 #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
-    (*final(io),out)==process_unit::<V,W>(*old(io),dag,step),
+    (*final(io),*final(legacy),out)==process_unit::<V,W>(*old(io),*old(legacy),dag,step),
 ))]
-fn run_unit<V: Assignment, W: Compiler<V>>(io: &mut W, dag: &V, step: &V) -> Result<(), V::Fault> {
+fn run_unit<V: Assignment, W: Compiler<V>>(
+    io: &mut W,
+    legacy: &mut bool,
+    dag: &V,
+    step: &V,
+) -> Result<(), V::Fault> {
     let Some(key) = step.text_field("unit") else {
         return Err(V::problem(INVALID_UNIT));
     };
@@ -1846,26 +1960,31 @@ fn run_unit<V: Assignment, W: Compiler<V>>(io: &mut W, dag: &V, step: &V) -> Res
         return Err(V::problem(MISSING_REQUIRED));
     }
     let before = io.pin(&scope)?;
-    let row = obtain_unit(io, key, unit, members, &scope, &before)?;
+    let row = obtain_unit(io, legacy, key, unit, members, &scope, &before)?;
     io.remember(key, &row);
     io.finish(key, row);
     Ok(())
 }
 
 #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
-    (*final(io),out)==processed_steps::<V,W>(*old(io),dag,steps@),
+    (*final(io),out)=={
+        let (end,_,r)=processed_steps::<V,W>(*old(io),legacy,dag,steps@);
+        (end,r)
+    },
 ))]
 fn run_steps<V: Assignment, W: Compiler<V>>(
     io: &mut W,
     dag: &V,
     steps: &[V],
+    legacy: bool,
 ) -> Result<(), V::Fault> {
     let mut i = 0;
+    let mut enabled = legacy;
     #[cfg(verus_keep_ghost)]
     proof! { vstd::assert_seqs_equal!(steps@.skip(0),steps@); }
     #[cfg_attr(verus_keep_ghost,verus_spec(
         invariant i<=steps.len(),
-            processed_steps::<V,W>(*io,dag,steps@.skip(i as int))==processed_steps::<V,W>(*old(io),dag,steps@),
+            processed_steps::<V,W>(*io,enabled,dag,steps@.skip(i as int))==processed_steps::<V,W>(*old(io),legacy,dag,steps@),
         decreases steps.len()-i,
     ))]
     while i < steps.len() {
@@ -1874,10 +1993,12 @@ fn run_steps<V: Assignment, W: Compiler<V>>(
             let left=steps@.skip(i as int);
             assert(left[0]==steps@[i as int]);
             vstd::assert_seqs_equal!(left.drop_first(),steps@.skip(i+1));
-            let (next,r)=process_unit::<V,W>(*io,dag,&steps@[i as int]);
-            assert(processed_steps::<V,W>(*io,dag,left)==if r is Err{(next,r)}else{processed_steps::<V,W>(next,dag,steps@.skip(i+1))});
+            let (next,next_enabled,r)=process_unit::<V,W>(*io,enabled,dag,&steps@[i as int]);
+            assert(processed_steps::<V,W>(*io,enabled,dag,left)==if r is Err{
+                (next,next_enabled,r)
+            }else{processed_steps::<V,W>(next,next_enabled,dag,steps@.skip(i+1))});
         }
-        run_unit(io, dag, &steps[i])?;
+        run_unit(io, &mut enabled, dag, &steps[i])?;
         i += 1;
     }
     #[cfg(verus_keep_ghost)]
@@ -1931,7 +2052,7 @@ trait AssignmentIO<V:Assignment>:Sized {
     spec fn parent_dir(path:&Self::Path)->Option<Self::Path>;
     spec fn allocated(self,parent:&Self::Path,name:Seq<char>)->(Self,Result<Self::Scratch,V::Fault>);
     spec fn environment(self,key:Seq<char>)->(Self,Option<String>);
-    spec fn completed(self,job:&WorkOrder<V>,rows:V,steps:Seq<V>,root:&Self::Scratch,lookup:bool)->(Self,Result<V,V::Fault>);
+    spec fn completed(self,job:&WorkOrder<V>,rows:V,steps:Seq<V>,root:&Self::Scratch,lookup:bool,legacy:bool)->(Self,Result<V,V::Fault>);
     spec fn under(root:&Self::Scratch,name:Seq<char>)->Self::Path;
 
     fn load(&mut self,file:&Self::Arg)->(r:Result<(String,V),V::Fault>) ensures (*final(self),r)==old(self).plan_at(file);
@@ -1946,8 +2067,8 @@ trait AssignmentIO<V:Assignment>:Sized {
     fn scratch(&mut self,parent:&Self::Path,name:&str)->(r:Result<Self::Scratch,V::Fault>)
         ensures (*final(self),r)==old(self).allocated(parent,name@);
     fn env(&mut self,key:&str)->(out:Option<String>) ensures (*final(self),out)==old(self).environment(key@);
-    fn perform(&mut self,job:&WorkOrder<V>,rows:V,steps:&[V],root:&Self::Scratch,lookup:bool)->(r:Result<V,V::Fault>)
-        ensures (*final(self),r)==old(self).completed(job,rows,steps@,root,lookup);
+    fn perform(&mut self,job:&WorkOrder<V>,rows:V,steps:&[V],root:&Self::Scratch,lookup:bool,legacy:bool)->(r:Result<V,V::Fault>)
+        ensures (*final(self),r)==old(self).completed(job,rows,steps@,root,lookup,legacy);
     fn output(root:&Self::Scratch,name:&str)->(out:Self::Path) ensures out==Self::under(root,name@);
 }
 
@@ -2000,6 +2121,7 @@ trait AssignmentIO<V: Assignment>: Sized {
         steps: &[V],
         root: &Self::Scratch,
         lookup: bool,
+        legacy: bool,
     ) -> Result<V, V::Fault>;
     fn output(root: &Self::Scratch, name: &str) -> Self::Path;
 }
@@ -2085,20 +2207,26 @@ spec fn lookup_setting(setting:Option<String>)->bool{
 }
 
 spec fn executed<V:Assignment,I:AssignmentIO<V>,O:AssignmentOutput<Rows=V,Error=V::Fault,Path=I::Path>>
-    (io:I,writer:O,args:Seq<I::Arg>)->(I,O,Result<u8,V::Fault>){
+    (io:I,writer:O,args:Seq<I::Arg>,mode:AssignmentMode)->(I,O,Result<u8,V::Fault>){
     if args.len()!=4{(io,writer,Err(V::diagnostic(ASSIGNMENT_USAGE@)))}else{
         let (loaded,r)=loaded_order::<V,I>(io,&args[0],&args[1],&args[2]);
         if r is Err{(loaded,writer,Err(r->Err_0))}else{
             let (job,rows)=r->Ok_0;
-            match worker_steps(&job.plan,&job.inputs,&rows,&job.modules){
+            match worker_steps(&job.plan,&job.inputs,&rows,&job.modules,mode){
                 Err(e)=>(loaded,writer,Err(e)),
                 Ok(None)=>(loaded,writer,Ok(5)),
                 Ok(Some(steps))=>{
                     let (opened,result)=authorized_output::<V,I>(loaded,&args[3]);
                     if result is Err{(opened,writer,Err(result->Err_0))}else{
                         let (dest,root)=result->Ok_0;
-                        let (configured,setting)=opened.environment("LEAN_COMPILER_UNIT_LOOKUP"@);
-                        let (ran,result)=configured.completed(&job,rows,steps@,&root,lookup_setting(setting));
+                        let (configured,lookup)=match mode {
+                            AssignmentMode::Direct=>{
+                                let (updated,setting)=opened.environment("LEAN_COMPILER_UNIT_LOOKUP"@);
+                                (updated,lookup_setting(setting))
+                            },
+                            AssignmentMode::Legacy{lookup}=>(opened,lookup),
+                        };
+                        let (ran,result)=configured.completed(&job,rows,steps@,&root,lookup,mode is Legacy);
                         match result{
                             Err(e)=>(ran,writer,Err(e)),
                             Ok(completed)=>{
@@ -2121,11 +2249,16 @@ spec fn executed<V:Assignment,I:AssignmentIO<V>,O:AssignmentOutput<Rows=V,Error=
 // Exit 5 hands the whole assignment back to the other worker. No worker
 // authorization, scratch allocation, cache write or output can precede it.
 #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
-    (*final(io),*final(writer),out)==executed::<V,I,O>(*old(io),*old(writer),args@),
+    (*final(io),*final(writer),out)==executed::<V,I,O>(*old(io),*old(writer),args@,mode),
     out==Ok(5) ==> *final(writer)==*old(writer) && args.len()==4 &&
         *final(io)==loaded_order::<V,I>(*old(io),&args@[0],&args@[1],&args@[2]).0,
 ))]
-fn execute<V, I, O>(io: &mut I, writer: &mut O, args: &[I::Arg]) -> Result<u8, V::Fault>
+fn execute<V, I, O>(
+    io: &mut I,
+    writer: &mut O,
+    args: &[I::Arg],
+    mode: AssignmentMode,
+) -> Result<u8, V::Fault>
 where
     V: Assignment,
     I: AssignmentIO<V>,
@@ -2135,15 +2268,20 @@ where
         return Err(V::problem(ASSIGNMENT_USAGE));
     }
     let (job, rows) = load_order(io, &args[0], &args[1], &args[2])?;
-    let Some(steps) = preflight(&job.plan, &job.inputs, &rows, &job.modules)? else {
+    let Some(steps) = preflight(&job.plan, &job.inputs, &rows, &job.modules, mode)? else {
         return Ok(5);
     };
     let (dest, scratch) = open_output(io, &args[3])?;
-    let lookup = match io.env("LEAN_COMPILER_UNIT_LOOKUP") {
-        None => false,
-        Some(value) => crate::publication_policy::equal_bytes(value.as_str().as_bytes(), "1".as_bytes()),
+    let lookup = match mode {
+        AssignmentMode::Direct => match io.env("LEAN_COMPILER_UNIT_LOOKUP") {
+            None => false,
+            Some(value) => {
+                crate::publication_policy::equal_bytes(value.as_str().as_bytes(), "1".as_bytes())
+            }
+        },
+        AssignmentMode::Legacy { lookup } => lookup,
     };
-    let completed = io.perform(&job, rows, steps, &scratch, lookup)?;
+    let completed = io.perform(&job, rows, steps, &scratch, lookup, legacy_mode(mode))?;
     let file = I::output(&scratch, "result.json");
     publish_assignment(writer, &completed, &job.source, &file, &dest)?;
     Ok(0)
@@ -2154,8 +2292,8 @@ pub mod runtime {
     use super::*;
     use crate::compiler_receipts::runtime::{checked as receipts, pending_unit, restore_inputs};
     use crate::module_promotion::runtime::{
-        ArchivePlan, MemberRequest, Scratch, apply_restore, checked_compiler_plan, field,
-        plugin_paths, save_unit, share_snapshot, verify_checkout,
+        ArchivePlan, MemberRequest, Scratch, apply_restore, apply_restore_with_actions_cache,
+        checked_compiler_plan, field, plugin_paths, save_unit, share_snapshot, verify_checkout,
     };
     use serde_json::{Value, json};
     use std::{
@@ -2178,6 +2316,10 @@ pub mod runtime {
         fn names(&self) -> Result<Vec<String>> {
             names(self)
         }
+        // verus-boundary 0d9c1a0ad754a6b7927dac7e2f13b7bc552ad305f1f313bbeceefea4127cc5cd Observe the original JSON object kind without accepting other collections.
+        fn has_fields(&self) -> bool {
+            self.as_object().is_some_and(|fields| !fields.is_empty())
+        }
     }
 
     #[test]
@@ -2185,11 +2327,12 @@ pub mod runtime {
         let plan = json!({"compiler_dag":{"coherent":true,"units":{
             "u":{"members":["C","A.B"],"roots":["A.B","C","A.B"]},
             "v":{"members":["D"],"roots":["D"]}}}});
-        let inputs =
-            json!({"steps":[{"unit":"done"},{"unit":"u","restore":["B"]},{"unit":"v","restore":[]}]});
+        let inputs = json!({"steps":[{"unit":"done"},{"unit":"u","restore":["B"]},{"unit":"v","restore":[]}]});
         let rows = json!({"done":null});
         let modules = json!({"A.B":{"extra_builds":[]},"B":{"extra_builds":[]},"C":{"extra_builds":[]},"D":{"extra_builds":[]}});
-        let steps = preflight(&plan, &inputs, &rows, &modules).unwrap().unwrap();
+        let steps = preflight(&plan, &inputs, &rows, &modules, AssignmentMode::Direct)
+            .unwrap()
+            .unwrap();
         assert!(std::ptr::eq(
             steps,
             inputs["steps"].as_array().unwrap().as_slice()
@@ -2198,7 +2341,7 @@ pub mod runtime {
             let mut altered = modules.clone();
             altered[key]["extra_builds"] = json!(["native"]);
             assert!(
-                preflight(&plan, &inputs, &rows, &altered)
+                preflight(&plan, &inputs, &rows, &altered, AssignmentMode::Direct)
                     .unwrap()
                     .is_none(),
                 "{key}"
@@ -2208,7 +2351,7 @@ pub mod runtime {
             let mut other = plan.clone();
             other["compiler_dag"]["coherent"] = flag;
             assert!(
-                preflight(&other, &inputs, &rows, &modules)
+                preflight(&other, &inputs, &rows, &modules, AssignmentMode::Direct)
                     .unwrap()
                     .is_none()
             );
@@ -2216,13 +2359,13 @@ pub mod runtime {
         let mut other = plan.clone();
         other["legacy"] = json!(false);
         assert!(
-            preflight(&other, &inputs, &rows, &modules)
+            preflight(&other, &inputs, &rows, &modules, AssignmentMode::Direct)
                 .unwrap()
                 .is_none()
         );
         other["legacy"] = Value::Null;
         assert!(
-            preflight(&other, &inputs, &rows, &modules)
+            preflight(&other, &inputs, &rows, &modules, AssignmentMode::Direct)
                 .unwrap()
                 .is_some()
         );
@@ -2232,7 +2375,7 @@ pub mod runtime {
             let mut invalid = special.clone();
             invalid[key]["extra_builds"] = Value::Null;
             assert_eq!(
-                preflight(&plan, &inputs, &rows, &invalid)
+                preflight(&plan, &inputs, &rows, &invalid, AssignmentMode::Direct)
                     .unwrap_err()
                     .to_string(),
                 "invalid backend list"
@@ -2241,7 +2384,7 @@ pub mod runtime {
         let mut bad = inputs.clone();
         bad["steps"][2]["unit"] = json!(false);
         assert_eq!(
-            preflight(&plan, &bad, &rows, &special)
+            preflight(&plan, &bad, &rows, &special, AssignmentMode::Direct)
                 .unwrap_err()
                 .to_string(),
             "invalid unit"
@@ -2261,14 +2404,20 @@ pub mod runtime {
             ),
         ] {
             assert_eq!(
-                preflight(&plan, &json!({"steps":steps}), &empty, &empty)
-                    .unwrap_err()
-                    .to_string(),
+                preflight(
+                    &plan,
+                    &json!({"steps":steps}),
+                    &empty,
+                    &empty,
+                    AssignmentMode::Direct
+                )
+                .unwrap_err()
+                .to_string(),
                 msg
             );
         }
         let input = json!({"steps":[{"unit":"u","restore":false}]});
-        let err = preflight(&plan, &input, &empty, &empty)
+        let err = preflight(&plan, &input, &empty, &empty, AssignmentMode::Direct)
             .unwrap_err()
             .to_string();
         assert!(err.starts_with("invalid type: boolean"), "{err}");
@@ -2276,7 +2425,7 @@ pub mod runtime {
             let mut plan = plan.clone();
             plan["compiler_dag"]["units"]["u"]["roots"] = roots;
             assert_eq!(
-                preflight(&plan, &input, &empty, &empty)
+                preflight(&plan, &input, &empty, &empty, AssignmentMode::Direct)
                     .unwrap_err()
                     .to_string(),
                 "invalid compiler roots"
@@ -2286,17 +2435,78 @@ pub mod runtime {
         plan["compiler_dag"]["units"]["u"] = json!({"members":["A"],"roots":["A"]});
         let input = json!({"steps":[{"unit":"u","restore":["M."]}]});
         assert_eq!(
-            preflight(&plan, &input, &empty, &empty)
+            preflight(&plan, &input, &empty, &empty, AssignmentMode::Direct)
                 .unwrap_err()
                 .to_string(),
             "invalid backend list"
         );
         let modules = json!({"A":{"extra_builds":["native"]}});
         assert_eq!(
-            preflight(&plan, &input, &empty, &modules)
+            preflight(&plan, &input, &empty, &modules, AssignmentMode::Direct)
                 .unwrap_err()
                 .to_string(),
             "invalid compiler module"
+        );
+    }
+
+    #[test]
+    fn legacy_handoff_preflight_keeps_the_existing_validation_order() {
+        let legacy = AssignmentMode::Legacy { lookup: false };
+        let mut plan = json!({
+            "compiler_dag":{"coherent":true,"units":{"u":{"members":["A"],"roots":["A"]}}},
+            "legacy":{"targets":{"A":{"key":"historical"}}}
+        });
+        let inputs = json!({"steps":[{"unit":"u","restore":["B"]}]});
+        let rows = json!({});
+        let mut modules = json!({"A":{"extra_builds":[]},"B":{"extra_builds":[]}});
+        assert!(
+            preflight(&plan, &inputs, &rows, &modules, legacy)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            preflight(&plan, &inputs, &rows, &modules, AssignmentMode::Direct)
+                .unwrap()
+                .is_none()
+        );
+        for unsupported in [
+            json!(null),
+            json!(false),
+            json!({}),
+            json!([{}]),
+            json!("object"),
+        ] {
+            let mut other = plan.clone();
+            other["legacy"] = unsupported;
+            assert!(
+                preflight(&other, &inputs, &rows, &modules, legacy)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        plan["compiler_dag"]["coherent"] = json!(false);
+        assert!(
+            preflight(&plan, &inputs, &rows, &modules, legacy)
+                .unwrap()
+                .is_none()
+        );
+        plan["compiler_dag"]["coherent"] = json!(true);
+        for member in ["A", "B"] {
+            let mut other = modules.clone();
+            other[member]["extra_builds"] = json!(["native"]);
+            assert!(
+                preflight(&plan, &inputs, &rows, &other, legacy)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        modules["A"]["extra_builds"] = json!(["native"]);
+        modules["B"]["extra_builds"] = Value::Null;
+        assert_eq!(
+            preflight(&plan, &inputs, &rows, &modules, legacy)
+                .unwrap_err()
+                .to_string(),
+            "invalid backend list"
         );
     }
 
@@ -3079,7 +3289,9 @@ pub mod runtime {
             Ok(serde_json::from_value(data["installed"].take())?)
         }
     }
-    // verus-boundary f7848f8c5212b289ba41b7181e6ad7fc357897c9c21d4203b1c43fe4622b0eb8 Bind the selected archive maps, module data and apply_restore to the verified restore_members path.
+    type RestoreArchive = fn(&ArchivePlan, &Value, MemberRequest) -> Result<Option<Value>>;
+
+    // verus-boundary 9bb51de7b85b3da0738e75421c4ac7ff6c055ca9d43487436d58037cbc717670 Bind the existing environment-backed archive transport to the ordinary module installer.
     pub(crate) fn install(
         plan: &ArchivePlan,
         modules: &Value,
@@ -3088,11 +3300,32 @@ pub mod runtime {
         candidates: bool,
         fallbacks: bool,
     ) -> Result<bool> {
+        install_with(
+            plan,
+            modules,
+            installed,
+            members,
+            candidates,
+            fallbacks,
+            apply_restore,
+        )
+    }
+
+    // verus-boundary 214e4def1ca0bf0b57e331d5778b0b25dc85f5c21ab053a77fefd4a1d119ac82 Bind the selected archive reader to the existing member install path.
+    fn install_with(
+        plan: &ArchivePlan,
+        modules: &Value,
+        installed: &mut Vec<String>,
+        members: &[String],
+        candidates: bool,
+        fallbacks: bool,
+        restore: RestoreArchive,
+    ) -> Result<bool> {
         restore_members(
             &mut Installer {
                 plan,
                 modules,
-                restore: apply_restore,
+                restore,
             },
             &plan.owners,
             &plan.fallbacks,
@@ -3387,7 +3620,7 @@ pub mod runtime {
             5
         );
         assert_eq!(
-            execute(&[]).unwrap_err().to_string(),
+            execute(&[], AssignmentMode::Direct).unwrap_err().to_string(),
             "usage: run-compiler-units PLAN ASSIGNMENT RECEIPTS OUTPUT"
         );
     }
@@ -3402,6 +3635,8 @@ pub mod runtime {
         pinned: BTreeMap<PathBuf, Value>,
         lookup: bool,
         bound: bool,
+        restore_archive: RestoreArchive,
+        legacy_session: Option<crate::legacy_frames::runtime::Session>,
         io: L,
     }
     impl<L: Lookup<Value>> Checkpoint<Value> for Workspace<'_, L> {
@@ -3426,15 +3661,16 @@ pub mod runtime {
         fn revert(&mut self, owners: Value) {
             self.selected.owners = owners
         }
-        // verus-boundary d12db1a8f8b6b533fcff39fd03d0d41222c47e11ed14998253dd5d32dd54fb32 Bind the selected archive, modules and current installation list to install.
+        // verus-boundary 7d8302f17ef799ba11eb79e2d614d6f5a898b5997cf0656f193116dbf61a0fbd Bind the selected archive, modules and current installation list to install.
         fn restore(&mut self, scope: &[String], optional: bool, alternate: bool) -> Result<bool> {
-            install(
+            install_with(
                 &self.selected,
                 self.modules,
                 &mut self.installed,
                 scope,
                 optional,
                 alternate,
+                self.restore_archive,
             )
         }
         // verus-boundary f2271a88883a8f30a41cdd2126e7ef249573af3df3f83fea3ba908d74463a4d8 Reload the scope traces through trace_identities and compare with the pinned map using unchanged.
@@ -3457,6 +3693,7 @@ pub mod runtime {
         stop: &'static str,
         owners: Value,
         selected: Value,
+        legacy_failure: bool,
     }
     #[cfg(test)]
     impl Checkpoint<Value> for Probe {
@@ -3595,6 +3832,20 @@ pub mod runtime {
         fn prepare(&self, key: &str) -> Result<Value> {
             pending_unit(self.plan, &self.rows, key)
         }
+        // verus-boundary d616b7fc8e1cb6c1db347408fc5c8de2ca1859242b30ff9031a9d7d787a3872f Supply only the selected legacy index and existing worker inputs.
+        fn restore_legacy(&mut self, members: &[String]) -> Result<()> {
+            crate::legacy_frames::runtime::restore(
+                self.legacy_session.as_mut().ok_or("missing legacy assignment")?,
+                &self.plan["legacy"],
+                members,
+                &self.installed,
+                self.modules,
+            )
+        }
+        // verus-boundary 77355c6ce9d10110f296fb764eb1a8c9fff318613effe2d8abb1a7ba4e79a401 Retain the original seed diagnostic and its first error.
+        fn warn_legacy(&mut self, error: Box<dyn std::error::Error>) {
+            eprintln!("Compiler seed unavailable; continuing with Lake: {error}");
+        }
         // verus-boundary a43219c159eb499bfbd41678acb367d8a9a25c02f44a5cc9914d6ea67f01f093 Supply native command I/O to the verified build_roots loop.
         fn roots(&mut self, roots: &[String]) -> Result<()> {
             build_roots(self.modules, roots, Command::status)
@@ -3659,6 +3910,19 @@ pub mod runtime {
         fn prepare(&self, key: &str) -> Result<Value> {
             assert_eq!(key, "key");
             Ok(json!({"pending":true}))
+        }
+        fn restore_legacy(&mut self, members: &[String]) -> Result<()> {
+            assert_eq!(members, ["X", "Y"]);
+            self.events
+                .push(format!("legacy:{}", self.installed.join(",")));
+            if self.legacy_failure {
+                Err("bad legacy frame".into())
+            } else {
+                Ok(())
+            }
+        }
+        fn warn_legacy(&mut self, error: Box<dyn std::error::Error>) {
+            self.events.push(format!("warning:{error}"));
         }
         fn roots(&mut self, roots: &[String]) -> Result<()> {
             self.events.push("roots".into());
@@ -3728,7 +3992,7 @@ pub mod runtime {
                 completed: json!({}),
                 ..Default::default()
             };
-            let result = run_steps(&mut io, &dag, &steps);
+            let result = run_steps(&mut io, &dag, &steps, false);
             let prefix = "done:old restore:false:false:P";
             let build = "restore:true:false:X,Y restore:true:true:X,Y confirm roots";
             let events = io.events.join(" ");
@@ -3780,6 +4044,60 @@ pub mod runtime {
                 }
             }
         }
+    }
+
+    #[test]
+    fn legacy_seed_only_fills_a_missing_member_and_disables_after_one_failure() {
+        let unit = json!({"roots":["Y"]});
+        let members = ["X".into(), "Y".into()];
+        let scope = ["P".into()];
+        let try_compile = |probe: &mut Probe, enabled: &mut bool| {
+            compile_unit(probe, enabled, &unit, &members, &scope, &"pinned")
+        };
+        let mut probe = Probe {
+            installed: vec!["X".into()],
+            ..Probe::default()
+        };
+        let mut enabled = true;
+        try_compile(&mut probe, &mut enabled).unwrap();
+        assert!(enabled);
+        let fallback = "restore:true:false:X,Y restore:true:true:X,Y";
+        let build = "confirm roots plugins confirm";
+        assert_eq!(
+            probe.events.join(" "),
+            format!("{fallback} legacy:X {build}")
+        );
+
+        probe.installed.push("Y".into());
+        probe.events.clear();
+        try_compile(&mut probe, &mut enabled).unwrap();
+        assert_eq!(probe.events.join(" "), format!("{fallback} {build}"));
+
+        probe.installed.pop();
+        probe.events.clear();
+        probe.legacy_failure = true;
+        try_compile(&mut probe, &mut enabled).unwrap();
+        try_compile(&mut probe, &mut enabled).unwrap();
+        assert!(!enabled);
+        assert_eq!(
+            probe.events.join(" "),
+            format!("{fallback} legacy:X warning:bad legacy frame {build} {fallback} {build}")
+        );
+
+        probe.events.clear();
+        probe.stop = "changed";
+        enabled = true;
+        assert_eq!(
+            try_compile(&mut probe, &mut enabled)
+                .unwrap_err()
+                .to_string(),
+            "changed"
+        );
+        assert!(!enabled);
+        assert_eq!(
+            probe.events.join(" "),
+            format!("{fallback} legacy:X warning:bad legacy frame confirm")
+        );
     }
 
     #[test]
@@ -3850,7 +4168,7 @@ pub mod runtime {
         fn env(&mut self, key: &str) -> Option<String> {
             env::var(key).ok()
         }
-        // verus-boundary 7c141f939dc636ed0510571f615c86b7f0d04738f73151dc90d24f86ca4436c7 Bind native workspace state and SDK or process I/O to run_steps and return its completed JSON rows.
+        // verus-boundary 136f2b67de8e40fc655c9740e5ab4585ac1ed53eef55692238f3de184a4a0da9 Bind native workspace state and SDK or process I/O to run_steps and return its completed JSON rows.
         fn perform(
             &mut self,
             job: &WorkOrder<Value>,
@@ -3858,6 +4176,7 @@ pub mod runtime {
             steps: &[Value],
             scratch: &Scratch,
             lookup: bool,
+            legacy: bool,
         ) -> Result<Value> {
             let WorkOrder {
                 source,
@@ -3890,9 +4209,17 @@ pub mod runtime {
                 pinned: BTreeMap::new(),
                 lookup,
                 bound: option_env!("LEAN_CACHE_REPOSITORY").is_some(),
+                // The first child receives LEAN_MODULE_ACTIONS_CACHE=1.
+                // An in-process handoff preserves that transport selection explicitly.
+                legacy_session: legacy.then(crate::legacy_frames::runtime::start).transpose()?,
+                restore_archive: if legacy {
+                    apply_restore_with_actions_cache
+                } else {
+                    apply_restore
+                },
                 io: lookup_io,
             };
-            run_steps(&mut work, dag, steps)?;
+            run_steps(&mut work, dag, steps, legacy)?;
 
             Ok(work.completed)
         }
@@ -3902,14 +4229,20 @@ pub mod runtime {
         }
     }
 
-    // verus-boundary f468ed588b3b32f5aad6a22a8078818585a763d4b840a3d4616784b2d900b519 Supply native path, file and checkout operations to the verified command and convert its byte to ExitCode.
-    fn execute(args: &[OsString]) -> Result<ExitCode> {
+    // verus-boundary a5dd9938d8a929136211accb93188e87941180133437fc69d8db4169b8ae2ee0 Supply native path, file and checkout operations to the verified command and forward the worker exit byte.
+    fn execute(args: &[OsString], mode: AssignmentMode) -> Result<u8> {
         let mut io = Output {
             write: |path: &PathBuf, data: &[u8]| fs::write(path, data),
             check: verify_checkout,
             link: |file: &PathBuf, dest: &PathBuf| fs::hard_link(file, dest),
         };
-        super::execute(&mut NativeAssignment, &mut io, args).map(ExitCode::from)
+        super::execute(&mut NativeAssignment, &mut io, args, mode)
+    }
+
+    // verus-boundary 1ded4d5b006e75e5eb0a41a557c882f0d9c956e77ea5ecaa15a9486198beff24 Bind the dispatched paths and lookup observation, and render a non-worker exit code as a native error.
+    pub(crate) fn resume_assignment(paths: &[OsString; 4], lookup: bool) -> Result<bool> {
+        super::handoff_complete(execute(paths, AssignmentMode::Legacy { lookup })?)
+            .map_err(|code| format!("compiler handoff failed: exit status: {code}").into())
     }
 
     #[cfg(test)]
@@ -3919,6 +4252,7 @@ pub mod runtime {
         stop: &'static str,
         setting: Option<&'static str>,
         expect_lookup: bool,
+        nonempty_legacy: bool,
     }
 
     #[cfg(test)]
@@ -3943,7 +4277,12 @@ pub mod runtime {
             self.record("load")?;
             Ok((
                 "commit".into(),
-                json!({"legacy":if self.stop=="legacy"{json!(false)}else{Value::Null},"compiler_dag":{"coherent":self.stop!="incoherent"}}),
+                json!({
+                    "legacy":if self.nonempty_legacy {
+                        json!({"targets":{"A":{"key":"historical"}}})
+                    } else if self.stop=="legacy" {json!(false)} else {Value::Null},
+                    "compiler_dag":{"coherent":self.stop!="incoherent"}
+                }),
             ))
         }
 
@@ -4019,19 +4358,21 @@ pub mod runtime {
             steps: &[Value],
             scratch: &PathBuf,
             lookup: bool,
+            legacy: bool,
         ) -> Result<Value> {
             assert_eq!(job.source, "commit");
             assert_eq!(job.modules, json!({"module":1}));
             assert_eq!(steps, [json!({"unit":"old"})]);
             assert_eq!(scratch, &PathBuf::from("/dir/lean-compiler-units"));
             assert_eq!(lookup, self.expect_lookup);
+            assert_eq!(legacy, self.nonempty_legacy);
             self.record("perform")?;
             let mut io = Probe {
                 receipts: rows,
                 completed: json!({}),
                 ..Default::default()
             };
-            run_steps(&mut io, &job.plan["compiler_dag"], steps)?;
+            run_steps(&mut io, &job.plan["compiler_dag"], steps, legacy)?;
             assert_eq!(io.events, ["done:old"]);
             Ok(io.completed)
         }
@@ -4045,6 +4386,15 @@ pub mod runtime {
     fn simulate_assignment(
         io: &mut Invocation,
         args: &[&'static str],
+    ) -> (Result<u8>, Vec<&'static str>) {
+        simulate_assignment_in_mode(io, args, AssignmentMode::Direct)
+    }
+
+    #[cfg(test)]
+    fn simulate_assignment_in_mode(
+        io: &mut Invocation,
+        args: &[&'static str],
+        mode: AssignmentMode,
     ) -> (Result<u8>, Vec<&'static str>) {
         let stop = io.stop;
         let events = std::cell::RefCell::new(Vec::new());
@@ -4071,8 +4421,50 @@ pub mod runtime {
                 Ok(())
             },
         };
-        let result = super::execute(io, &mut writer, args);
+        let result = super::execute(io, &mut writer, args, mode);
         (result, events.into_inner())
+    }
+
+    #[test]
+    fn legacy_handoff_reuses_receipts_and_keeps_authorization_and_output_checks() {
+        assert_eq!(super::handoff_complete(0), Ok(true));
+        assert_eq!(super::handoff_complete(5), Ok(false));
+        assert_eq!(super::handoff_complete(1), Err(1));
+        let args = ["plan", "order", "receipts", "output"];
+        let mut io = Invocation {
+            nonempty_legacy: true,
+            expect_lookup: true,
+            ..Invocation::default()
+        };
+        let (result, writes) = simulate_assignment(&mut io, &args);
+        assert_eq!(result.unwrap(), 5);
+        let reads = ["load", "order", "receipts", "validate", "inputs", "modules"];
+        assert_eq!(io.events, reads);
+        assert!(writes.is_empty());
+
+        let mode = AssignmentMode::Legacy { lookup: true };
+        for (stop, expected) in [
+            ("modules", "modules"),
+            ("authorize", "authorize"),
+            ("exists already", "assignment output already exists"),
+        ] {
+            io.events.clear();
+            io.stop = stop;
+            let (result, writes) = simulate_assignment_in_mode(&mut io, &args, mode);
+            assert_eq!(result.unwrap_err().to_string(), expected);
+            assert!(!io.events.contains(&"perform"));
+            assert!(writes.is_empty());
+        }
+        io.events.clear();
+        io.stop = "";
+        let (result, writes) = simulate_assignment_in_mode(&mut io, &args, mode);
+        assert_eq!(result.unwrap(), 0);
+        assert_eq!(&io.events[..reads.len()], reads);
+        assert_eq!(
+            &io.events[reads.len()..],
+            ["authorize", "absolute", "exists", "scratch", "perform"]
+        );
+        assert_eq!(writes, ["write", "check", "link"]);
     }
 
     #[test]
@@ -4173,8 +4565,12 @@ pub mod runtime {
         }
     }
 
-    // verus-boundary e89d7b2f91e403bedbfed4d9a50c092004205a43266bc4d70534e5d8ae497c1f Bind the native command to finish_assignment and print its original failure diagnostic to stderr.
+    // verus-boundary 7ed65ff2e0664439452060b9aaabdf588f9e200eaa653c1c85bd7b38eb33b55d Bind the native command to finish_assignment and print its original failure diagnostic to stderr.
     pub fn assignment_command(args: &[OsString]) -> ExitCode {
-        finish_assignment(execute(args), ExitCode::FAILURE, |e| eprintln!("{e}"))
+        finish_assignment(
+            execute(args, AssignmentMode::Direct).map(ExitCode::from),
+            ExitCode::FAILURE,
+            |e| eprintln!("{e}"),
+        )
     }
 }
