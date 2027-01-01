@@ -1068,6 +1068,8 @@ verus! {
 trait Assignment:ReleaseRow{
     spec fn decoded(&self)->Result<Vec<String>,Self::Fault>;
     spec fn nonempty_object(&self)->bool;
+    spec fn receipts(rows:Map<Seq<char>,Self>)->Self;
+    fn wrap(values:Self::Assets)->(v:Self) ensures v==Self::receipts(Self::table(&values));
     fn names(&self)->(r:Result<Vec<String>,Self::Fault>) ensures r==self.decoded();
     fn has_fields(&self)->(r:bool) ensures r==self.nonempty_object();
 }
@@ -1113,6 +1115,7 @@ spec fn needs_other<V:Assignment>(modules:&V,names:Seq<String>)->Result<bool,V::
 }
 #[cfg(not(verus_keep_ghost))]
 trait Assignment: ReleaseRow {
+    fn wrap(values: Self::Assets) -> Self;
     fn names(&self) -> Result<Vec<String>, Self::Fault>;
     fn has_fields(&self) -> bool;
 }
@@ -1368,6 +1371,83 @@ fn preflight<'a, V: Assignment>(
     } else {
         Ok(None)
     }
+}
+
+// The original worker returns completed units before deciding how to restore
+// or build anything. Only an entire checked batch can take this shortcut.
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn projected<V:Assignment>(rows:&V,steps:Seq<V>,done:Map<Seq<char>,V>)->Option<V>
+    decreases steps.len()
+{
+    if steps.len()==0 {Some(V::receipts(done))}
+    else {match steps[0].at("unit"@).as_name(){
+        None=>None,
+        Some(key)=>if rows.item(key@) is None {None} else {
+            projected(rows,steps.drop_first(),done.insert(key@,*rows.at(key@)))
+        }
+    }}
+}
+
+spec fn replay<V:Assignment>(plan:&V,inputs:&V,rows:&V,mode:AssignmentMode)->Option<V>{
+    let dag=plan.at("compiler_dag"@);
+    if mode is Legacy && plan.at("legacy"@).shape()==JsonShape::Null &&
+        (dag.item("coherent"@) is None || dag.at("coherent"@).shape()==JsonShape::Bool(false)) {
+        match inputs.at("steps"@).list(){
+            Some(steps) if steps.len()>0 => projected(rows,steps@,Map::empty()),
+            _=>None,
+        }
+    }else{None}
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==replay(plan,inputs,rows,mode)))]
+fn replay_receipts<V: Assignment>(
+    plan: &V,
+    inputs: &V,
+    rows: &V,
+    mode: AssignmentMode,
+) -> Option<V> {
+    if !legacy_mode(mode) || !matches!(plan.get_field("legacy").json_shape(), JsonShape::Null) {
+        return None;
+    }
+    let dag = plan.get_field("compiler_dag");
+    if dag.has_field("coherent")
+        && !matches!(dag.get_field("coherent").json_shape(), JsonShape::Bool(false))
+    {
+        return None;
+    }
+    let steps = inputs.get_field("steps").array()?;
+    if steps.is_empty() {
+        return None;
+    }
+    let mut done = V::new_assets();
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! {vstd::assert_seqs_equal!(steps@.skip(0),steps@);}
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=steps.len(),
+            projected(rows,steps@.skip(i as int),V::table(&done))==replay(plan,inputs,rows,mode),
+        decreases steps.len()-i,
+    ))]
+    while i < steps.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let left=steps@.skip(i as int);
+            assert(left.len()>0 && left[0]==steps@[i as int]);
+            vstd::assert_seqs_equal!(left.drop_first(),steps@.skip(i+1));
+            reveal_with_fuel(projected,2);
+        }
+        let key = steps[i].text_field("unit")?;
+        if !rows.has_field(key) {
+            return None;
+        }
+        V::register(&mut done, key, rows.get_field(key));
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {vstd::assert_seqs_equal!(steps@.skip(i as int),Seq::<V>::empty());}
+    Some(V::wrap(done))
 }
 
 #[cfg(verus_keep_ghost)]
@@ -2214,7 +2294,23 @@ spec fn executed<V:Assignment,I:AssignmentIO<V>,O:AssignmentOutput<Rows=V,Error=
             let (job,rows)=r->Ok_0;
             match worker_steps(&job.plan,&job.inputs,&rows,&job.modules,mode){
                 Err(e)=>(loaded,writer,Err(e)),
-                Ok(None)=>(loaded,writer,Ok(5)),
+                Ok(None)=>match replay(&job.plan,&job.inputs,&rows,mode){
+                    None=>(loaded,writer,Ok(5)),
+                    Some(done)=>{
+                        let (opened,result)=authorized_output::<V,I>(loaded,&args[3]);
+                        match result{
+                            Err(e)=>(opened,writer,Err(e)),
+                            Ok((dest,root))=>{
+                                let file=I::under(&root,"result.json"@);
+                                let (written,linked)=published(writer,&done,job.source@,&file,&dest);
+                                match linked{
+                                    Err(e)=>(opened,written,Err(e)),
+                                    Ok(())=>(opened,written,Ok(0))
+                                }
+                            }
+                        }
+                    }
+                },
                 Ok(Some(steps))=>{
                     let (opened,result)=authorized_output::<V,I>(loaded,&args[3]);
                     if result is Err{(opened,writer,Err(result->Err_0))}else{
@@ -2269,7 +2365,13 @@ where
     }
     let (job, rows) = load_order(io, &args[0], &args[1], &args[2])?;
     let Some(steps) = preflight(&job.plan, &job.inputs, &rows, &job.modules, mode)? else {
-        return Ok(5);
+        let Some(done) = replay_receipts(&job.plan, &job.inputs, &rows, mode) else {
+            return Ok(5);
+        };
+        let (dest, scratch) = open_output(io, &args[3])?;
+        let file = I::output(&scratch, "result.json");
+        publish_assignment(writer, &done, &job.source, &file, &dest)?;
+        return Ok(0);
     };
     let (dest, scratch) = open_output(io, &args[3])?;
     let lookup = match mode {
@@ -2312,6 +2414,10 @@ pub mod runtime {
     }
 
     impl Assignment for Value {
+        // verus-boundary da7d73c6cfb9ae08e457016c099b797d5642215ae363d0f449724e1d09d1255d Convert the verified receipt map directly to a JSON object.
+        fn wrap(values: Self::Assets) -> Self {
+            Value::Object(values)
+        }
         // verus-boundary 58c334a632e9d8f6712f767af8433dbfdf57939916802c64af2ead1105a55e7f Use the existing serde_json decoder for each ordered assignment string array.
         fn names(&self) -> Result<Vec<String>> {
             names(self)
@@ -4246,6 +4352,14 @@ pub mod runtime {
     }
 
     #[cfg(test)]
+    struct ReceiptAssignment {
+        plan: Value,
+        order: Value,
+        received: Value,
+        expected: Value,
+    }
+
+    #[cfg(test)]
     #[derive(Default)]
     struct Invocation {
         events: Vec<&'static str>,
@@ -4253,6 +4367,7 @@ pub mod runtime {
         setting: Option<&'static str>,
         expect_lookup: bool,
         nonempty_legacy: bool,
+        receipt_assignment: Option<ReceiptAssignment>,
     }
 
     #[cfg(test)]
@@ -4275,6 +4390,10 @@ pub mod runtime {
         fn load(&mut self, file: &&'static str) -> Result<(String, Value)> {
             assert_eq!(*file, "plan");
             self.record("load")?;
+            if let Some(fixture) = &self.receipt_assignment {
+                let source = fixture.plan["source"].as_str().unwrap().to_owned();
+                return Ok((source, fixture.plan.clone()));
+            }
             Ok((
                 "commit".into(),
                 json!({
@@ -4288,15 +4407,30 @@ pub mod runtime {
 
         fn read_json(&mut self, file: &&'static str) -> Result<Value> {
             self.record(file)?;
+            if let Some(fixture) = &self.receipt_assignment {
+                return Ok(match *file {
+                    "order" => fixture.order.clone(),
+                    "receipts" => fixture.received.clone(),
+                    _ => panic!("unexpected assignment input: {file}"),
+                });
+            }
             Ok(json!([file]))
         }
         fn validate(&mut self, plan: &Value, received: &Value) -> Result<Value> {
+            if self.receipt_assignment.is_some() {
+                self.record("validate")?;
+                return receipts(plan, received);
+            }
             assert!(plan["compiler_dag"].is_object());
             assert_eq!(received, &json!(["receipts"]));
             self.record("validate")?;
             Ok(json!({"old":{"done":1}}))
         }
         fn inputs(&mut self, plan: &Value, order: &Value, rows: Value) -> Result<Value> {
+            if self.receipt_assignment.is_some() {
+                self.record("inputs")?;
+                return restore_inputs(plan, order, rows);
+            }
             assert!(plan["compiler_dag"].is_object());
             assert_eq!(order, &json!(["order"]));
             assert_eq!(rows, json!({"old":{"done":1}}));
@@ -4308,6 +4442,15 @@ pub mod runtime {
             })
         }
         fn modules(&mut self, dag: &Value) -> Result<Value> {
+            if let Some(fixture) = &self.receipt_assignment {
+                assert_eq!(dag, &fixture.plan["compiler_dag"]);
+                self.record("modules")?;
+                return Ok(json!({
+                    "Core":{"extra_builds":[]},
+                    "Entry":{"extra_builds":[]},
+                    "Side":{"extra_builds":[]}
+                }));
+            }
             assert_eq!(dag, &json!({"coherent":self.stop!="incoherent"}));
             self.record("modules")?;
             Ok(json!({"module":1}))
@@ -4360,6 +4503,10 @@ pub mod runtime {
             lookup: bool,
             legacy: bool,
         ) -> Result<Value> {
+            assert!(
+                self.receipt_assignment.is_none(),
+                "receipt-only handoff must skip workspace execution"
+            );
             assert_eq!(job.source, "commit");
             assert_eq!(job.modules, json!({"module":1}));
             assert_eq!(steps, [json!({"unit":"old"})]);
@@ -4397,17 +4544,24 @@ pub mod runtime {
         mode: AssignmentMode,
     ) -> (Result<u8>, Vec<&'static str>) {
         let stop = io.stop;
+        let (source, expected) = match &io.receipt_assignment {
+            Some(fixture) => (
+                fixture.plan["source"].as_str().unwrap().to_owned(),
+                serde_json::to_vec(&fixture.expected).unwrap(),
+            ),
+            None => ("commit".into(), br#"{"old":{"done":1}}"#.to_vec()),
+        };
         let events = std::cell::RefCell::new(Vec::new());
         let temp = PathBuf::from("/dir/lean-compiler-units/result.json");
         let mut writer = Output {
             write: |path: &PathBuf, data: &[u8]| {
                 assert_eq!(path, &temp);
-                assert_eq!(data, br#"{"old":{"done":1}}"#);
+                assert_eq!(data, expected.as_slice());
                 events.borrow_mut().push("write");
                 Ok(())
             },
-            check: |source: &str| {
-                assert_eq!(source, "commit");
+            check: |actual: &str| {
+                assert_eq!(actual, source.as_str());
                 events.borrow_mut().push("check");
                 if stop == "checkout" {
                     return Err("checkout".into());
@@ -4423,6 +4577,269 @@ pub mod runtime {
         };
         let result = super::execute(io, &mut writer, args, mode);
         (result, events.into_inner())
+    }
+
+    #[cfg(test)]
+    const CORE_UNIT: &str = "6520641c444b8eaabccd0c9f386e29e3ea548569eda49011762fea9b8f1ea6a5";
+    #[cfg(test)]
+    const ENTRY_UNIT: &str = "b7b1ce9bf95a41bd8056bbcf650a8d287d0b6a8bd013f0becb7afafb3c960680";
+    #[cfg(test)]
+    const SIDE_UNIT: &str = "55c87e8d0897d2a8ea83dfff13729179386355dfb41b3f274006244bdb509237";
+
+    #[cfg(test)]
+    fn receipt_assignment() -> ReceiptAssignment {
+        // Use the original cc101/v1 keys and row values. Entry binds Core's
+        // address and digest. The batch requests Entry and Side, but not Core.
+        let source = "f3467ac84a95a19ad5f7b2794ab62f9d06685d52";
+        let mut plan = json!({
+            "source": source,
+            "version": format!("lean-modules-{source}"),
+            "kind": "compiler",
+            "schema": "lean-module-shards-v1",
+            "mathlib": "no-packages",
+            "mathlib_version": "no-packages",
+            "targets": {},
+            "compiler_dag": {
+                "coherent": false,
+                "names": ["Core", "Entry", "Side"],
+                "units": {},
+                "seeds": {"owners": {}, "rows": {}}
+            }
+        });
+        let mut received = json!({});
+        for (name, unit, input, context, deps, restore, cache_id, digest, bytes) in [
+            (
+                "Core",
+                CORE_UNIT,
+                "92a6049d80a208e18e291a1de358df6e7584e2a3c45fcf9fc0c185f180673456",
+                "141e6172016c09eca30bc813c001934c7641959f55cfa08d76cb7df00883a8d2",
+                &[][..],
+                "eAEDAAAAAAE=",
+                "02f467c09745e6697eb8a22aa445d65582825b4e8220521ab1677a642f84ced5",
+                "da7b6bcb144f24bba8528dfbf146edaff0f47444a40a016bbb04470434da82d8",
+                3741,
+            ),
+            (
+                "Entry",
+                ENTRY_UNIT,
+                "1a2c542fa103bcf23757e87d84969e1f305f44928edd3520bbae6886df122915",
+                "4bed3f9721f4ea841e3c64d4fe4f0c2f83d1fe2027161de2bbaea6bb77e0d3b0",
+                &[CORE_UNIT][..],
+                "eAFjBAAAAgAC",
+                "9a98c7e78dae9bbcac07c438a69457ad657db1f973d8b489167cea72b6afe4ba",
+                "709149619c98be6f9f7e03f635caf0cd5d741f2c4d261481f955adb8870771fb",
+                3726,
+            ),
+            (
+                "Side",
+                SIDE_UNIT,
+                "e92875385aabac03ce39b2b155fc77133abc4fb13ea60afa5b93c787b521b7b8",
+                "4239e70062d79c466538dafc43de5e6955157b47732b4eea8fc4596b03d465bb",
+                &[][..],
+                "eAEDAAAAAAE=",
+                "bbf4dcd1a6950a80f954979a58c74f2fa727891fef628ec57bb03fc4ce787fa3",
+                "3e7c37147bf06046c1c0430c88ae6c496b00fb638f2901e83c2c24cdd63e58fb",
+                3684,
+            ),
+        ] {
+            plan["targets"][name] = json!({"key": input});
+            plan["compiler_dag"]["units"][unit] = json!({
+                "members": [name], "roots": [name], "context": context, "deps": deps, "restore": restore
+            });
+            let asset = format!("compiler-unit-{unit}.tar.gz");
+            received[unit] = json!({
+                "key": asset, "asset": asset, "fingerprint": unit, "members": [name],
+                "artifact_kind": "compiler", "version": "actions-cache", "bytes": bytes,
+                "sha256": digest, "cache_id": cache_id
+            });
+        }
+        ReceiptAssignment {
+            plan,
+            order: json!([ENTRY_UNIT, SIDE_UNIT]),
+            expected: json!({(ENTRY_UNIT): received[ENTRY_UNIT], (SIDE_UNIT): received[SIDE_UNIT]}),
+            received,
+        }
+    }
+
+    #[cfg(test)]
+    fn noncoherent_handoff_reuses_only_checked_assignment_rows() {
+        let args = ["plan", "order", "receipts", "output"];
+        let reads = ["load", "order", "receipts", "validate", "inputs", "modules"];
+        let authorized = [
+            "load",
+            "order",
+            "receipts",
+            "validate",
+            "inputs",
+            "modules",
+            "authorize",
+            "absolute",
+            "exists",
+            "scratch",
+        ];
+        let resume = AssignmentMode::Legacy { lookup: true };
+        let attempt = |fixture: ReceiptAssignment, stop: &'static str, mode: AssignmentMode| {
+            let mut io = Invocation {
+                stop,
+                receipt_assignment: Some(fixture),
+                ..Default::default()
+            };
+            let (result, writes) = simulate_assignment_in_mode(&mut io, &args, mode);
+            (result, io.events, writes)
+        };
+
+        for omit_coherent in [false, true] {
+            let fixture = || {
+                let mut fixture = receipt_assignment();
+                // The worker returns the normalized row, never caller-supplied extras.
+                fixture.received[ENTRY_UNIT]["unverified"] = json!({"extra": true});
+                if omit_coherent {
+                    fixture.plan["compiler_dag"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("coherent");
+                }
+                fixture
+            };
+            for explicit_legacy_null in [false, true] {
+                let mut direct = fixture();
+                let mut handoff = fixture();
+                if explicit_legacy_null {
+                    direct.plan["legacy"] = Value::Null;
+                    handoff.plan["legacy"] = Value::Null;
+                }
+                let (result, events, writes) = attempt(direct, "", AssignmentMode::Direct);
+                assert_eq!(result.unwrap(), 5);
+                assert_eq!(events, reads);
+                assert!(writes.is_empty());
+
+                let (result, events, writes) = attempt(handoff, "", resume);
+                assert_eq!(super::handoff_complete(result.unwrap()), Ok(true));
+                assert_eq!(events, authorized);
+                assert_eq!(writes, ["write", "check", "link"]);
+            }
+
+            let mut missing = fixture();
+            missing.order = json!([SIDE_UNIT]);
+            missing.received = json!({});
+            let mut partial = fixture();
+            partial.received.as_object_mut().unwrap().remove(SIDE_UNIT);
+            for incomplete in [missing, partial] {
+                let (result, events, writes) = attempt(incomplete, "", resume);
+                assert_eq!(super::handoff_complete(result.unwrap()), Ok(false));
+                assert_eq!(events, reads);
+                assert!(writes.is_empty());
+            }
+        }
+
+        for flag in [
+            json!(0),
+            json!("false"),
+            json!("true"),
+            Value::Null,
+            json!({}),
+            json!([]),
+        ] {
+            let mut fixture = receipt_assignment();
+            fixture.plan["compiler_dag"]["coherent"] = flag;
+            let (result, events, writes) = attempt(fixture, "", resume);
+            assert_eq!(super::handoff_complete(result.unwrap()), Ok(false));
+            assert_eq!(events, reads);
+            assert!(writes.is_empty());
+        }
+        for legacy in [json!(false), json!({}), json!({"targets": {"Side": {}}})] {
+            let mut fixture = receipt_assignment();
+            fixture.plan["legacy"] = legacy;
+            let (result, events, writes) = attempt(fixture, "", resume);
+            assert_eq!(super::handoff_complete(result.unwrap()), Ok(false));
+            assert_eq!(events, reads);
+            assert!(writes.is_empty());
+        }
+
+        for mode in [AssignmentMode::Direct, resume] {
+            for (unit, field, value, expected) in [
+                (
+                    ENTRY_UNIT,
+                    "members",
+                    json!(["Side"]),
+                    "compiler receipt differs from planned inputs",
+                ),
+                (
+                    ENTRY_UNIT,
+                    "cache_id",
+                    json!("bad"),
+                    "invalid compiler worker cache address",
+                ),
+                (
+                    CORE_UNIT,
+                    "sha256",
+                    json!("c".repeat(64)),
+                    "compiler checkpoint differs from selected prerequisites",
+                ),
+            ] {
+                let mut fixture = receipt_assignment();
+                fixture.received[unit][field] = value;
+                let (result, events, writes) = attempt(fixture, "", mode);
+                assert_eq!(result.unwrap_err().to_string(), expected);
+                assert_eq!(events, reads[..4]);
+                assert!(writes.is_empty());
+            }
+            let mut missing_parent = receipt_assignment();
+            missing_parent
+                .received
+                .as_object_mut()
+                .unwrap()
+                .remove(CORE_UNIT);
+            let (result, events, writes) = attempt(missing_parent, "", mode);
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "missing compiler prerequisite receipt"
+            );
+            assert_eq!(events, reads[..4]);
+            assert!(writes.is_empty());
+
+            let mut unknown = receipt_assignment();
+            unknown.received["f".repeat(64)] = json!({});
+            let (result, events, writes) = attempt(unknown, "", mode);
+            assert_eq!(result.unwrap_err().to_string(), "unknown compiler receipt");
+            assert_eq!(events, reads[..4]);
+            assert!(writes.is_empty());
+
+            let mut missing_prerequisite = receipt_assignment();
+            missing_prerequisite
+                .received
+                .as_object_mut()
+                .unwrap()
+                .remove(CORE_UNIT);
+            missing_prerequisite
+                .received
+                .as_object_mut()
+                .unwrap()
+                .remove(ENTRY_UNIT);
+            let (result, events, writes) = attempt(missing_prerequisite, "", mode);
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "invalid compiler assignment or missing prerequisites"
+            );
+            assert_eq!(events, reads[..5]);
+            assert!(writes.is_empty());
+        }
+
+        for (stop, count, expected, written) in [
+            ("authorize", 7, "authorize", &[][..]),
+            (
+                "exists already",
+                9,
+                "assignment output already exists",
+                &[][..],
+            ),
+            ("checkout", 10, "checkout", &["write", "check"][..]),
+        ] {
+            let (result, events, writes) = attempt(receipt_assignment(), stop, resume);
+            assert_eq!(result.unwrap_err().to_string(), expected);
+            assert_eq!(events, authorized[..count]);
+            assert_eq!(writes, written);
+        }
     }
 
     #[test]
@@ -4465,6 +4882,8 @@ pub mod runtime {
             ["authorize", "absolute", "exists", "scratch", "perform"]
         );
         assert_eq!(writes, ["write", "check", "link"]);
+
+        noncoherent_handoff_reuses_only_checked_assignment_rows();
     }
 
     #[test]
