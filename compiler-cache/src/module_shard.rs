@@ -195,18 +195,36 @@ pub trait Reader {
     type Data;
     type Error;
     spec fn calls(&self) -> Seq<Read<Self::Data,Self::Error>>;
+    spec fn unavailable(&self) -> Seq<Seq<char>>;
     fn staged(&mut self) -> (r:Result<Option<Self::Data>,Self::Error>)
-        ensures final(self).calls() == old(self).calls().push(Read::Index(true,r));
+        ensures final(self).calls() == old(self).calls().push(Read::Index(true,r)),
+            final(self).unavailable() == old(self).unavailable(),
+            final(self).observes() == old(self).observes();
     fn published(&mut self) -> (r:Result<Option<Self::Data>,Self::Error>)
-        ensures final(self).calls() == old(self).calls().push(Read::Index(false,r));
+        ensures final(self).calls() == old(self).calls().push(Read::Index(false,r)),
+            final(self).unavailable() == old(self).unavailable(),
+            final(self).observes() == old(self).observes();
     fn checkout(&mut self, index:&Self::Data) -> (r:Result<(String,bool),Self::Error>)
-        ensures final(self).calls() == old(self).calls().push(Read::Checkout(*index,r));
+        ensures final(self).calls() == old(self).calls().push(Read::Checkout(*index,r)),
+            final(self).unavailable() == old(self).unavailable();
     fn snapshot(&mut self, index:&Self::Data) -> (r:Result<Option<Self::Data>,Self::Error>)
-        ensures final(self).calls() == old(self).calls().push(Read::Plan(*index,r));
+        ensures final(self).calls() == old(self).calls().push(Read::Plan(*index,r)),
+            final(self).unavailable() == old(self).unavailable();
     fn keys(&mut self) -> (r:Result<Self::Data,Self::Error>)
-        ensures final(self).calls() == old(self).calls().push(Read::Keys(r));
+        ensures final(self).calls() == old(self).calls().push(Read::Keys(r)),
+            final(self).unavailable() == old(self).unavailable();
     fn install(&mut self, index:&Self::Data, head:String, data:Self::Data) -> (r:Result<(usize,usize),Self::Error>)
-        ensures final(self).calls() == old(self).calls().push(Read::Install(*index,head,data,r));
+        ensures final(self).calls() == old(self).calls().push(Read::Install(*index,head,data,r)),
+            final(self).unavailable() == old(self).unavailable();
+    spec fn observes(&self) -> bool;
+    fn observing(&self) -> (r:bool) ensures r == self.observes();
+    fn note_unavailable(&mut self, name:&str)
+        ensures final(self).calls() == old(self).calls(),
+            final(self).unavailable() == old(self).unavailable().push(name@);
+}
+
+spec fn unavailable_names(names:Seq<&str>) -> Seq<Seq<char>> {
+    names.map_values(|name:&str| name@)
 }
 
 pub open spec fn installed<T,E>(calls:Seq<Read<T,E>>, i:int, idx:T, head:String, data:T, out:Result<u8,E>) -> bool {
@@ -266,18 +284,66 @@ pub trait Reader {
         head: String,
         data: Self::Data,
     ) -> Result<(usize, usize), Self::Error>;
+    fn observing(&self) -> bool;
+    fn note_unavailable(&mut self, name: &str);
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ensures
+    final(io).calls() == old(io).calls(),
+    final(io).unavailable() == old(io).unavailable() + unavailable_names(names@),
+))]
+fn report_unavailable_roots<R: Reader>(io: &mut R, names: &[&str]) {
+    let mut at = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        vstd::assert_seqs_equal!(unavailable_names(names@.take(0)), Seq::<Seq<char>>::empty());
+    }
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            at <= names.len(),
+            io.calls() == old(io).calls(),
+            io.unavailable() == old(io).unavailable() + unavailable_names(names@.take(at as int)),
+        decreases names.len() - at,
+    ))]
+    while at < names.len() {
+        io.note_unavailable(names[at]);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(unavailable_names(names@.take(at as int + 1))
+                == unavailable_names(names@.take(at as int)).push(names@[at as int]@)) by {
+                vstd::assert_seqs_equal!(
+                    unavailable_names(names@.take(at as int + 1)),
+                    unavailable_names(names@.take(at as int)).push(names@[at as int]@));
+            }
+            vstd::assert_seqs_equal!(io.unavailable(),
+                old(io).unavailable() + unavailable_names(names@.take(at as int + 1)));
+        }
+        at += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(names@.take(at as int) == names@); }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
     recovery(final(io).calls(), old(io).calls().len() as int, staged, out),
+    if out == Ok::<u8, R::Error>(3) && old(io).observes() {
+        final(io).unavailable() == old(io).unavailable() + unavailable_names(notice_roots@)
+    } else {
+        final(io).unavailable() == old(io).unavailable()
+    },
 ))]
-fn restore_published<R: Reader>(io: &mut R, staged: bool) -> Result<u8, R::Error> {
+fn restore_published<R: Reader>(
+    io: &mut R, staged: bool, notice_roots: &[&str],
+) -> Result<u8, R::Error> {
     let selected = if staged {
         io.staged()?
     } else {
         io.published()?
     };
     let Some(index) = selected else {
+        if io.observing() {
+            report_unavailable_roots(io, notice_roots);
+        }
         return Ok(3);
     };
     let (head, same) = io.checkout(&index)?;
@@ -300,8 +366,9 @@ pub(crate) mod runtime {
     use crate::module_promotion::{
         missing_plan,
         runtime::{
-            assets, check_index_identity, check_source, field, published, read_bytes, restore_head,
-            select_checkout, validate_base, validate_compiler_owners,
+            assets, check_index_identity, check_source, compiler_observing, field, published,
+            read_bytes, restore_head, select_checkout, validate_base, validate_compiler_owners,
+            write_compiler_member,
         },
     };
     use crate::staged_compiler::runtime::{Observer, digest, staged_index, truthy};
@@ -394,6 +461,16 @@ pub(crate) mod runtime {
             published_index(&self.observer, self.tag)
         }
 
+        // verus-boundary a6f6f880dd44d9cb59ad8f5b159cd5972b66bb5b554a3fa9c2cdcf7d71acb15c Forward the process observation setting to the exact reader.
+        fn observing(&self) -> bool {
+            compiler_observing()
+        }
+
+        // verus-boundary ea0770b7749e1f4e053a8cbf7a316c49f8a527a7124b43cd7e49e4b7ac40f088 Render an unavailable root on stderr using the compiler member encoder.
+        fn note_unavailable(&mut self, name: &str) {
+            write_compiler_member(name, "publication-unavailable");
+        }
+
         // verus-boundary 81bb17512ebe65d9c30eb30f800e43d0a09bd0a97a3cf46c8b0995c789ab3ca4 Verify index identity and ownership of its physical shards before reading the checkout.
         fn checkout(&mut self, index: &Value) -> Result<(String, bool)> {
             validate_base(index, "compiler")?;
@@ -480,7 +557,7 @@ pub(crate) mod runtime {
         }
     }
 
-    // verus-boundary e1e6fa33e8f5978e9667e8bbe92b6a499c894a5389132891eeb80ca781b7dfcf Decode the reader invocation, bind exact compiler workspace coordinates and open the Release observer.
+    // verus-boundary aa22eea35bc97c4b870df9a69b2d7992bfc54b427bb77ec21e4ae898ab6680dc Decode OS arguments and the target file, supply sorted distinct notice names, and open the bound Release observer.
     fn command(args: &[OsString]) -> Result<u8> {
         let [entry, kind, staged, version, mode, file] = args else {
             return Err("expected restore KIND STAGED VERSION MODE TARGETS".into());
@@ -502,6 +579,8 @@ pub(crate) mod runtime {
         ) {
             return Ok(0);
         }
+        let notice_roots: Vec<_> = names.split_whitespace()
+            .collect::<BTreeSet<_>>().into_iter().collect();
         let roots: Vec<_> = names.split_whitespace().map(OsString::from).collect();
         let tag = version.to_str().ok_or("invalid module version")?;
         crate::publication_policy::check_compiler_workspace_address(tag)?;
@@ -511,7 +590,7 @@ pub(crate) mod runtime {
             staged,
             roots: &roots,
         };
-        restore_published(&mut io, staged)
+        restore_published(&mut io, staged, &notice_roots)
     }
 
     // verus-boundary 9b8b1d204a9eb483733f125b929eb23dbaa2e282a2fef702a90996a48f775db0 Write the CLI diagnostic to stderr and expose the reader status as a process exit code.

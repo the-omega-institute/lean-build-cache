@@ -3211,6 +3211,9 @@ fn gh(args: &[&str]) {
             return send("part");
         }
         assert_eq!(path, format!("releases/tags/{tag}"));
+        if env::var("EXACT").as_deref() == Ok("unavailable") {
+            append("read-trace", "catalog");
+        }
         return send("catalog");
     }
     if let Ok(fault) = env::var("FAULT") {
@@ -3282,31 +3285,61 @@ fn historical_worker(args: &[&str]) {
 fn exact_restore() {
     let d = fixture("exact-compiler");
     let tag = format!("lean-modules-{SOURCE}");
-    let run = |stage: &str, version: &str, names: &str| {
-        command(&d, "module-shard-recovery")
+    let run = |stage: &str, version: &str, names: &str, observe: &str| {
+        let mut restore = command(&d, "module-shard-recovery");
+        if stage == "false" {
+            restore.env("EXACT", "unavailable");
+        }
+        restore
             .args(["restore", "compiler", stage, version, "targets-file"])
             .arg(d.file("roots", names))
             .env("GH_TOKEN", "fixture")
             .env("TAG", &tag)
+            .env("LEAN_CACHE_OBSERVE", observe)
             .env("STRATALINT_CACHE_WRITES", "false")
             .output()
             .unwrap()
     };
-    let skip = run("true", &tag, " \n");
-    assert!(skip.status.success() && skip.stdout.is_empty(), "{skip:?}");
-    assert!(!run("true", "", " ").status.success());
-    assert!(!run("1", &tag, " ").status.success());
+    let skip = run("true", &tag, " \n", "1");
+    assert!(skip.status.success() && skip.stdout.is_empty() && skip.stderr.is_empty(), "{skip:?}");
+    assert!(!run("true", "", " ", "1").status.success());
+    assert!(!run("1", &tag, " ", "1").status.success());
     assert!(!d.0.join("read-trace").exists());
     d.file(
         "catalog",
         json!({"tag_name":tag,"draft":false,"prerelease":false,"assets":[]}).to_string(),
     );
-    let miss = run("true", &tag, "D5.Root");
-    assert_eq!(miss.status.code(), Some(3), "{miss:?}");
-    assert_eq!(
-        fs::read_to_string(d.0.join("read-trace")).unwrap(),
-        "catalog\n"
-    );
+    let initial = run("true", &tag, "D5.Root", "0");
+    assert_eq!(initial.status.code(), Some(3), "{initial:?}");
+    assert_eq!(fs::read_to_string(d.0.join("read-trace")).unwrap(), "catalog\n");
+    for stage in ["true", "false"] {
+        for observe in ["0", "1"] {
+            d.file("read-trace", "");
+            let miss = run(stage, &tag, "Zed\nAlpha\nZed\n", observe);
+            assert_eq!(miss.status.code(), Some(3), "{stage} {observe}: {miss:?}");
+            assert!(miss.stdout.is_empty());
+            let expected = if observe == "1" {
+                concat!(
+                    "LEAN_CACHE_OBSERVATION {\"kind\": \"compiler\", \"module\": \"Alpha\", \"reason\": \"publication-unavailable\"}\n",
+                    "LEAN_CACHE_OBSERVATION {\"kind\": \"compiler\", \"module\": \"Zed\", \"reason\": \"publication-unavailable\"}\n"
+                )
+            } else {
+                ""
+            };
+            assert_eq!(miss.stderr, expected.as_bytes());
+            assert_eq!(fs::read_to_string(d.0.join("read-trace")).unwrap(), "catalog\n");
+        }
+    }
+
+    d.file("catalog", "{");
+    let failed = run("true", &tag, "Alpha\n", "1");
+    let quiet = run("true", &tag, "Alpha\n", "0");
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(failed.stdout.is_empty() && !failed.stderr.is_empty());
+    assert_eq!(failed.status, quiet.status);
+    assert_eq!(failed.stdout, quiet.stdout);
+    assert_eq!(failed.stderr, quiet.stderr);
+    assert!(!String::from_utf8_lossy(&quiet.stderr).contains("publication-unavailable"));
 }
 
 // #631 staged_compiler.rs:5703, original archive bytes for the restore cases.
@@ -3375,6 +3408,7 @@ fn restore_compiler_files() {
         "unknown-final-root",
         "unknown-root-missing-dep",
         "key-miss",
+        "missing-published-member",
         "bad-shard",
         "bad-owner",
         "conflict",
@@ -3483,6 +3517,10 @@ fn restore_compiler_files() {
                 plan["targets"]["D5.Root"]["deps"] = json!(["Unknown"]);
             }
             "key-miss" => index["targets"]["Leaf"]["key"] = json!("c".repeat(64)),
+            "missing-published-member" => {
+                index["targets"].as_object_mut().unwrap().remove("Leaf").unwrap();
+                index["shards"].as_object_mut().unwrap().remove("two").unwrap();
+            }
             "bad-owner" => index["shards"]["one"]["members"] = json!(["D5.Root", "Leaf"]),
             "bad-shard" => {
                 d.file("two", b"broken");
@@ -3569,6 +3607,8 @@ fn restore_compiler_files() {
             .env("GITHUB_EVENT_NAME", "pull_request")
             .env("STRATALINT_CACHE_WRITES", "false")
             .env("LEAN_MODULE_ACTIONS_CACHE", if cache { "1" } else { "0" })
+            .env("LEAN_CACHE_OBSERVE",
+                if matches!(case, "key-miss" | "missing-published-member") { "1" } else { "0" })
             .env("INDEX_NAME", name)
             .env("GITHUB_OUTPUT", &output)
             .output()
@@ -3611,7 +3651,21 @@ fn restore_compiler_files() {
             assert_eq!(fs::read_to_string(&events).unwrap(), "release plan\n", "{case}");
             assert!(!d.0.join(".lake/build").exists(), "{case}");
         }
-        if valid || matches!(case, "key-miss" | "conflict") {
+        if matches!(case, "key-miss" | "missing-published-member") {
+            let reason = if case == "key-miss" {
+                "compiler-key-mismatch"
+            } else {
+                "published-target-unavailable"
+            };
+            let stderr = std::str::from_utf8(&result.stderr).unwrap();
+            let expected = format!(
+                "LEAN_CACHE_OBSERVATION {{\"kind\": \"compiler\", \"module\": \"Leaf\", \"reason\": \"{reason}\"}}\n",
+            );
+            assert!(stderr.starts_with(&expected), "{case}: {stderr}");
+            assert_eq!(stderr.matches(&expected).count(), 1);
+            assert_eq!(fs::read_to_string(&events).unwrap(), "release plan\nrelease one\n");
+        }
+        if valid || matches!(case, "key-miss" | "missing-published-member" | "conflict") {
             let n = if valid { 2 } else { 1 };
             assert_eq!(
                 serde_json::from_slice::<Value>(&result.stdout).unwrap(),

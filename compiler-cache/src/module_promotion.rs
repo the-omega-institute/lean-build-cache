@@ -1637,20 +1637,19 @@ where
         return Err(error("compiler catalog length mismatch"));
     }
     let bytes = read()?;
-    if bytes.len() as u64 != size || {
-        let actual = digest(&bytes);
-        let mismatch = actual.as_str() != id;
-        #[cfg(verus_keep_ghost)]
-        proof! {
-            if !mismatch {
-                assert(exists|value: String| #[trigger] digest.ensures((&bytes,), value) && value@ == id@) by {
-                    assert(digest.ensures((&bytes,), actual) && actual@ == id@);
-                }
-            }
-        }
-        mismatch
-    } {
+    if bytes.len() as u64 != size {
         return Err(error("compiler catalog digest mismatch"));
+    }
+    let actual = digest(&bytes);
+    if actual.as_str() != id {
+        return Err(error("compiler catalog digest mismatch"));
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(get.ensures((), Ok(true)) && length.ensures((), Ok(size)));
+        assert(read.ensures((), Ok(bytes)) && bytes@.len() == size);
+        assert(digest.ensures((&bytes,), actual) && actual@ == id@);
+        assert(exists|value: String| #[trigger] digest.ensures((&bytes,), value) && value@ == id@);
     }
     Ok(Some(bytes))
 }
@@ -16620,13 +16619,23 @@ fn read_restore_head<V: ManifestValue, I: RestoreRevision<V>>(io: &mut I) -> Res
     Ok(head)
 }
 
+enum CheckoutMiss {
+    Unpublished,
+    KeyMismatch,
+}
+
+struct CheckoutChoice<'a> {
+    pick: Option<(&'a str, bool)>,
+    miss: Option<CheckoutMiss>,
+}
+
 #[cfg(verus_keep_ghost)]
 verus! {
 spec fn checkout_choice<'a,V:PackedValue>(
     index:&'a V,checkout:&V,name:PathText,row:&V,seed:bool,compatible:bool,
-)->RestoreResult<V,Option<(&'a str,bool)>>{
+)->RestoreResult<V,CheckoutChoice<'a>>{
     match index.at("targets"@).item(name){
-        None=>Ok(None),
+        None=>Ok(CheckoutChoice{pick:None,miss:Some(CheckoutMiss::Unpublished)}),
         Some(previous)=>{
             let input=match previous.item("compiler_input"@){Some(v)=>v,None=>previous.at("key"@)};
             match input.text(){
@@ -16634,12 +16643,13 @@ spec fn checkout_choice<'a,V:PackedValue>(
                     None=>Err(V::diagnostic("invalid key"@)),
                     Some(current)=>{
                         let exact=current.spec_bytes()==key.spec_bytes();
+                        let miss=if exact{None}else{Some(CheckoutMiss::KeyMismatch)};
                         if exact || (seed && compatible && plain_seed(checkout.at("modules"@).at(name))){
                             match previous.at("shard"@).as_name(){
                                 None=>Err(V::diagnostic("invalid shard"@)),
-                                Some(group)=>Ok(Some((group,exact))),
+                                Some(group)=>Ok(CheckoutChoice{pick:Some((group,exact)),miss}),
                             }
-                        }else{Ok(None)}
+                        }else{Ok(CheckoutChoice{pick:None,miss})}
                     },
                 },
                 _=>Err(V::diagnostic("invalid published compiler key"@)),
@@ -16656,8 +16666,10 @@ spec fn checkout_choice<'a,V:PackedValue>(
 ))]
 fn choose_checkout_target<'a, V: PackedValue>(
     index: &'a V, checkout: &V, name: &str, row: &V, seed: bool, compatible: bool,
-) -> RestoreResult<V, Option<(&'a str, bool)>> {
-    let Some(previous) = index.get_field("targets").pack_module(name) else { return Ok(None) };
+) -> RestoreResult<V, CheckoutChoice<'a>> {
+    let Some(previous) = index.get_field("targets").pack_module(name) else {
+        return Ok(CheckoutChoice { pick: None, miss: Some(CheckoutMiss::Unpublished) });
+    };
     let input = previous.pack_module("compiler_input").unwrap_or(previous.get_field("key"));
     let Some(key) = input.as_text() else {
         return Err(V::problem("invalid published compiler key"));
@@ -16672,10 +16684,13 @@ fn choose_checkout_target<'a, V: PackedValue>(
     ) {
         PublishedChoice::Exact => true,
         PublishedChoice::Seed => false,
-        PublishedChoice::Skip => return Ok(None),
+        PublishedChoice::Skip => {
+            return Ok(CheckoutChoice { pick: None, miss: Some(CheckoutMiss::KeyMismatch) });
+        }
     };
     let Some(group) = previous.text_field("shard") else { return Err(V::problem("invalid shard")) };
-    Ok(Some((group, exact)))
+    let miss = if exact { None } else { Some(CheckoutMiss::KeyMismatch) };
+    Ok(CheckoutChoice { pick: Some((group, exact)), miss })
 }
 
 struct CheckoutPicks<'a> {
@@ -16683,6 +16698,8 @@ struct CheckoutPicks<'a> {
     assignments: PublishedAssignments<'a>,
     exact: Vec<&'a String>,
     seeds: Vec<&'a String>,
+    unpublished: Vec<&'a String>,
+    mismatched: Vec<&'a String>,
 }
 
 #[cfg(verus_keep_ghost)]
@@ -16699,42 +16716,60 @@ struct CheckoutRows<'a>{
     assignments:AssignedModules<'a>,
     exact:Seq<&'a String>,
     seeds:Seq<&'a String>,
+    unpublished:Seq<&'a String>,
+    mismatched:Seq<&'a String>,
 }
 
 spec fn checkout_rows<'a>(p:CheckoutPicks<'a>)->CheckoutRows<'a>{
-    CheckoutRows{selected:p.selected.deep_view(),assignments:p.assignments@,exact:p.exact@,seeds:p.seeds@}
+    CheckoutRows{
+        selected:p.selected.deep_view(),assignments:p.assignments@,exact:p.exact@,seeds:p.seeds@,
+        unpublished:p.unpublished@,mismatched:p.mismatched@,
+    }
 }
 
 spec fn picked_targets<'a,V:CheckoutRow<'a>>(
-    index:&'a V,checkout:&V,seed:bool,compatible:bool,p:CheckoutRows<'a>,left:ManifestRows<'a,V>,
+    index:&'a V,checkout:&V,seed:bool,compatible:bool,observe:bool,
+    p:CheckoutRows<'a>,left:ManifestRows<'a,V>,
 )->RestoreResult<V,CheckoutRows<'a>> decreases left.len(){
     if left.len()==0{Ok(p)}
     else{
         let name=left[0].0;
         match checkout_choice(index,checkout,name@,left[0].1,seed,compatible){
             Err(e)=>Err(e),
-            Ok(None)=>picked_targets(index,checkout,seed,compatible,p,left.drop_first()),
-            Ok(Some((group,exact)))=>{
-                let key=V::borrowed_key(name);
-                let next=CheckoutRows{
-                    selected:add_member(p.selected,group@,name@),
-                    assignments:p.assignments.insert(key,group),
-                    exact:if exact{p.exact.push(name)}else{p.exact},
-                    seeds:if exact{p.seeds}else{p.seeds.push(name)},
+            Ok(choice)=>{
+                let p=CheckoutRows{
+                    selected:p.selected,assignments:p.assignments,exact:p.exact,seeds:p.seeds,
+                    unpublished:if observe && choice.miss == Some(CheckoutMiss::Unpublished) {
+                        p.unpublished.push(name)
+                    } else {p.unpublished},
+                    mismatched:if observe && choice.miss == Some(CheckoutMiss::KeyMismatch) {
+                        p.mismatched.push(name)
+                    } else {p.mismatched},
                 };
-                picked_targets(index,checkout,seed,compatible,next,left.drop_first())
+                let next=match choice.pick{
+                    None=>p,
+                    Some((group,exact))=>CheckoutRows{
+                        selected:add_member(p.selected,group@,name@),
+                        assignments:p.assignments.insert(V::borrowed_key(name),group),
+                        exact:if exact{p.exact.push(name)}else{p.exact},
+                        seeds:if exact{p.seeds}else{p.seeds.push(name)},
+                        unpublished:p.unpublished,mismatched:p.mismatched,
+                    },
+                };
+                picked_targets(index,checkout,seed,compatible,observe,next,left.drop_first())
             }
         }
     }
 }
 
 spec fn checkout_targets<'a,V:CheckoutRow<'a>>(
-    index:&'a V,checkout:&'a V,seed:bool,compatible:bool,
+    index:&'a V,checkout:&'a V,seed:bool,compatible:bool,observe:bool,
 )->RestoreResult<V,CheckoutRows<'a>>{
     match checkout.at("targets"@).selected_rows(){
         None=>Err(V::diagnostic("missing checkout targets"@)),
-        Some(rows)=>picked_targets(index,checkout,seed,compatible,CheckoutRows{
+        Some(rows)=>picked_targets(index,checkout,seed,compatible,observe,CheckoutRows{
             selected:Map::empty(),assignments:Map::empty(),exact:Seq::empty(),seeds:Seq::empty(),
+            unpublished:Seq::empty(),mismatched:Seq::empty(),
         },rows),
     }
 }
@@ -16746,14 +16781,15 @@ trait CheckoutRow<'a>: SelectedRow<'a> + CompanionRow<'a> + PackedValue {
 }
 
 #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
-    checkout_targets(index,checkout,seed,compatible)==match out{Ok(p)=>Ok(checkout_rows(p)),Err(e)=>Err(e)},
+    checkout_targets(index,checkout,seed,compatible,observe)==match out{Ok(p)=>Ok(checkout_rows(p)),Err(e)=>Err(e)},
 ))]
 fn pick_checkout_targets<'a, V: CheckoutRow<'a>>(
-    index: &'a V, checkout: &'a V, seed: bool, compatible: bool,
+    index: &'a V, checkout: &'a V, seed: bool, compatible: bool, observe: bool,
 ) -> RestoreResult<V, CheckoutPicks<'a>> {
     let mut picks = CheckoutPicks {
         selected: ReportGroups::new(), assignments: PublishedAssignments::new(),
         exact: Vec::new(), seeds: Vec::new(),
+        unpublished: Vec::new(), mismatched: Vec::new(),
     };
     let Some(mut rows) = checkout.get_field("targets").selected_entries() else {
         return Err(V::problem("missing checkout targets"));
@@ -16765,8 +16801,8 @@ fn pick_checkout_targets<'a, V: CheckoutRow<'a>>(
         assert(picks.selected.deep_view()==Map::empty());
     }
     #[cfg_attr(verus_keep_ghost,verus_spec(
-        invariant checkout_targets(index,checkout,seed,compatible)==picked_targets(
-            index,checkout,seed,compatible,checkout_rows(picks),V::unread(&rows)),
+        invariant checkout_targets(index,checkout,seed,compatible,observe)==picked_targets(
+            index,checkout,seed,compatible,observe,checkout_rows(picks),V::unread(&rows)),
         decreases V::unread(&rows).len(),
     ))]
     loop {
@@ -16774,8 +16810,15 @@ fn pick_checkout_targets<'a, V: CheckoutRow<'a>>(
         proof! {reveal_with_fuel(picked_targets,2);}
         let Some((name, row)) = V::next_selected(&mut rows) else { return Ok(picks) };
         let key = name.as_str();
-        let Some((group, exact)) = choose_checkout_target(index, checkout, key, row, seed, compatible)?
-        else { continue };
+        let choice = choose_checkout_target(index, checkout, key, row, seed, compatible)?;
+        if observe {
+            match choice.miss {
+                Some(CheckoutMiss::Unpublished) => picks.unpublished.push(name),
+                Some(CheckoutMiss::KeyMismatch) => picks.mismatched.push(name),
+                None => (),
+            }
+        }
+        let Some((group, exact)) = choice.pick else { continue };
         if exact {
             picks.exact.push(name);
         } else {
@@ -16790,6 +16833,11 @@ fn pick_checkout_targets<'a, V: CheckoutRow<'a>>(
 verus! {
 trait CheckoutInstall<V:ManifestValue>:ReceiptSource<V>{
     type Runtime;
+    spec fn observes_selection(&self)->bool;
+    spec fn selected_notice(self,name:PathText,reason:PathText)->Self;
+    fn selection_observed(&self)->(r:bool) ensures r == self.observes_selection();
+    fn note_selection(&mut self,name:&str,reason:&str)
+        ensures *final(self) == old(self).selected_notice(name@,reason@);
     spec fn package_status(&self)->RestoreResult<V,()>;
     fn verify_packages(&self)->(r:RestoreResult<V,()>) ensures r==self.package_status();
     spec fn preview<'a>(version:&V,groups:Grouped,exact:Seq<&'a String>,seeds:Seq<&'a String>)->V;
@@ -16829,24 +16877,38 @@ spec fn checkout_report<V:ManifestValue,I:CheckoutInstall<V>>(
     }
 }
 
+spec fn selection_notices<V:ManifestValue,I:CheckoutInstall<V>>(
+    io:I,names:Seq<&String>,reason:PathText,
+)->I decreases names.len(){
+    if names.len()==0 {io}
+    else {selection_notices::<V,I>(io.selected_notice(names[0]@,reason),names.drop_first(),reason)}
+}
+
 spec fn checkout_result<'a,V:CheckoutRow<'a>,I:CheckoutInstall<V>>(
     io:I,index:&'a V,checkout:&'a V,source:Option<String>,seed:bool,compatible:bool,judge:Option<&I::Runtime>,
 )->(I,RestoreResult<V,V>){
-    match checkout_targets(index,checkout,seed,compatible){
+    let observe=source.is_some() && io.observes_selection();
+    match checkout_targets(index,checkout,seed,compatible,observe){
         Err(e)=>(io,Err(e)),
         Ok(p)=>match checked_selection(index,p.assignments){
             Err(e)=>(io,Err(e)),
             Ok(())=>match if p.exact.len()==0 {Ok::<(),V::Fault>(())} else {io.package_status()} {
                 Err(e)=>(io,Err(e)),
                 Ok(())=>match source{
-                None=>(io,Ok(I::preview(index.at("version"@),p.selected,p.exact,p.seeds))),
-                Some(head)=>match io.installed(head@,index,checkout,p.selected,p.seeds){
-                    (a,Err(e))=>(a,Err(e)),
-                    (a,Ok(result))=>match judge{
-                        None=>(a,Ok(result)),
-                        Some(runtime)=>checkout_report(a,head@,index,checkout,runtime,result),
+                    None=>(io,Ok(I::preview(index.at("version"@),p.selected,p.exact,p.seeds))),
+                    Some(head)=>{
+                        let a=if observe {
+                            let a=selection_notices::<V,I>(io,p.unpublished,"published-target-unavailable"@);
+                            selection_notices::<V,I>(a,p.mismatched,"compiler-key-mismatch"@)
+                        }else{io};
+                        match a.installed(head@,index,checkout,p.selected,p.seeds){
+                            (b,Err(e))=>(b,Err(e)),
+                            (b,Ok(result))=>match judge{
+                                None=>(b,Ok(result)),
+                                Some(runtime)=>checkout_report(b,head@,index,checkout,runtime,result),
+                            },
+                        }
                     },
-                },
                 },
             }
         }
@@ -16857,6 +16919,8 @@ spec fn checkout_result<'a,V:CheckoutRow<'a>,I:CheckoutInstall<V>>(
 #[cfg(not(verus_keep_ghost))]
 trait CheckoutInstall<V: ManifestValue>: ReceiptSource<V> {
     type Runtime;
+    fn selection_observed(&self) -> bool;
+    fn note_selection(&mut self, name: &str, reason: &str);
     fn verify_packages(&self) -> RestoreResult<V, ()>;
     fn preview_json(version: &V, groups: &ReportGroups, exact: &[&String], seeds: &[&String]) -> V;
     fn install_compiler(&mut self, head: String, index: &V, checkout: &V, groups: &ReportGroups,
@@ -16887,6 +16951,25 @@ fn attach_checkout_reports<V: ManifestValue, I: CheckoutInstall<V>>(
     Ok(result)
 }
 
+#[cfg_attr(verus_keep_ghost,verus_spec(ensures
+    *final(io) == selection_notices::<V,I>(*old(io),names@,reason@),
+))]
+fn report_selection<V: ManifestValue, I: CheckoutInstall<V>>(
+    io: &mut I, names: &[&String], reason: &str,
+) {
+    let mut left = names;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant selection_notices::<V,I>(*io,left@,reason@) == selection_notices::<V,I>(*old(io),names@,reason@),
+        decreases left.len(),
+    ))]
+    while !left.is_empty() {
+        #[cfg(verus_keep_ghost)]
+        proof! { reveal_with_fuel(selection_notices, 2); }
+        io.note_selection(left[0].as_str(), reason);
+        left = &left[1..];
+    }
+}
+
 #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
     (*final(io),out)==checkout_result(*old(io),index,checkout,source,seed,compatible,judge),
 ))]
@@ -16894,7 +16977,8 @@ fn recover_checkout<'a, V: CheckoutRow<'a>, I: CheckoutInstall<V>>(
     io: &mut I, index: &'a V, checkout: &'a V, source: Option<String>,
     seed: bool, compatible: bool, judge: Option<&I::Runtime>,
 ) -> RestoreResult<V, V> {
-    let picks = pick_checkout_targets(index, checkout, seed, compatible)?;
+    let observe = source.is_some() && io.selection_observed();
+    let picks = pick_checkout_targets(index, checkout, seed, compatible, observe)?;
     verify_selected(index, &picks.assignments)?;
     // Neither a preview nor an installer may report an exact hit from a
     // partial checkout. Pure seed selections do not assert source equality.
@@ -16904,6 +16988,10 @@ fn recover_checkout<'a, V: CheckoutRow<'a>, I: CheckoutInstall<V>>(
     let Some(head) = source else {
         return Ok(I::preview_json(index.get_field("version"), &picks.selected, &picks.exact, &picks.seeds));
     };
+    if observe {
+        report_selection::<V, I>(io, &picks.unpublished, "published-target-unavailable");
+        report_selection::<V, I>(io, &picks.mismatched, "compiler-key-mismatch");
+    }
     let result = io.install_compiler(head.clone(), index, checkout, &picks.selected, &picks.seeds)?;
     if let Some(runtime) = judge {
         return attach_checkout_reports(io, head.as_str(), index, checkout, runtime, result);
@@ -25388,6 +25476,16 @@ pub mod runtime {
     impl CheckoutInstall<Value> for UnitReceipts {
         type Runtime = OsString;
 
+        // verus-boundary 96d47b832f2ba77e22e222a07c9e90300312d4690ffea5c81ec4fa28f165945a Forward the process observation setting to the final checkout selector.
+        fn selection_observed(&self) -> bool {
+            compiler_observing()
+        }
+
+        // verus-boundary 2aac092c9f1dea5d4af38d64e7d67930b85322ba2299769b24115d1e376e4330 Forward the selected name and reason to the compiler stderr encoder.
+        fn note_selection(&mut self, name: &str, reason: &str) {
+            write_compiler_member(name, reason);
+        }
+
         // verus-boundary 2015ca80265ed4a5b1fb325f72669390bf55b6d379d79005eec40c158b80e565 Observe the live root lock and its Git checkouts before exposing an exact result.
         fn verify_packages(&self) -> Result<()> {
             crate::compiler_keys::runtime::verify_git_checkout()
@@ -25424,9 +25522,9 @@ pub mod runtime {
         }
     }
 
-    // verus-boundary e50bc637140f2595787f962cb09091087e5f0be947159f1742bbec78e91a5b3c Borrow the number of exact selections from the same pre-install selector, without fetching any archive or admitting a seed.
+    // verus-boundary aaf9184f03870b461516ad59945e8b06546774899b42f33be0950b7c5e3326d6 Borrow the number of exact selections from the same pre-install selector, without fetching any archive or admitting a seed.
     pub(crate) fn exact_count(index: &Value, checkout: &Value) -> Result<usize> {
-        Ok(pick_checkout_targets(index, checkout, false, false)?.exact.len())
+        Ok(pick_checkout_targets(index, checkout, false, false, false)?.exact.len())
     }
 
     // Both readers use the original published key, physical shard and
@@ -25459,6 +25557,12 @@ pub mod runtime {
     #[cfg(test)]
     impl CheckoutInstall<Value> for ArchiveProbe {
         type Runtime = OsString;
+        fn selection_observed(&self) -> bool {
+            self.observe
+        }
+        fn note_selection(&mut self, name: &str, reason: &str) {
+            self.notices.push(json!([name, reason]));
+        }
         fn verify_packages(&self) -> Result<()> {
             if self.fail == Some("packages") { Err("packages".into()) } else { Ok(()) }
         }
@@ -25555,6 +25659,46 @@ pub mod runtime {
             run(&index, &checkout).unwrap_err().to_string(),
             "invalid shard"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_checkout_observes_final_selection_before_install() -> Result<()> {
+        let (index, checkout) = checkout_fixture();
+        let install = |io: &mut ArchiveProbe| {
+            recover_checkout(io, &index, &checkout, Some("source".into()), true, true, None)
+        };
+        let mut quiet = ArchiveProbe::default();
+        let original = install(&mut quiet)?;
+        assert!(quiet.notices.is_empty());
+        let mut observed = ArchiveProbe { observe: true, ..Default::default() };
+        assert_eq!(install(&mut observed)?, original);
+        assert_eq!(observed.calls, quiet.calls);
+        assert_eq!(json!(observed.notices), json!([
+            ["X", "published-target-unavailable"],
+            ["C", "compiler-key-mismatch"],
+        ]));
+
+        let count = exact_count(&index, &checkout)?;
+        assert_eq!(count, 1);
+        let picks = pick_checkout_targets(&index, &checkout, false, false, false)?;
+        assert!(picks.unpublished.is_empty() && picks.mismatched.is_empty());
+
+        let mut preview = ArchiveProbe { observe: true, ..Default::default() };
+        let output = recover_checkout(&mut preview, &index, &checkout, None, true, true, None)?;
+        assert_eq!(output["seeds"], json!(["C"]));
+        assert!(preview.notices.is_empty() && preview.calls.is_empty());
+
+        for error in ["packages", "install"] {
+            let mut failed = ArchiveProbe { observe: true, fail: Some(error), ..Default::default() };
+            assert_eq!(install(&mut failed).unwrap_err().to_string(), error);
+            if error == "packages" {
+                assert!(failed.notices.is_empty() && failed.calls.is_empty());
+            } else {
+                assert_eq!(failed.notices, observed.notices);
+                assert_eq!(failed.calls, ["install"]);
+            }
+        }
         Ok(())
     }
 
@@ -27075,6 +27219,21 @@ pub mod runtime {
         Ok(())
     }
 
+    // verus-boundary 973ee8c296fa739ea0a2e2b049d4a3c7c4a6792543e5c8314e8247bae15127ac Read the three process settings for observing_restore, preserving missing and non-UTF8 values.
+    pub(crate) fn compiler_observing() -> bool {
+        let settings = ["LEAN_CACHE_OBSERVE", "GITHUB_ACTIONS", "GITHUB_JOB"].map(env::var_os);
+        let [flag, actions, job] = settings.each_ref().map(|s| {
+            s.as_deref().map(|v| v.to_str().unwrap_or(""))
+        });
+        observing_restore(flag, actions, job)
+    }
+
+    // verus-boundary dde9f7621b61cb0b7dfba1daffc6dd6e485ae8b7a8fc27ce908070bdb2bcb94b Encode one compiler member event and write it to stderr without affecting the receipt.
+    pub(crate) fn write_compiler_member(name: &str, reason: &str) {
+        let event = json!({"kind":"compiler", "module":name, "reason":reason});
+        let _ = write_compiler_notice(&mut std::io::stderr().lock(), "LEAN_CACHE_OBSERVATION", event);
+    }
+
     #[test]
     fn worker_archive_observation_wire_preserves_sorted_fields_and_escaping() -> Result<()> {
         let mut bytes = Vec::new();
@@ -27097,13 +27256,9 @@ pub mod runtime {
         type Archive = (&'static str, PathBuf);
         type Stamp = Instant;
 
-        // verus-boundary f9d476dcd48da211566471ae4df05269d754e26bd7b0483c3704df8d3dbb192b Read the three process settings, preserving absence and treating non-UTF8 as explicitly unmatched.
+        // verus-boundary a6f6f880dd44d9cb59ad8f5b159cd5972b66bb5b554a3fa9c2cdcf7d71acb15c Forward the process observation setting to the archive reader.
         fn observing(&self) -> bool {
-            let settings = ["LEAN_CACHE_OBSERVE", "GITHUB_ACTIONS", "GITHUB_JOB"].map(env::var_os);
-            let [flag, actions, job] = settings.each_ref().map(|s| {
-                s.as_deref().map(|v| v.to_str().unwrap_or(""))
-            });
-            observing_restore(flag, actions, job)
+            compiler_observing()
         }
         // verus-boundary a382008046c5950ca79b4d8b846cf163f19dbc339f88ea41886f60ace88daa96 Read the monotonic clock at the selected phase boundary.
         fn stamp(&self) -> Instant {
@@ -27117,10 +27272,9 @@ pub mod runtime {
         fn archive_info(file: &Self::Archive) -> (&'static str, Option<u64>) {
             (file.0, fs::metadata(&file.1).ok().map(|v| v.len()))
         }
-        // verus-boundary 2642c7473d86ba3ac1cd4b14bc0bac92c7bf5393a919c5138ca7b596b958fd9d Encode a compiler member observation on stderr without changing the machine-readable receipt.
+        // verus-boundary 7b3d4a2c20178c3b4a1b6dcb208d23434e09bd45c6c5a1d1449ac340ef6dd143 Encode a compiler member observation on stderr without changing the machine-readable receipt.
         fn note_member(&mut self, name: &str, reason: &str) {
-            let event = json!({"kind":"compiler", "module":name, "reason":reason});
-            let _ = write_compiler_notice(&mut std::io::stderr().lock(), "LEAN_CACHE_OBSERVATION", event);
+            write_compiler_member(name, reason);
         }
         // verus-boundary b9b689b5ca2908e3cdea63bee1be733e086c05c56c424a0f3831c372cfe1c826 Encode one compiler transfer on stderr, retaining null values for unavailable observations.
         fn note_transfer(&mut self, shard: &str, count: usize, record: CompilerTransfer) {
