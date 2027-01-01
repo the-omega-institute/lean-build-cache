@@ -22797,9 +22797,18 @@ pub mod runtime {
         cmd
     }
 
-    // verus-boundary 885aa50aa1f156031ab56aade8b876590d0a0c6d27cfb67c5628321b4bd1e84e Supply gh exit status, the original stderr marker, serde decoding and transport diagnostics to optional_response.
+    // verus-boundary bc4cc01ba320d872af5fd85a3f8e6b19bfaffaffffa303d3b9f10bdb5b59367c Supply gh exit status, the original stderr marker, serde decoding and transport diagnostics to optional_response.
     pub(crate) fn optional(path: &str) -> Result<Option<Value>> {
-        let out = api(path).output()?;
+        decode_optional(api(path).output()?)
+    }
+
+    // verus-boundary 19afb64db971e750b6dde63fe975398c30ab2396d6c0ad1f1d1fcf13e5eae7ae Keep all generation bucket lookups within the running assignment's existing operation budget.
+    pub(crate) fn optional_until(path: &str, deadline: std::time::Instant) -> Result<Option<Value>> {
+        decode_optional(crate::operation_budget::output_until(&mut api(path), deadline)?)
+    }
+
+    // verus-boundary 2a6d7909e8abe1f78e55c2559358eab283022f8ddaca80daabd10d4c835cafe5 Supply the same gh status, 404 marker and native JSON decoder for both forms of the optional read.
+    fn decode_optional(out: std::process::Output) -> Result<Option<Value>> {
         optional_response(
             out.status.success(),
             || String::from_utf8_lossy(&out.stderr).contains("(HTTP 404)"),
@@ -32211,12 +32220,24 @@ pub mod runtime {
             .map(|(source, file)| (source, scratch.0.join(file))))
     }
 
-    // verus-boundary 7810cd615698fdaabdeabe63e7391002042436ad165f1c08b229316d9e0b6aeb Wire the process environment, cache_get, SDK or original child exit status and Catalogs to the archive reader.
+    // verus-boundary 3cbb7ae086cfed466b9a13ac3a6d755e5a9647e77f1577c069f9b3ec754ed22b Read the optional module cache setting from the ordinary worker process.
+    fn worker_cache_env() -> bool {
+        module_cache_enabled(env::var("LEAN_MODULE_ACTIONS_CACHE").ok().as_deref())
+    }
+
+    // verus-boundary fbb652ddfc6926420f2896fe039eb1ce4a92ef79e2ee6f601f130e984a4596c8 Pass the ordinary process environment to the archive transport.
     fn worker_archive(row: &Value, scratch: &Scratch) -> Result<Option<(&'static str, PathBuf)>> {
+        worker_archive_using(row, scratch, worker_cache_env)
+    }
+
+    // verus-boundary e7b315ceeec6e552e9363a21e8775b1cd93ee6440534150e56b6cfffe7991e9a Wire the worker setting, cache_get, SDK or original child exit status and Catalogs to the archive reader.
+    fn worker_archive_using(
+        row: &Value, scratch: &Scratch, enabled: fn() -> bool,
+    ) -> Result<Option<(&'static str, PathBuf)>> {
         worker_archive_with(
             row,
             scratch,
-            || module_cache_enabled(env::var("LEAN_MODULE_ACTIONS_CACHE").ok().as_deref()),
+            enabled,
             |id, digest, size, file| cache_get("unit", id, digest, size, scratch, file),
             |key, digest, file| {
                 cache_call(
@@ -36837,7 +36858,7 @@ pub mod runtime {
         build: PathBuf,
         destination: OsString,
     }
-    struct CheckoutFiles<'a>(&'a ArchivePlan);
+    struct CheckoutFiles<'a>(&'a ArchivePlan, fn() -> bool);
     impl RestoreIo<Value> for CheckoutFiles<'_> {
         type Location = RestoreDirectory;
         type Scratch = Scratch;
@@ -36865,9 +36886,9 @@ pub mod runtime {
         fn check_space(&mut self, temp: &Scratch, size: u64) -> Result<()> {
             check_space(&temp.0, size)
         }
-        // verus-boundary 6fed39171e47aa71fe59aa46eb64709fa96924f4fc0aa90be475e518e521d6d3 Forward worker_archive and project the private archive path.
+        // verus-boundary 77163d7d61dffe60492b97e9239b48dc47a1f84206a171b416028a3cb698f450 Forward worker_archive and project the private archive path.
         fn download(&mut self, row: &Value, temp: &Scratch) -> Result<Option<PathBuf>> {
-            Ok(worker_archive(row, temp)?.map(|(_, archive)| archive))
+            Ok(worker_archive_using(row, temp, self.1)?.map(|(_, archive)| archive))
         }
         // verus-boundary 736a275d3efa6e9988714372b55ac047a6c2f1263b789a6ad10ffdfd7fd1523b Bind read_archive to the plan and destination with the supplied flags and empty Lake seed set.
         fn install(
@@ -36927,13 +36948,22 @@ pub mod runtime {
         apply_members::<_, _, Batches<'_>>(io, &plan.source, &input, req.installed, req.members)
     }
 
-    // verus-boundary 5ba267ae33a5840da512bb77f183a2799cf52660f1d35e6c3bd0d81eb203429b Bind the original plan and local filesystem operations to restore_with.
+    // verus-boundary 716895f14632d1fc50d8cd80c9ee07cd1335b81e9bde221e1e243926d8587fd8 Bind the original plan and local filesystem operations to restore_with.
     pub(crate) fn apply_restore(
         plan: &ArchivePlan,
         modules: &Value,
         req: MemberRequest,
     ) -> Result<Option<Value>> {
-        restore_with(&mut CheckoutFiles(plan), plan, modules, req)
+        restore_with(&mut CheckoutFiles(plan, worker_cache_env), plan, modules, req)
+    }
+
+    // verus-boundary 97cc644867651407eb9972af5132744f8c3bfb4c6fdbdade99cc41753202579f Preserve the dispatcher's LEAN_MODULE_ACTIONS_CACHE=1 child setting during in-process handoff.
+    pub(crate) fn apply_restore_with_actions_cache(
+        plan: &ArchivePlan,
+        modules: &Value,
+        req: MemberRequest,
+    ) -> Result<Option<Value>> {
+        restore_with(&mut CheckoutFiles(plan, || true), plan, modules, req)
     }
 
     #[cfg(test)]

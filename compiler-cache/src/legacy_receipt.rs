@@ -807,6 +807,15 @@ fn inventory<'a, V: Catalog<'a>>(index: &'a V) -> Option<Inventory<'a>> {
     collect::<V>(rows, volumes)
 }
 
+// Validate the selected subset in its own right. Authentication of the
+// original receipt belongs to discovery, not to this derived inventory.
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures
+    ok == (listed(index) matches Some(Ok(_))),
+))]
+fn valid_selection<'a, V: Catalog<'a>>(index: &'a V) -> bool {
+    matches!(inventory(index), Some(Inventory::Keys(_)))
+}
+
 const LIMIT: u64 = 128 * 1024 * 1024;
 const CHECKPOINT: &str = "generation checkpoint: ";
 #[cfg(verus_keep_ghost)]
@@ -1190,6 +1199,11 @@ pub(crate) mod runtime {
             crate::publication_policy::BRANCH,
         )
     }
+    // verus-boundary 14dde613f8c1c4a22eae4507810213ced5328d6537f040f3d96d34d70bff2e5e Supply the native JSON table to the verified legacy inventory traversal.
+    pub(crate) fn valid_selection(index: &Value) -> bool {
+        super::valid_selection(index)
+    }
+
     struct Native;
     impl Input<&OsStr> for Native {
         type Item = Value;

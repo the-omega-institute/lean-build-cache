@@ -86,6 +86,73 @@ use vstd::string::StringSliceAdditionalSpecFns;
 const BAD_LENGTH: &str = "Release asset Content-Length mismatch";
 const OVERSIZE: &str = "Release asset exceeded requested length";
 
+// Express the byte limit as an exclusive end so the terminal cursor is
+// representable even when the supplied asset length is u64::MAX.
+#[cfg_attr(verus_keep_ghost,verus_spec(end=>ensures
+    end is Some <==> 0 < length && offset as int + length as int <= size,
+    end matches Some(n) ==> n as int == offset as int + length as int,
+))]
+fn legacy_end(size: u64, offset: u64, length: u64) -> Option<u64> {
+    if length == 0 || offset > size || length > size - offset {
+        None
+    } else {
+        Some(offset + length)
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>requires cursor<end<=size,ensures
+    (out is Ok) == (reply.code()==206
+        && (reply.field("content-range"@) matches Some(value)
+            && value@==R::formatted(cursor,(end-1) as u64,size))
+        && length_ok(reply,(end-cursor) as u64)),
+    (out is Err && out->Err_0 == BAD_LENGTH)
+        == (reply.code()==206
+            && (reply.field("content-range"@) matches Some(value)
+                && value@==R::formatted(cursor,(end-1) as u64,size))
+            && !length_ok(reply,(end-cursor) as u64)),
+    (out matches Err(reason) && reason@=="Release asset range mismatch"@)
+        == !(reply.code()==206 && (reply.field("content-range"@) matches Some(value)
+            && value@==R::formatted(cursor,(end-1) as u64,size))),
+))]
+fn legacy_headers<R: Fragment>(
+    reply: &R,
+    cursor: u64,
+    end: u64,
+    size: u64,
+) -> Result<(), &'static str> {
+    let expected = R::range(cursor, end - 1, size);
+    let matches = match reply.header("content-range") {
+        Some(value) => value == expected.as_str(),
+        None => false,
+    };
+    if !valid_range(true, reply.status(), matches) {
+        return Err("Release asset range mismatch");
+    }
+    if let Some(value) = reply.header("content-length") {
+        if !decimal_header(value.as_bytes()) || R::parse_length(value) != Some(end - cursor) {
+            return Err(BAD_LENGTH);
+        }
+    }
+    Ok(())
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(next=>requires cursor<end,ensures
+    next is Some <==> 0 < n <= end-cursor,
+    next matches Some(at) ==> at as int == cursor as int + n as int && at<=end,
+))]
+fn legacy_advance(cursor: u64, end: u64, n: u64) -> Option<u64> {
+    if n == 0 || n > end - cursor {
+        None
+    } else {
+        Some(cursor + n)
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(short=>ensures short == (exit==Some(0) || exit==Some(18))))]
+fn legacy_short_exit(exit: Option<i32>) -> bool {
+    matches!(exit, Some(0 | 18))
+}
+
 #[cfg(verus_keep_ghost)]
 verus! {
 trait Fragment:Sized {
@@ -810,7 +877,7 @@ trait Client<R:WireResponse>:Sized{
     spec fn exhausted(seconds:u64)->R::Fault;
     fn remaining(&mut self)->(n:u128) ensures (*final(self),n)==old(self).clock();
     fn get(&mut self,req:&Request)->(out:Result<Option<R>,R::Fault>)
-        requires req.cursor<req.size<=LIMIT,
+        requires req.cursor<req.size,
         ensures (*final(self),out)==old(self).response(sent(req));
     fn delay(&mut self,r:&R,len:usize,attempt:u8)->(out:Result<Option<u64>,R::Fault>)
         requires len<=r.bytes().len(), len<=8192, attempt<=7,
@@ -857,7 +924,7 @@ trait Client<R: WireResponse>: Sized {
     fn rate_error(seconds: u64) -> R::Fault;
 }
 
-#[cfg_attr(verus_keep_ghost,verus_spec(out=>requires req.cursor<req.size<=LIMIT,
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>requires req.cursor<req.size,
     ensures (*final(io),out)==requested::<R,C>(*old(io),sent(req),0),
 ))]
 fn request<R: WireResponse, C: Client<R>>(
@@ -866,7 +933,7 @@ fn request<R: WireResponse, C: Client<R>>(
 ) -> Result<Option<R>, R::Fault> {
     let mut attempt = 0u8;
     #[cfg_attr(verus_keep_ghost,verus_spec(
-        invariant attempt<=7,req.cursor<req.size<=LIMIT,
+        invariant attempt<=7,req.cursor<req.size,
             requested::<R,C>(*old(io),sent(req),0)==requested::<R,C>(*io,sent(req),attempt),
         decreases 7-attempt,
     ))]
@@ -1169,6 +1236,375 @@ fn first_hop(signed: Option<String>) -> Hop {
     }
 }
 
+enum RangeHop {
+    Body(Option<String>),
+    Again(Hop),
+    Refresh(u16),
+    Retry(Option<String>, Option<u16>),
+    BadHeader(&'static str),
+    BadLocation,
+    Reject(u16),
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn range_hop_result<R: Fragment>(
+    from: Address, reply: Option<&R>, cursor:u64, end:u64, size:u64, out:&RangeHop,
+) -> bool {
+    match reply {
+        None => out matches RangeHop::Retry(next, None) && contents(*next)==from.1,
+        Some(r) => {
+            let code = r.code();
+            let signed = from.0 is Signed;
+            let denied = code==401 || code==403 || code==404;
+            if 200<=code<300 {
+                if !(code==206 && (r.field("content-range"@) matches Some(text)
+                    && text@==R::formatted(cursor,(end-1) as u64,size))) {
+                    out matches RangeHop::BadHeader(reason) && reason@=="Release asset range mismatch"@
+                } else if !length_ok(r,(end-cursor) as u64) {
+                    out matches RangeHop::BadHeader(reason) && reason@==BAD_LENGTH@
+                } else {
+                    out matches RangeHop::Body(next) && contents(*next)==from.1
+                }
+            } else if !signed && code==302 {
+                match r.field("location"@) {
+                    Some(url) if permitted_cdn(url.spec_bytes()) =>
+                        out matches RangeHop::Again(next) && address(&next)==(Origin::Signed,Some(url@),from.2),
+                    _ => out is BadLocation,
+                }
+            } else if from.0 is Public && denied {
+                out matches RangeHop::Again(next) && address(&next)==(Origin::Api,from.1,from.2)
+            } else if signed && from.2.len()==0 && (denied || code==618) {
+                out matches RangeHop::Refresh(status) && status==code
+            } else if code==500 || code==502 || code==503 || code==504 {
+                out matches RangeHop::Retry(next,Some(status)) && contents(*next)==from.1 && status==code
+            } else {
+                out matches RangeHop::Reject(status) && status==code
+            }
+        }
+    }
+}
+
+spec fn range_url(asset:&Asset, h:Address)->Option<Seq<char>> {
+    match h.0 {
+        Origin::Public => Some(asset.public@+h.2),
+        Origin::Api => Some(asset.api@+h.2),
+        Origin::Signed => h.1,
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>requires cursor<end<=size,
+    ensures range_hop_result(address(&hop),reply,cursor,end,size,&out),
+))]
+fn range_hop<R: Fragment>(
+    hop: Hop,
+    reply: Option<&R>,
+    cursor: u64,
+    end: u64,
+    size: u64,
+) -> RangeHop {
+    let Some(reply) = reply else {
+        return RangeHop::Retry(hop.signed, None);
+    };
+    let status = reply.status();
+    match route(status, matches!(hop.origin, Origin::Public), matches!(hop.origin, Origin::Signed), !hop.refresh.is_empty()) {
+        Action::Body => match legacy_headers(reply, cursor, end, size) {
+            Ok(()) => RangeHop::Body(hop.signed),
+            Err(reason) => RangeHop::BadHeader(reason),
+        },
+        Action::Api => RangeHop::Again(Hop { origin: Origin::Api, ..hop }),
+        Action::Redirect => {
+            let Some(location) = reply.header("location") else {
+                return RangeHop::BadLocation;
+            };
+            if !signed_address(location) {
+                return RangeHop::BadLocation;
+            }
+            RangeHop::Again(Hop {
+                origin: Origin::Signed,
+                signed: Some(location.to_owned()),
+                refresh: hop.refresh,
+            })
+        }
+        Action::Refresh => RangeHop::Refresh(status),
+        Action::Retry => RangeHop::Retry(hop.signed, Some(status)),
+        Action::Reject => RangeHop::Reject(status),
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures address(&out)==(Origin::Public,None,refresh@)))]
+fn refresh_range_hop(refresh: String) -> Hop {
+    Hop { origin: Origin::Public, signed: None, refresh }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    match range_url(asset,address(hop)){
+        None=>out matches Err(reason) && reason@==NO_SIGNED@,
+        Some(expected)=>out matches Ok((url,bypass)) && url@==expected
+            && bypass==(!(hop.origin is Signed) && hop.refresh@.len()!=0),
+    },
+))]
+fn range_address(asset: &Asset, hop: &Hop) -> Result<(String, bool), &'static str> {
+    let mut url = match hop.origin {
+        Origin::Public => asset.public.clone(),
+        Origin::Api => asset.api.clone(),
+        Origin::Signed => match &hop.signed {
+            Some(location) => location.clone(),
+            None => return Err(NO_SIGNED),
+        },
+    };
+    let bypass = !matches!(hop.origin, Origin::Signed) && !hop.refresh.is_empty();
+    if bypass {
+        url.push_str(hop.refresh.as_str());
+    }
+    Ok((url, bypass))
+}
+
+const RANGE_BLOCK: usize = 1024 * 1024;
+
+struct RangeProgress {
+    cursor: u64,
+    end: u64,
+    attempts: u8,
+    retry_short: bool,
+    available: usize,
+    delivered: usize,
+    failed: bool,
+}
+
+enum RangeRetry {
+    Exhausted,
+    Deadline,
+    Wait(u8),
+}
+
+enum RangeRead {
+    Failed,
+    Eof,
+    Fill,
+    Copy(usize, usize),
+}
+
+enum BlockProbe {
+    Prefix,
+    Tail,
+    Short,
+    Reject,
+}
+
+enum RangeBlock {
+    Prefix,
+    Tail(Option<i32>),
+    TailExtra,
+    Short(Option<i32>),
+}
+
+enum BlockResult {
+    Ready,
+    RetryShort,
+    RetryInterrupted,
+    Reject,
+}
+
+enum RangeSource {
+    Deadline,
+    Open,
+    Read,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn valid_range_progress(p:&RangeProgress)->bool {
+    p.cursor<=p.end && p.attempts<=4
+        && p.delivered<=p.available<=RANGE_BLOCK
+        && (p.retry_short ==> p.cursor<p.end)
+}
+
+spec fn block_limit(p:&RangeProgress)->usize {
+    if p.end-p.cursor<=RANGE_BLOCK {(p.end-p.cursor) as usize} else {RANGE_BLOCK}
+}
+
+spec fn block_probe(p:&RangeProgress, n:usize)->BlockProbe {
+    if n>block_limit(p) {BlockProbe::Reject}
+    else if n==p.end-p.cursor {BlockProbe::Tail}
+    else if n<block_limit(p) {BlockProbe::Short}
+    else {BlockProbe::Prefix}
+}
+
+spec fn block_result(p:&RangeProgress, n:usize, observed:RangeBlock)->BlockResult {
+    match (block_probe(p,n), observed) {
+        (BlockProbe::Prefix, RangeBlock::Prefix) => BlockResult::Ready,
+        (BlockProbe::Tail, RangeBlock::Tail(Some(0))) => BlockResult::Ready,
+        (BlockProbe::Tail, RangeBlock::Tail(_)) => BlockResult::RetryInterrupted,
+        (BlockProbe::Short, RangeBlock::Short(exit)) =>
+            if exit != Some(0) && exit != Some(18) {BlockResult::RetryInterrupted}
+            else if n==0 {BlockResult::RetryShort}
+            else {BlockResult::Ready},
+        _ => BlockResult::Reject,
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_verify)]
+impl RangeProgress {
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>requires cursor<end,
+        ensures valid_range_progress(&out),out==(RangeProgress {cursor,end,attempts:0,
+            retry_short:false,available:0,delivered:0,failed:false}),
+    ))]
+    fn new(cursor: u64, end: u64) -> Self {
+        Self { cursor, end, attempts: 0, retry_short: false, available: 0, delivered: 0, failed: false }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>requires valid_range_progress(old(self)), ensures
+        valid_range_progress(final(self)),
+        if old(self).attempts==4 {out is Exhausted && *final(self)==*old(self)}
+        else if retry_delay_seconds(old(self).attempts)*1_000_000_000>=remaining {
+            out is Deadline && *final(self)==*old(self)
+        } else {
+            out==RangeRetry::Wait(retry_delay_seconds(old(self).attempts))
+                && *final(self)==(RangeProgress {attempts:(old(self).attempts+1) as u8,..*old(self)})
+        },
+    ))]
+    fn retry(&mut self, remaining: u128) -> RangeRetry {
+        let seconds = retry_seconds(self.attempts);
+        if seconds == 0 {
+            RangeRetry::Exhausted
+        } else if u128::from(seconds) * 1_000_000_000 >= remaining {
+            RangeRetry::Deadline
+        } else {
+            self.attempts += 1;
+            RangeRetry::Wait(seconds)
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>requires
+        valid_range_progress(old(self)),ensures valid_range_progress(final(self)),
+        out==old(self).retry_short,*final(self)==(RangeProgress {retry_short:false,..*old(self)}),
+    ))]
+    fn take_short(&mut self) -> bool {
+        let short = self.retry_short;
+        self.retry_short = false;
+        short
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>requires self.cursor<self.end,
+        ensures out==block_limit(self),0<out<=RANGE_BLOCK,
+    ))]
+    fn block_length(&self) -> usize {
+        (self.end - self.cursor).min(RANGE_BLOCK as u64) as usize
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>requires self.cursor<self.end,ensures out==block_probe(self,n)))]
+    fn probe(&self, n: usize) -> BlockProbe {
+        let limit = self.block_length();
+        if n > limit {
+            BlockProbe::Reject
+        } else if n as u64 == self.end - self.cursor {
+            BlockProbe::Tail
+        } else if n < limit {
+            BlockProbe::Short
+        } else {
+            BlockProbe::Prefix
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>requires
+        valid_range_progress(old(self)), old(self).cursor<old(self).end,
+        old(self).delivered==old(self).available, !old(self).retry_short,
+        ensures valid_range_progress(final(self)),out==block_result(old(self),n,observed),
+        if out is Ready {
+            *final(self)==(RangeProgress {cursor:(old(self).cursor+n) as u64,
+                available:n,delivered:0,retry_short:observed is Short,..*old(self)})
+        } else {*final(self)==*old(self)},
+    ))]
+    fn observe_block(&mut self, n: usize, observed: RangeBlock) -> BlockResult {
+        match (self.probe(n), &observed) {
+            (BlockProbe::Prefix, RangeBlock::Prefix) | (BlockProbe::Tail, RangeBlock::Tail(Some(0))) => {}
+            (BlockProbe::Tail, RangeBlock::Tail(_)) => return BlockResult::RetryInterrupted,
+            (BlockProbe::Short, RangeBlock::Short(exit)) => {
+                if !legacy_short_exit(*exit) {
+                    return BlockResult::RetryInterrupted;
+                }
+                if n == 0 {
+                    return BlockResult::RetryShort;
+                }
+            }
+            _ => return BlockResult::Reject,
+        }
+        let Some(cursor) = legacy_advance(self.cursor, self.end, n as u64) else {
+            #[cfg(verus_keep_ghost)]
+            proof! { assert(false); }
+            return BlockResult::Reject;
+        };
+        self.cursor = cursor;
+        self.available = n;
+        self.delivered = 0;
+        self.retry_short = matches!(observed, RangeBlock::Short(_));
+        BlockResult::Ready
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>requires valid_range_progress(old(self)),ensures
+        valid_range_progress(final(self)),
+        if old(self).failed {out is Failed && *final(self)==*old(self)}
+        else if wanted==0 || (old(self).delivered==old(self).available && old(self).cursor==old(self).end) {
+            out is Eof && *final(self)==*old(self)
+        } else if old(self).delivered==old(self).available {out is Fill && *final(self)==*old(self)}
+        else {
+            let start=old(self).delivered;
+            let n=if wanted<old(self).available-start {wanted} else {(old(self).available-start) as usize};
+            out==RangeRead::Copy(start,(start+n) as usize)
+                && *final(self)==(RangeProgress {delivered:(start+n) as usize,..*old(self)})
+        },
+    ))]
+    fn read(&mut self, wanted: usize) -> RangeRead {
+        if self.failed {
+            return RangeRead::Failed;
+        }
+        if wanted == 0 {
+            return RangeRead::Eof;
+        }
+        if self.delivered == self.available {
+            return if self.cursor == self.end { RangeRead::Eof } else { RangeRead::Fill };
+        }
+        let start = self.delivered;
+        self.delivered += wanted.min(self.available - start);
+        RangeRead::Copy(start, self.delivered)
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(ensures *final(self)==(RangeProgress {failed:true,..*old(self)})))]
+    fn fail(&mut self) {
+        self.failed = true;
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    out==(if expired {RangeSource::Deadline} else if active {RangeSource::Read} else {RangeSource::Open}),
+))]
+fn range_source(expired: bool, active: bool) -> RangeSource {
+    if expired { RangeSource::Deadline } else if active { RangeSource::Read } else { RangeSource::Open }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==(bytes!=0)))]
+fn tail_exceeds_range(bytes: usize) -> bool {
+    bytes != 0
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>requires used<=size, ensures
+    out is Some <==> count<=size-used,
+    out matches Some(next) ==> next==used+count && next<=size,
+))]
+fn record_range_bytes(used: usize, size: usize, count: usize) -> Option<usize> {
+    if count > size - used { None } else { Some(used + count) }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures *final(child)==None,out==*old(child)))]
+fn release_range_child<C>(child: &mut Option<C>) -> Option<C> {
+    let mut owned = None;
+    std::mem::swap(child, &mut owned);
+    owned
+}
+
 // Public -> API -> signed, with at most one fresh redirect per attempt.
 // Only a truncated body advances the cursor on the way to the next attempt.
 #[cfg_attr(verus_keep_ghost,verus_spec(out=>requires 0<asset.size<=LIMIT,
@@ -1414,20 +1850,25 @@ fn exchange<X: Exchange>(
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::{
-        AssetFields, Client, DEADLINE, Downloader, Fragment, INTERRUPTED, Origin, Parser, Request,
-        Exchange, Running, WireResponse, decode_wire, download_asset, exchange, finish_response, options,
+        Asset, AssetFields, BAD_LENGTH, BlockProbe, BlockResult, Client, DEADLINE, Downloader, Exchange,
+        Fragment, INTERRUPTED, INVALID_ADDRESS, INVALID_ID, NO_LOCATION, OVERSIZE,
+        Origin, Parser, RETRY_BUDGET, RangeBlock, RangeHop, RangeProgress, RangeRead, RangeRetry,
+        RangeSource, Request, Running, SHORT_BODY, WireResponse, decode_wire, download_asset,
+        exchange, finish_response, first_hop, legacy_end, options, range_address, range_hop,
+        range_source, record_range_bytes, refresh_range_hop, release_range_child, request,
+        segment, tail_exceeds_range,
     };
     #[cfg(test)]
-    use super::{Asset, LIMIT, append, headers_only, request, signed_address};
+    use super::{LIMIT, append, headers_only, signed_address};
     use crate::catalog_rate::runtime::retry_delay;
     use crate::catalog_transport::runtime::{Response, parse};
     use serde_json::Value;
     use std::{
         error::Error,
-        io::{Read, Write},
+        io::{self, BufRead, BufReader, Read, Write},
         os::unix::process::CommandExt,
         path::Path,
-        process::{Command, Stdio},
+        process::{Child, ChildStdout, Command, Stdio},
         thread,
         time::{Duration, Instant},
     };
@@ -1462,8 +1903,19 @@ pub(crate) mod runtime {
         }
     }
 
-    // verus-boundary f4c2cc03175ce26218ae278709158682ba9c3d450f41a01d18f92287ff55b6c7 Observe the native URL and timeout, then marshal verified pipe, headers and range into Command.
+    // verus-boundary c355808d54179fa6ddce4a5ea11a6bf228a72d6b9fd27a1b239d741136b92ae7 Observe the native URL and timeout, then marshal verified pipe, headers and range into Command.
     fn command(root: &Path, token: &str, req: &Request<'_>, timeout: Duration) -> Result<Command> {
+        request_command(root, token, req, timeout, None)
+    }
+
+    // verus-boundary fecd12225dac312dffe9fd73d25af840a48a0ea78860fbbe1ec6d92a0150bdd8 Bind checked request options to curl and format the explicit closed HTTP interval when supplied.
+    fn request_command(
+        root: &Path,
+        token: &str,
+        req: &Request<'_>,
+        timeout: Duration,
+        explicit: Option<(u64, u64)>,
+    ) -> Result<Command> {
         let opts = options(
             req,
             token,
@@ -1502,7 +1954,7 @@ pub(crate) mod runtime {
                 "User-Agent: trureturing-generation",
             ])
             .args(opts.headers)
-            .args(opts.range.into_iter().flat_map(|(start, end)| {
+            .args(explicit.or(opts.range).into_iter().flat_map(|(start, end)| {
                 ["--header".to_owned(), format!("Range: bytes={start}-{end}")]
             }))
             .args(["--url", req.url]);
@@ -1611,12 +2063,9 @@ pub(crate) mod runtime {
         fn try_wait(&mut self) -> Result<Option<Self::Status>> {
             Ok(self.child.try_wait()?)
         }
-        // verus-boundary e39bf7c190c8bcc32b0d243a820aa3c9d990da1c0cf6c5c76cf2ed0c09b0a804 Signal the process group and child, then wait and return the native wait result.
+        // verus-boundary 5a03d9d2269d48e317fb6122bfe09372319744d13ff0087ae229b58176e792e2 Signal the process group and child, then wait and return the native wait result.
         fn stop(&mut self) -> Result<()> {
-            use rustix::process::{Pid, Signal, kill_process_group};
-            let _ = kill_process_group(Pid::from_child(&self.child), Signal::KILL);
-            let _ = self.child.kill();
-            self.child.wait()?;
+            stop_child(&mut self.child)?;
             Ok(())
         }
         // verus-boundary 64dad7638dfd16b88e850a8936566d59f0b971c588af742ba902ec13aee2dd58 Read the OS monotonic clock against the overall operation deadline.
@@ -1798,10 +2247,727 @@ pub(crate) mod runtime {
         download_asset::<Response, _, _>(repo, tag, asset, &mut io)
     }
 
+    trait RangeBody: Read {
+        fn finish(&mut self) -> io::Result<Option<i32>>;
+    }
+
+    // verus-boundary 1710efbc42e1f163eaf6f76083d6751627f1f61b090cf820735b0ea8f21954a0 Cancel a live private child process group and reap its leader.
+    fn stop_child(child: &mut Child) -> io::Result<()> {
+        use rustix::process::{Pid, Signal, kill_process_group};
+        let _ = kill_process_group(Pid::from_child(child), Signal::KILL);
+        let _ = child.kill();
+        child.wait()?;
+        Ok(())
+    }
+
+    trait RangeChild {
+        fn wait_for_exit(&mut self) -> io::Result<Option<i32>>;
+        fn cancel_and_reap(&mut self) -> io::Result<()>;
+    }
+
+    impl RangeChild for Child {
+        // verus-boundary 696250eb7d554de67eaf451145deafaa26b8ca81406576408ab133f411e1e9f4 Observe the exact exit code from the native child wait.
+        fn wait_for_exit(&mut self) -> io::Result<Option<i32>> {
+            self.wait().map(|status| status.code())
+        }
+
+        // verus-boundary 39d2da64e9fb3510f114844f00d8d347b002211bf3cf2d0e34076cac69b9fc11 Stop and reap the still-owned native child process.
+        fn cancel_and_reap(&mut self) -> io::Result<()> {
+            stop_child(self)
+        }
+    }
+
+    struct RangeGuard<C: RangeChild>(Option<C>);
+
+    impl<C: RangeChild> RangeGuard<C> {
+        // verus-boundary 2a0604d88c0738a86c67a3d0445271f16f689539881b458225ebf8059be453f1 Wait for the same child after stdout EOF and relinquish it only after a successful wait.
+        fn finish(&mut self) -> io::Result<Option<i32>> {
+            let status = self.0.as_mut().expect("active range child").wait_for_exit()?;
+            release_range_child(&mut self.0);
+            Ok(status)
+        }
+    }
+
+    impl<C: RangeChild> Drop for RangeGuard<C> {
+        // verus-boundary 57362e7dfb4a4443780c278f046a70bc1fc342c5e720282025bf15608f8289c8 Cancel and reap exactly the child still owned when abandoning the range.
+        fn drop(&mut self) {
+            if let Some(mut child) = release_range_child(&mut self.0) {
+                let _ = child.cancel_and_reap();
+            }
+        }
+    }
+
+    struct RangeProcess {
+        child: RangeGuard<Child>,
+        output: BufReader<ChildStdout>,
+    }
+
+    impl Read for RangeProcess {
+        // verus-boundary 6cd372f86bdb63b5bbd3898fc98eafefe91f64b0c986885d969ce85131cb34d1 Read the curl stdout pipe into the caller's bounded block.
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            self.output.read(buffer)
+        }
+    }
+
+    impl RangeBody for RangeProcess {
+        // verus-boundary d2637364020157e8de9f102fac6f24e3fa1254927c4bb3c0652b68b70c7180d1 Wait for the same curl child after observing the end of its stdout.
+        fn finish(&mut self) -> io::Result<Option<i32>> {
+            self.child.finish()
+        }
+    }
+
+    const HEAD_LIMIT: usize = 128 * 1024;
+
+    // verus-boundary 5ae5ea2fbe4a2abcf9e321b8759f3ebd486345198d90ea4c49ce1c797e01bb3d Consume complete HTTP header blocks from the buffered pipe, retaining any following body bytes in the same reader.
+    fn response_head(input: &mut impl BufRead, origin: Origin) -> Result<Option<Response>> {
+        let mut bytes = Vec::new();
+        let mut first = 0;
+        let mut interim = false;
+        loop {
+            let start = bytes.len();
+            let cap = HEAD_LIMIT - start;
+            if cap == 0 {
+                return Err("Release asset response headers exceeded limit".into());
+            }
+            (&mut *input).take(cap as u64).read_until(b'\n', &mut bytes)?;
+            let line = &bytes[start..];
+            if line.last() != Some(&b'\n') {
+                return if bytes.len() == HEAD_LIMIT {
+                    Err("Release asset response headers exceeded limit".into())
+                } else {
+                    Ok(None)
+                };
+            }
+            if start == first {
+                interim = Response::fields(line).is_some_and(|(_, code)| {
+                    code.len() == 3 && code[0] == b'1' && code != b"101" && super::decimal_header(code)
+                });
+            }
+            if line == b"\n" || line == b"\r\n" {
+                if !interim {
+                    return Ok(parse_asset(bytes, origin).ok());
+                }
+                first = bytes.len();
+            }
+        }
+    }
+
+    // verus-boundary e03f837ba9be9037f34e747d87ab1b3925ee56c9e87cf7be42b6803e0567d236 Run the existing private curl command with a range and return only its parsed head plus the owned success stream, or the bounded authenticated error prefix.
+    fn fetch_range(
+        root: &Path,
+        token: &str,
+        req: &Request<'_>,
+        end: u64,
+        deadline: Instant,
+    ) -> Result<Option<(Response, Option<RangeProcess>)>> {
+        let mut command = request_command(
+            root,
+            token,
+            req,
+            deadline.saturating_duration_since(Instant::now()),
+            Some((req.cursor, end - 1)),
+        )?;
+        let mut child = command.spawn().map_err(|_| "cannot start GitHub asset transport")?;
+        let stdout = child.stdout.take().expect("piped curl output");
+        let input = child.stdin.take();
+        let mut process = RangeProcess {
+            child: RangeGuard(Some(child)),
+            output: BufReader::new(stdout),
+        };
+        if let Some(mut pipe) = input {
+            if writeln!(pipe, "Authorization: Bearer {token}").is_err() {
+                return Ok(None);
+            }
+        }
+        let Some(mut reply) = response_head(&mut process.output, req.origin)? else {
+            return Ok(None);
+        };
+        if (200..300).contains(&reply.status) {
+            return Ok(Some((reply, Some(process))));
+        }
+        if req.origin == Origin::Api && reply.status >= 400 {
+            (&mut process).take(8192).read_to_end(&mut reply.body)?;
+        }
+        Ok(Some((reply, None)))
+    }
+
+    // verus-boundary f7d18883957d6b47ceb40b666fea4b0718632124ca2f03612106ba1ef623bf4d Format the status and the bounded error prefix returned by the authenticated transport.
+    fn range_http_error(status: u16, reply: &Response) -> Box<dyn Error> {
+        format!("HTTP {status}: {}", String::from_utf8_lossy(&reply.body)).into()
+    }
+
+    // verus-boundary 55ce4bc7bcbcc9f4dc5c1f08949cc617384673dcc3d3aaab2bdaaff202687f1d Format the checked header diagnostic and include the observed status and Content-Range in a range mismatch.
+    fn range_header_error(reason: &str, reply: &Response) -> Box<dyn Error> {
+        if reason == BAD_LENGTH {
+            return reason.into();
+        }
+        let range = reply.header("content-range").map_or_else(
+            || "None".to_owned(),
+            |value| format!("'{}'", value.escape_debug()),
+        );
+        format!("{reason} (HTTP {}, Content-Range {range})", reply.status).into()
+    }
+
+    // Only a successful, checked RangeHop can populate this assignment-local map.
+    #[derive(Default, Clone)]
+    pub(crate) struct Redirects(
+        std::rc::Rc<std::cell::RefCell<std::collections::BTreeMap<u64, String>>>,
+    );
+
+    struct RangeReader<B, F, S> {
+        asset: Asset,
+        progress: RangeProgress,
+        deadline: Instant,
+        body: Option<B>,
+        redirects: Redirects,
+        block: Vec<u8>,
+        fetch: F,
+        sleep: S,
+    }
+
+    impl<B, F, S> RangeReader<B, F, S>
+    where
+        B: RangeBody,
+        F: FnMut(&Request<'_>, u64, Instant) -> Result<Option<(Response, Option<B>)>>,
+        S: FnMut(Duration),
+    {
+        // verus-boundary e0e3e17271fe50f5ccafdb41a54c62aea6614d1d89732cd85679710a1739f858 Pair the verified initial range state with the native deadline, fetch and sleep and open the first body.
+        fn open(redirects: Redirects, asset: Asset, cursor: u64, end: u64, deadline: Instant, fetch: F, sleep: S) -> Result<Self> {
+            let mut reader = Self {
+                asset,
+                progress: RangeProgress::new(cursor, end),
+                deadline,
+                body: None,
+                redirects,
+                block: Vec::new(),
+                fetch,
+                sleep,
+            };
+            reader.open_body()?;
+            Ok(reader)
+        }
+
+        // verus-boundary e4dac5c51ba1681dc8cc7f09191c3b2e42402c7aa5eb3f779babfbcb1ed0d12e Read the available monotonic time, and report or wait exactly as selected by the verified retry transition.
+        fn retry(&mut self, failure: Box<dyn Error>) -> Result<()> {
+            let remaining = self.deadline.saturating_duration_since(Instant::now()).as_nanos();
+            match self.progress.retry(remaining) {
+                RangeRetry::Exhausted => Err(failure),
+                RangeRetry::Deadline => Err(RETRY_BUDGET.into()),
+                RangeRetry::Wait(seconds) => {
+                    eprintln!("Retrying Release asset {} at byte {} in {seconds}s", self.asset.id, self.progress.cursor);
+                    (self.sleep)(Duration::from_secs(u64::from(seconds)));
+                    Ok(())
+                }
+            }
+        }
+
+        // verus-boundary fa692150f1faa53f7948e5457fc5e3ce498607c4f1839bed777fcb12fdfa6ee3 Make the selected GitHub request and bind range_hop decisions to the native response, signed URL, body handle and time budget.
+        fn open_body(&mut self) -> Result<()> {
+            let mut hop = first_hop(self.redirects.0.borrow_mut().remove(&self.asset.id));
+            loop {
+                let (url, no_cache) = range_address(&self.asset, &hop)?;
+                let req = Request {
+                    origin: hop.origin,
+                    url: &url,
+                    cursor: self.progress.cursor,
+                    size: self.asset.size,
+                    no_cache,
+                };
+                let mut body = None;
+                let mut transport = Transport {
+                    deadline: self.deadline,
+                    fetch: |req: &Request<'_>| match (self.fetch)(req, self.progress.end, self.deadline)? {
+                        Some((reply, stream)) => {
+                            body = stream;
+                            Ok(Some(reply))
+                        }
+                        None => Ok(None),
+                    },
+                    sleep: &mut self.sleep,
+                };
+                let reply = request(&req, &mut transport)?;
+                match range_hop(hop, reply.as_ref(), req.cursor, self.progress.end, self.asset.size) {
+                    RangeHop::Body(signed) => {
+                        self.redirects.0.borrow_mut().extend(signed.map(|url| (self.asset.id, url)));
+                        self.body = Some(body.ok_or(INTERRUPTED)?);
+                        return Ok(());
+                    }
+                    RangeHop::Again(next) => hop = next,
+                    RangeHop::Refresh(status) => {
+                        hop = refresh_range_hop(transport.refresh(self.asset.id, status));
+                    }
+                    RangeHop::Retry(signed, status) => {
+                        let failure = match status {
+                            None => INTERRUPTED.into(),
+                            Some(status) => range_http_error(status, reply.as_ref().expect("HTTP reply")),
+                        };
+                        self.retry(failure)?;
+                        hop = first_hop(signed);
+                    }
+                    RangeHop::BadHeader(reason) => {
+                        let response = reply.as_ref().expect("HTTP reply");
+                        return Err(range_header_error(reason, response));
+                    }
+                    RangeHop::BadLocation => return Err(NO_LOCATION.into()),
+                    RangeHop::Reject(status) => return Err(range_http_error(status, reply.as_ref().expect("HTTP reply"))),
+                }
+            }
+        }
+
+        // verus-boundary 8345449ac2e8bb96bd9c3543da75b4408568c8088372def08bff7bf494b5b659 Read an owned response block and, when selected by the verified block probe, observe its extra byte and process exit before committing the range state.
+        fn fill_block(&mut self) -> Result<()> {
+            if self.progress.take_short() {
+                self.retry(SHORT_BODY.into())?;
+            }
+            loop {
+                match range_source(Instant::now() >= self.deadline, self.body.is_some()) {
+                    RangeSource::Deadline => return Err(DEADLINE.into()),
+                    RangeSource::Open => self.open_body()?,
+                    RangeSource::Read => {}
+                }
+                let maximum = self.progress.block_length();
+                self.block.resize(maximum, 0);
+                let stream = self.body.as_mut().expect("opened range body");
+                let mut n = 0;
+                while n < maximum {
+                    let count = stream.read(&mut self.block[n..])?;
+                    if count == 0 {
+                        break;
+                    }
+                    n = record_range_bytes(n, maximum, count).ok_or(OVERSIZE)?;
+                }
+                let observed = match self.progress.probe(n) {
+                    BlockProbe::Prefix => RangeBlock::Prefix,
+                    BlockProbe::Tail => {
+                        if tail_exceeds_range(stream.read(&mut [0])?) {
+                            RangeBlock::TailExtra
+                        } else {
+                            let exit = stream.finish()?;
+                            self.body = None;
+                            RangeBlock::Tail(exit)
+                        }
+                    }
+                    BlockProbe::Short => {
+                        let exit = stream.finish()?;
+                        self.body = None;
+                        RangeBlock::Short(exit)
+                    }
+                    BlockProbe::Reject => return Err(OVERSIZE.into()),
+                };
+                match self.progress.observe_block(n, observed) {
+                    BlockResult::Ready => {
+                        self.block.truncate(n);
+                        return Ok(());
+                    }
+                    BlockResult::RetryShort => self.retry(SHORT_BODY.into())?,
+                    BlockResult::RetryInterrupted => self.retry(INTERRUPTED.into())?,
+                    BlockResult::Reject => return Err(OVERSIZE.into()),
+                }
+            }
+        }
+
+        // verus-boundary ff5fc3a55488847333f427cd5bf5e53c29eab3661f3ba4619214dfb3c03bf8a8 Translate the verified read transition into a native fill or copy from the accepted block.
+        fn read_range(&mut self, buffer: &mut [u8]) -> Result<usize> {
+            loop {
+                match self.progress.read(buffer.len()) {
+                    RangeRead::Failed => return Err("Release asset range reader already failed".into()),
+                    RangeRead::Eof => return Ok(0),
+                    RangeRead::Fill => self.fill_block()?,
+                    RangeRead::Copy(start, end) => {
+                        buffer[..end - start].copy_from_slice(&self.block[start..end]);
+                        return Ok(end - start);
+                    }
+                }
+            }
+        }
+    }
+
+    impl<B, F, S> Read for RangeReader<B, F, S>
+    where
+        B: RangeBody,
+        F: FnMut(&Request<'_>, u64, Instant) -> Result<Option<(Response, Option<B>)>>,
+        S: FnMut(Duration),
+    {
+        // verus-boundary 6feb9f1c289ce3a7529140df0fd2c85d1b892138d02333bf697c680a199ef621 On a terminal read error drop the native pipe and record the verified error state.
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            self.read_range(buffer).map_err(|error| {
+                self.body = None;
+                self.progress.fail();
+                io::Error::other(error.to_string())
+            })
+        }
+    }
+
+    // verus-boundary 37c44d42af25e58d0fd0eff4d1de8dec0bf536fc8dfd1af37a3e81ee1db359e4 Retrieve the official GitHub credential under the range operation's deadline, keeping stdout private.
+    fn range_token(root: &Path, deadline: Instant) -> Result<String> {
+        let mut gh = crate::module_promotion::runtime::gh();
+        gh.current_dir(root).args(["auth", "token", "--hostname", "github.com"]);
+        let out = crate::operation_budget::output_until(&mut gh, deadline)?;
+        if !out.status.success() {
+            return Err("GitHub authentication failed".into());
+        }
+        Ok(std::str::from_utf8(&out.stdout)?.trim().to_owned())
+    }
+
+    // verus-boundary 39c1ab264bf5ba76217f7cfdc44ee54235beb3ce8cc52b0e85fece116efa83fd Observe the checkout and credentials and bind the bounded range reader to its caller's release deadline.
+    pub(crate) fn open_range(
+        tag: &str,
+        id: u64,
+        digest: &str,
+        volume_size: u64,
+        offset: u64,
+        length: u64,
+        deadline: Instant,
+        redirects: Redirects,
+    ) -> Result<Box<dyn Read>> {
+        if id == 0 || volume_size == 0 || !segment(digest) {
+            return Err(INVALID_ID.into());
+        }
+        let end = legacy_end(volume_size, offset, length).ok_or("invalid Release asset range")?;
+        let repo = crate::publication_policy::REPO;
+        if !segment(tag) || !Value::repository(repo).is_some_and(|(owner, name)| segment(owner) && segment(name)) {
+            return Err(INVALID_ADDRESS.into());
+        }
+        let root = std::env::current_dir()?;
+        let mut token = std::env::var("GH_TOKEN").ok().filter(|v| !v.is_empty())
+            .or_else(|| std::env::var("GITHUB_TOKEN").ok().filter(|v| !v.is_empty()));
+        let reader = RangeReader::open(
+            redirects,
+            Asset { id, size: volume_size, public: Value::public(repo, tag, digest), api: Value::api(repo, id) },
+            offset,
+            end,
+            deadline,
+            move |req: &Request<'_>, end, deadline| {
+                if req.origin == Origin::Api && token.is_none() {
+                    token = Some(range_token(&root, deadline)?);
+                }
+                fetch_range(&root, token.as_deref().unwrap_or_default(), req, end, deadline)
+            },
+            thread::sleep,
+        )?;
+        Ok(Box::new(reader))
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
         use serde_json::json;
+
+        const VOLUME_BYTES: u64 = 61_611_872;
+        const PARENT_START: u64 = 9_917_180;
+        const PARENT_BYTES: u64 = 9_114;
+        const PARENT_END: u64 = PARENT_START + PARENT_BYTES;
+
+        struct RangeMock {
+            bytes: io::Cursor<Vec<u8>>,
+            exit: i32,
+            drops: std::rc::Rc<std::cell::Cell<usize>>,
+        }
+
+        impl Read for RangeMock {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                self.bytes.read(buffer)
+            }
+        }
+
+        impl RangeBody for RangeMock {
+            fn finish(&mut self) -> io::Result<Option<i32>> {
+                Ok(Some(self.exit))
+            }
+        }
+
+        impl Drop for RangeMock {
+            fn drop(&mut self) {
+                self.drops.set(self.drops.get() + 1);
+            }
+        }
+
+        fn range_fixture() -> Asset {
+            let digest = "1e31b714e487316838a6f4c6e8b52f1731f34f61e3062456bc2ffa70df0e0bd1";
+            let id = 788_533_097;
+            Asset {
+                id,
+                size: VOLUME_BYTES,
+                public: Value::public("owner/repo", "lean-cache-objects-v1-1", digest),
+                api: Value::api("owner/repo", id),
+            }
+        }
+
+        #[test]
+        fn legacy_range_reuses_only_checked_redirects_for_the_same_asset() -> Result<()> {
+            let session = Redirects::default();
+            let drops = std::rc::Rc::new(std::cell::Cell::new(0));
+            let mut observed = Vec::new();
+            for (offset, other, fresh) in [(0, false, false), (4, false, false),
+                                           (6, true, false), (8, false, true)] {
+                let mut asset = range_fixture();
+                if other { asset.id += 1; }
+                let redirects = if fresh { Redirects::default() } else { session.clone() };
+                let mut stream = RangeReader::open(
+                    redirects, asset, offset, offset+1, Instant::now() + Duration::from_secs(15),
+                    |req: &Request<'_>, end, _| {
+                        observed.push((offset, req.origin));
+                        let url = if other { "https://a.githubusercontent.com/two" }
+                                  else { "https://a.githubusercontent.com/one" };
+                        if req.origin == Origin::Public {
+                            return Ok(Some((reply(302, &[("location", url)], &[]), None)));
+                        }
+                        assert_eq!(req.origin, Origin::Signed);
+                        assert_eq!(req.url, url);
+                        Ok(Some((range_reply(offset, end, req.size, true),
+                            Some(RangeMock { bytes: io::Cursor::new(vec![7]), exit: 0, drops: drops.clone() }))))
+                    },
+                    |_| panic!("unexpected wait"),
+                )?;
+                let mut bytes = Vec::new();
+                stream.read_to_end(&mut bytes)?;
+                assert_eq!(bytes, [7]);
+            }
+            assert_eq!(observed, [
+                (0, Origin::Public), (0, Origin::Signed), (4, Origin::Signed),
+                (6, Origin::Public), (6, Origin::Signed), (8, Origin::Public), (8, Origin::Signed),
+            ]);
+            assert_eq!(drops.get(), 4);
+            Ok(())
+        }
+
+        fn range_reply(start: u64, end: u64, total: u64, declared: bool) -> Response {
+            let range = format!("bytes {start}-{}/{total}", end - 1);
+            let length = (end - start).to_string();
+            let mut headers = vec![("content-range", range.as_str())];
+            if declared {
+                headers.push(("content-length", length.as_str()));
+            }
+            reply(206, &headers, &[])
+        }
+
+        #[test]
+        fn legacy_range_first_206_and_short_read_resume_at_delivered_offset() -> Result<()> {
+            let drops = std::rc::Rc::new(std::cell::Cell::new(0));
+            let split = 4096;
+            let mut calls = Vec::new();
+            let mut waits = Vec::new();
+            let mut reader = RangeReader::open(
+                    Redirects::default(),
+                range_fixture(), PARENT_START, PARENT_END, Instant::now() + Duration::from_secs(15),
+                |req: &Request<'_>, end, _| {
+                    calls.push((req.origin, req.cursor, end));
+                    let (bytes, exit) = if req.cursor == PARENT_START {
+                        (vec![b'p'; split], 18)
+                    } else {
+                        (vec![b's'; PARENT_BYTES as usize - split], 0)
+                    };
+                    Ok(Some((
+                        range_reply(req.cursor, end, req.size, true),
+                        Some(RangeMock { bytes: io::Cursor::new(bytes), exit, drops: drops.clone() }),
+                    )))
+                },
+                |duration| waits.push(duration.as_secs()),
+            )?;
+            let mut payload = Vec::new();
+            reader.read_to_end(&mut payload)?;
+            assert_eq!(reader.read(&mut [0])?, 0);
+            drop(reader);
+            assert_eq!(payload[..split], vec![b'p'; split]);
+            assert_eq!(payload[split..], vec![b's'; PARENT_BYTES as usize - split]);
+            assert_eq!(waits, [1]);
+            assert_eq!(calls, [
+                (Origin::Public, PARENT_START, PARENT_END),
+                (Origin::Public, PARENT_START + split as u64, PARENT_END),
+            ]);
+            assert_eq!(drops.get(), 2);
+            Ok(())
+        }
+
+        #[test]
+        fn legacy_range_zero_offset_rejects_200_and_checks_range_before_length() {
+            for (status, range, expected) in [
+                (200, "bytes 0-1/61611872", "Release asset range mismatch (HTTP 200, Content-Range 'bytes 0-1/61611872')"),
+                (206, "bytes 1-1/61611872", "Release asset range mismatch (HTTP 206, Content-Range 'bytes 1-1/61611872')"),
+                (206, "bytes 0-1/61611871", "Release asset range mismatch (HTTP 206, Content-Range 'bytes 0-1/61611871')"),
+                (206, "bytes 0-1/61611872", BAD_LENGTH),
+            ] {
+                let drops = std::rc::Rc::new(std::cell::Cell::new(0));
+                let mut calls = 0;
+                let error = RangeReader::open(
+                    Redirects::default(),
+                    range_fixture(), 0, 2, Instant::now() + Duration::from_secs(15),
+                    |_: &Request<'_>, _, _| {
+                        calls += 1;
+                        Ok(Some((
+                            reply(status, &[("content-range", range), ("content-length", "9")], &[]),
+                            Some(RangeMock { bytes: io::Cursor::new(vec![0; 9]), exit: 0, drops: drops.clone() }),
+                        )))
+                    },
+                    |_| panic!("malformed range must not retry"),
+                ).err().expect("invalid range must fail before returning a reader");
+                assert_eq!(error.to_string(), expected);
+                assert_eq!(calls, 1);
+                assert_eq!(drops.get(), 1);
+            }
+            assert_eq!(legacy_end(u64::MAX, u64::MAX - 1, 2), None);
+        }
+
+        #[test]
+        fn legacy_range_rejects_extra_bytes_before_delivering_the_terminal_block() -> Result<()> {
+            let drops = std::rc::Rc::new(std::cell::Cell::new(0));
+            let mut reader = RangeReader::open(
+                    Redirects::default(),
+                range_fixture(), 0, 2, Instant::now() + Duration::from_secs(15),
+                |req: &Request<'_>, end, _| Ok(Some((
+                    range_reply(req.cursor, end, req.size, false),
+                    Some(RangeMock { bytes: io::Cursor::new(b"abc".to_vec()), exit: 0, drops: drops.clone() }),
+                ))),
+                |_| panic!("overlong range must not retry"),
+            )?;
+            let mut result = [0; 1];
+            assert_eq!(reader.read(&mut result).unwrap_err().to_string(), OVERSIZE);
+            assert_eq!(result, [0]);
+            assert_eq!(drops.get(), 1);
+            Ok(())
+        }
+
+        #[test]
+        fn legacy_range_refreshes_once_and_keeps_api_credentials_off_the_cdn() -> Result<()> {
+            let drops = std::rc::Rc::new(std::cell::Cell::new(0));
+            let mut calls = Vec::new();
+            let mut reader = RangeReader::open(
+                    Redirects::default(),
+                range_fixture(), 0, 2, Instant::now() + Duration::from_secs(15),
+                |req: &Request<'_>, end, _| {
+                    let curl = request_command(Path::new("."), "mock-credential", req,
+                        Duration::from_secs(15), Some((req.cursor, end - 1)))?;
+                    let args: Vec<_> = curl.get_args().map(|v| v.to_string_lossy().into_owned()).collect();
+                    assert_eq!(args.iter().filter(|v| v.starts_with("Range:")).count(), 1);
+                    assert!(args.iter().any(|arg| arg == "Range: bytes=0-1"));
+                    assert!(!args.iter().any(|arg| arg.contains("mock-credential")));
+                    assert_eq!(args.iter().any(|arg| arg == "@-"), req.origin == Origin::Api);
+                    assert_eq!(args.iter().any(|arg| arg == "Cache-Control: no-cache"), req.no_cache);
+                    calls.push((req.origin, req.no_cache));
+                    let (reply, body) = match calls.len() {
+                        1 => (reply(404, &[], &[]), None),
+                        2 => (reply(302, &[("location", "https://a.githubusercontent.com/old")], &[]), None),
+                        3 => (reply(618, &[], &[]), None),
+                        4 => (reply(302, &[("location", "https://a.githubusercontent.com/new")], &[]), None),
+                        5 => (range_reply(0, end, req.size, false),
+                            Some(RangeMock { bytes: io::Cursor::new(b"ab".to_vec()), exit: 0, drops: drops.clone() })),
+                        _ => panic!("unexpected second refresh or retry"),
+                    };
+                    Ok(Some((reply, body)))
+                },
+                |_| panic!("redirect refresh must not use body retry"),
+            )?;
+            let mut bytes = Vec::new();
+            reader.read_to_end(&mut bytes)?;
+            drop(reader);
+            assert_eq!(bytes, b"ab");
+            assert_eq!(calls, [
+                (Origin::Public, false), (Origin::Api, false), (Origin::Signed, false),
+                (Origin::Public, true), (Origin::Signed, false),
+            ]);
+            assert_eq!(drops.get(), 1);
+            Ok(())
+        }
+
+        #[test]
+        fn legacy_range_reads_only_headers_before_exposing_stream() -> Result<()> {
+            let wire = b"HTTP/2 103\r\nLink: early\r\n\r\nHTTP/2 206\r\nContent-Range: bytes 0-1/4\r\n\r\nab";
+            let mut input = BufReader::new(&wire[..]);
+            let reply = response_head(&mut input, Origin::Signed)?.expect("final head");
+            assert_eq!(reply.status, 206);
+            assert_eq!(reply.header("content-range"), Some("bytes 0-1/4"));
+            let mut body = Vec::new();
+            input.read_to_end(&mut body)?;
+            assert_eq!(body, b"ab");
+            Ok(())
+        }
+
+        #[test]
+        fn legacy_range_exhausts_one_retry_budget_and_retains_the_last_cause() -> Result<()> {
+            for interrupted_body in [false, true] {
+                let drops = std::rc::Rc::new(std::cell::Cell::new(0));
+                let mut waits = Vec::new();
+                let mut requests = 0;
+                let opened = RangeReader::open(
+                    Redirects::default(),
+                    range_fixture(), PARENT_START, PARENT_END, Instant::now() + Duration::from_secs(60),
+                    |req: &Request<'_>, end, _| {
+                        requests += 1;
+                        assert_eq!(req.cursor, PARENT_START);
+                        if interrupted_body {
+                            Ok(Some((
+                                range_reply(req.cursor, end, req.size, true),
+                                Some(RangeMock { bytes: io::Cursor::new(Vec::new()), exit: 18, drops: drops.clone() }),
+                            )))
+                        } else {
+                            Ok(Some((reply(502, &[], &[]), None)))
+                        }
+                    },
+                    |duration| waits.push(duration.as_secs()),
+                );
+                let error = match opened {
+                    Err(error) => error.to_string(),
+                    Ok(mut reader) => {
+                        assert!(interrupted_body);
+                        let error = reader.read(&mut [0]).unwrap_err();
+                        assert_eq!(reader.read(&mut [0]).unwrap_err().to_string(), "Release asset range reader already failed");
+                        error.to_string()
+                    }
+                };
+                assert_eq!(error, if interrupted_body { SHORT_BODY } else { "HTTP 502: " });
+                assert_eq!(requests, 5);
+                assert_eq!(waits, [1, 2, 4, 8]);
+                assert_eq!(drops.get(), if interrupted_body { 5 } else { 0 });
+            }
+            Ok(())
+        }
+
+        #[derive(Debug, PartialEq)]
+        enum RangeChildCall {
+            Wait,
+            CancelAndReap,
+        }
+
+        struct RangeChildMock<'a> {
+            calls: &'a std::cell::RefCell<Vec<RangeChildCall>>,
+            broken_wait: bool,
+        }
+
+        impl RangeChild for RangeChildMock<'_> {
+            fn wait_for_exit(&mut self) -> io::Result<Option<i32>> {
+                self.calls.borrow_mut().push(RangeChildCall::Wait);
+                if self.broken_wait {
+                    Err(io::Error::other("wait failed"))
+                } else {
+                    Ok(Some(0))
+                }
+            }
+
+            fn cancel_and_reap(&mut self) -> io::Result<()> {
+                self.calls.borrow_mut().push(RangeChildCall::CancelAndReap);
+                Ok(())
+            }
+        }
+
+        #[test]
+        fn legacy_range_guard_reaps_an_unfinished_child_once() -> Result<()> {
+            let calls = std::cell::RefCell::new(Vec::new());
+            drop(RangeGuard(Some(RangeChildMock { calls: &calls, broken_wait: false })));
+            assert_eq!(*calls.borrow(), [RangeChildCall::CancelAndReap]);
+            calls.borrow_mut().clear();
+
+            let mut finished = RangeGuard(Some(RangeChildMock { calls: &calls, broken_wait: false }));
+            assert_eq!(finished.finish()?, Some(0));
+            drop(finished);
+            assert_eq!(*calls.borrow(), [RangeChildCall::Wait]);
+            calls.borrow_mut().clear();
+
+            let mut broken = RangeGuard(Some(RangeChildMock { calls: &calls, broken_wait: true }));
+            assert_eq!(broken.finish().unwrap_err().to_string(), "wait failed");
+            drop(broken);
+            assert_eq!(*calls.borrow(), [RangeChildCall::Wait, RangeChildCall::CancelAndReap]);
+            Ok(())
+        }
 
         fn fixture() -> Asset {
             Asset::new(

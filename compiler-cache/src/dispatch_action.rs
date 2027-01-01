@@ -3,6 +3,7 @@
 //! Copyright 2026 The Omega Institute. Apache-2.0.
 //! The publication binary and its sibling coordinator replace mise and the
 //! Python launcher. The pinned selector, workers and their arguments are unchanged.
+//! The unit handoff follows the #558 compiled-judge runtime's exit-5 rule.
 #[cfg(verus_keep_ghost)]
 use crate::compiler_matrix::valid_values;
 use crate::compiler_matrix::{MatrixValue, validate_values};
@@ -139,6 +140,23 @@ fn bundle_digest(bytes: &[u8]) -> bool {
     bytes.len() >= 7 && crate::publication_policy::equal_bytes(&bytes[0..7], "sha256:".as_bytes())
 }
 
+enum WorkerExit<E> {
+    Done,
+    Failed(E),
+    Declined(E),
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+    out == if code == Some(5) {WorkerExit::Declined(error)} else {WorkerExit::Failed(error)}
+))]
+fn worker_failure<E>(code: Option<i32>, error: E) -> WorkerExit<E> {
+    if code == Some(5) {
+        WorkerExit::Declined(error)
+    } else {
+        WorkerExit::Failed(error)
+    }
+}
+
 #[cfg(verus_keep_ghost)]
 verus! {
 enum Call<E,V> {
@@ -154,7 +172,8 @@ enum Call<E,V> {
     Receipt(Receipts,Result<(),E>),
     Save(Vec<V>,Result<(),E>),
     Lookup(Result<bool,E>),
-    Worker(Seq<char>,Option<bool>,Result<(),E>),
+    Worker(Seq<char>,Option<bool>,WorkerExit<E>),
+    Handoff(bool,Result<bool,E>),
 }
 
 trait Dispatch {
@@ -193,8 +212,10 @@ trait Dispatch {
         ensures final(self).calls() == old(self).calls().push(Call::Save(values,r));
     fn lookup(&mut self) -> (r: Result<bool,Self::Error>)
         ensures final(self).calls() == old(self).calls().push(Call::Lookup(r));
-    fn worker(&mut self, name: &str, lookup: Option<bool>) -> (r: Result<(),Self::Error>)
+    fn worker(&mut self, name: &str, lookup: Option<bool>) -> (r: WorkerExit<Self::Error>)
         ensures final(self).calls() == old(self).calls().push(Call::Worker(name@,lookup,r));
+    fn handoff(&mut self, lookup: bool) -> (r: Result<bool,Self::Error>)
+        ensures final(self).calls() == old(self).calls().push(Call::Handoff(lookup,r));
 }
 }
 
@@ -218,7 +239,8 @@ trait Dispatch {
     fn plan_receipts(&mut self) -> Result<(), Self::Error>;
     fn save(&mut self, values: Vec<Self::Value>) -> Result<(), Self::Error>;
     fn lookup(&mut self) -> Result<bool, Self::Error>;
-    fn worker(&mut self, name: &str, lookup: Option<bool>) -> Result<(), Self::Error>;
+    fn worker(&mut self, name: &str, lookup: Option<bool>) -> WorkerExit<Self::Error>;
+    fn handoff(&mut self, lookup: bool) -> Result<bool, Self::Error>;
 }
 
 #[cfg(verus_keep_ghost)]
@@ -247,11 +269,31 @@ spec fn worker<E,V>(log: Seq<Call<E,V>>, i: int, values: Vec<V>, units: bool, ou
         Call::Save(v,r) => v == values && match r {
             Err(e) => n == 1 && out == Err(e),
             Ok(()) => n >= 2 && if !units {
-                n == 2 && log[i+1] == Call::<E,V>::Worker("run-compiler-shard-batch"@,None,out)
+                n == 2 && match log[i+1] {
+                    Call::Worker(name,None,exit) => name == "run-compiler-shard-batch"@ && match exit {
+                        WorkerExit::Done => out == Ok(()),
+                        WorkerExit::Failed(e) | WorkerExit::Declined(e) => out == Err(e),
+                    },
+                    _ => false,
+                }
             } else {
                 match log[i+1] {
                     Call::Lookup(Err(e)) => n == 2 && out == Err(e),
-                    Call::Lookup(Ok(b)) => n == 3 && log[i+2] == Call::<E,V>::Worker("run-compiler-units"@,Some(b),out),
+                    Call::Lookup(Ok(b)) => n >= 3 && match log[i+2] {
+                        Call::Worker(name,Some(enabled),exit) => name == "run-compiler-units"@ && enabled == b && match exit {
+                            WorkerExit::Done => n == 3 && out == Ok(()),
+                            WorkerExit::Failed(e) => n == 3 && out == Err(e),
+                            WorkerExit::Declined(e) => n == 4 && match log[i+3] {
+                                Call::Handoff(enabled,r) => enabled == b && match r {
+                                    Ok(true) => out == Ok(()),
+                                    Ok(false) => out == Err(e),
+                                    Err(error) => out == Err(error),
+                                },
+                                _ => false,
+                            },
+                        },
+                        _ => false,
+                    },
                     _ => false,
                 }
             },
@@ -357,9 +399,22 @@ fn run_assigned<D: Dispatch>(
     io.save(values)?;
     if units {
         let lookup = io.lookup()?;
-        io.worker("run-compiler-units", Some(lookup))
+        match io.worker("run-compiler-units", Some(lookup)) {
+            WorkerExit::Done => Ok(()),
+            WorkerExit::Failed(error) => Err(error),
+            WorkerExit::Declined(original) => {
+                if io.handoff(lookup)? {
+                    Ok(())
+                } else {
+                    Err(original)
+                }
+            }
+        }
     } else {
-        io.worker("run-compiler-shard-batch", None)
+        match io.worker("run-compiler-shard-batch", None) {
+            WorkerExit::Done => Ok(()),
+            WorkerExit::Failed(error) | WorkerExit::Declined(error) => Err(error),
+        }
     }
 }
 
@@ -418,14 +473,27 @@ pub(crate) mod runtime {
     use std::{
         env,
         error::Error,
+        ffi::OsString,
         fmt, fs,
         io::Read,
         path::Path,
-        process::{Command, ExitCode},
+        process::{Command, ExitCode, ExitStatus},
     };
 
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
     const MAX_BUFFER: usize = 64 * 1024 * 1024;
+
+    #[derive(Debug)]
+    struct CommandFailed(ExitStatus);
+
+    impl fmt::Display for CommandFailed {
+        // verus-boundary 29a6e6b1e4e29ad7c6afe68d32a88e20ed223e2c7e97d824a4b9dee87355c437 Render the original command exit status without parsing the diagnostic.
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "compiler command failed: {}", self.0)
+        }
+    }
+
+    impl Error for CommandFailed {}
 
     // Command and Actions I/O only. The dispatch and validation below also
     // run under the mock, including actual argument construction and file order.
@@ -437,11 +505,12 @@ pub(crate) mod runtime {
             path: &Path,
         ) -> Result<std::result::Result<(), CacheError>>;
         fn lookup(&mut self) -> Result<bool>;
+        fn handoff(&mut self, paths: &[OsString; 4], lookup: bool) -> Result<bool>;
     }
 
     struct Runner;
     impl Actions for Runner {
-        // verus-boundary 53d30635b4673df72ebcb6a0c8c7ae0ee9f24ad639983c511b50b42bf0b309fa Capture bounded child stdout or inherit the runner streams and return the process exit status.
+        // verus-boundary 7c4841ab218ba1d6f750ea20d4d903038a54c44a289f66ac8a4b3f6ecff42da5 Capture bounded child stdout or inherit the runner streams and return the process exit status.
         fn execute(&mut self, cmd: &mut Command, capture: bool) -> Result<Vec<u8>> {
             if capture {
                 return crate::plan_action::runtime::capture(cmd, MAX_BUFFER)
@@ -449,7 +518,7 @@ pub(crate) mod runtime {
             }
             let status = cmd.status()?;
             if !status.success() {
-                return Err(format!("compiler command failed: {status}").into());
+                return Err(CommandFailed(status).into());
             }
             Ok(Vec::new())
         }
@@ -464,6 +533,10 @@ pub(crate) mod runtime {
         // verus-boundary 12ab805d2a08fea9449989f4d61ceb664cb9269bb1c8c8cdada25e974bb9918a Observe the checkpoint SDK's unit lookup setting for this runner.
         fn lookup(&mut self) -> Result<bool> {
             compiler_lookup_in_dev()
+        }
+        // verus-boundary 221d5ce044609095143925a5419f8a8bc6aa4818d92dab897d3ade445a3d28f2 Pass the native runner paths and known lookup flag to the same authorized worker.
+        fn handoff(&mut self, paths: &[OsString; 4], lookup: bool) -> Result<bool> {
+            crate::assigned_units::runtime::resume_assignment(paths, lookup)
         }
     }
 
@@ -549,6 +622,19 @@ pub(crate) mod runtime {
             }
         }
         Ok((phase, values))
+    }
+
+    impl<A: Actions> Publisher<'_, A> {
+        // verus-boundary d02225e8b4e9e4bea76c1df5a789a476a7dd782e4d47b76ee48124d47df51166 Join the four fixed handoff filenames to the native runner directory.
+        fn worker_paths(&self) -> [OsString; 4] {
+            [
+                "module-plan.json",
+                "compiler-assignment.json",
+                "compiler-receipts.json",
+                "compiler-result/result.json",
+            ]
+            .map(|path| self.temp.join(path).into_os_string())
+        }
     }
 
     impl<A: Actions> Dispatch for Publisher<'_, A> {
@@ -696,22 +782,29 @@ pub(crate) mod runtime {
             self.io.lookup()
         }
 
-        // verus-boundary 999a509486ea9b348c50c500b457e922d3cda258555ccc2e9393c2a969a31b07 Invoke the supplied worker command with the four original paths and encode the optional unit lookup as a child environment variable.
-        fn worker(&mut self, name: &str, lookup: Option<bool>) -> Result<()> {
+        // verus-boundary 0b51fa8f5d0120c1132ac7457ae4926ca6a961bcf16240dba85afa5ac7fb3eee Invoke the worker on the four runner paths and pass its typed exit to worker_failure.
+        fn worker(&mut self, name: &str, lookup: Option<bool>) -> WorkerExit<Self::Error> {
             let mut cmd = Command::new(self.launcher);
             cmd.env("LEAN_MODULE_ACTIONS_CACHE", "1");
             if let Some(enabled) = lookup {
                 cmd.env("LEAN_COMPILER_UNIT_LOOKUP", if enabled { "1" } else { "0" });
             }
-            self.io.execute(
-                cmd.arg(name)
-                    .arg(self.temp.join("module-plan.json"))
-                    .arg(self.temp.join("compiler-assignment.json"))
-                    .arg(self.temp.join("compiler-receipts.json"))
-                    .arg(self.temp.join("compiler-result/result.json")),
-                false,
-            )?;
-            Ok(())
+            let paths = self.worker_paths();
+            match self.io.execute(cmd.arg(name).args(&paths), false) {
+                Ok(_) => WorkerExit::Done,
+                Err(error) => {
+                    let code = error
+                        .downcast_ref::<CommandFailed>()
+                        .and_then(|e| e.0.code());
+                    worker_failure(code, error)
+                }
+            }
+        }
+
+        // verus-boundary 67c7c3faf8e0c0b0d96b9d520718537946882c8d5845fb71a09e104d2f3e645e Forward the original four paths and lookup observation to the in-process handoff.
+        fn handoff(&mut self, lookup: bool) -> Result<bool> {
+            let paths = self.worker_paths();
+            self.io.handoff(&paths, lookup)
         }
     }
 
@@ -784,7 +877,9 @@ pub(crate) mod runtime {
         use crate::module_promotion::runtime::Scratch;
         use flate2::{Compression, write::GzEncoder};
         use serde_json::json;
-        use std::{collections::BTreeMap, io::Write, path::PathBuf};
+        use std::{
+            collections::BTreeMap, io::Write, os::unix::process::ExitStatusExt, path::PathBuf,
+        };
 
         #[derive(Default)]
         struct Mock {
@@ -793,6 +888,10 @@ pub(crate) mod runtime {
             generation: Option<CacheError>,
             reject: bool,
             lookup: bool,
+            worker_exit: Option<ExitStatus>,
+            worker_error: Option<&'static str>,
+            handoff_result: Option<std::result::Result<bool, &'static str>>,
+            worker_paths: Option<[OsString; 4]>,
         }
 
         impl Actions for Mock {
@@ -851,6 +950,7 @@ pub(crate) mod runtime {
                         ]) {
                             assert_eq!(Path::new(file), root.join(name));
                         }
+                        self.worker_paths = Some(std::array::from_fn(|i| args[i + 1].into()));
                         let assignments: Value = serde_json::from_slice(&fs::read(args[2])?)?;
                         let receipts: Value = serde_json::from_slice(&fs::read(args[3])?)?;
                         if args[0] == "run-compiler-units" {
@@ -864,10 +964,19 @@ pub(crate) mod runtime {
                                 json!({})
                             };
                             assert_eq!(receipts, expected);
+                            if let Some(error) = self.worker_error {
+                                return Err(error.into());
+                            }
+                            if let Some(status) = self.worker_exit {
+                                return Err(CommandFailed(status).into());
+                            }
                             fs::write(args[4], serde_json::to_vec(&assignments)?)?;
                         } else {
                             assert!(!env.contains_key("LEAN_COMPILER_UNIT_LOOKUP"));
                             assert_eq!(receipts, json!({}));
+                            if let Some(status) = self.worker_exit {
+                                return Err(CommandFailed(status).into());
+                            }
                             fs::write(args[4], serde_json::to_vec(&json!({"lanes":assignments}))?)?;
                         }
                         Ok(vec![])
@@ -891,6 +1000,16 @@ pub(crate) mod runtime {
             fn lookup(&mut self) -> Result<bool> {
                 self.calls.push("lookup".into());
                 Ok(self.lookup)
+            }
+            fn handoff(&mut self, paths: &[OsString; 4], lookup: bool) -> Result<bool> {
+                self.calls.push("handoff".into());
+                assert_eq!(Some(paths), self.worker_paths.as_ref());
+                assert_eq!(lookup, self.lookup);
+                assert!(!Path::new(&paths[3]).exists());
+                self.handoff_result
+                    .take()
+                    .expect("unexpected handoff")
+                    .map_err(Into::into)
             }
         }
 
@@ -1092,6 +1211,90 @@ pub(crate) mod runtime {
                     code
                 );
                 assert_eq!(mock.calls, ["generation"]);
+            }
+        }
+
+        #[test]
+        fn only_unit_exit_five_hands_off_the_same_paths_and_lookup() {
+            for (phase, raw, plain, handoff, expected) in [
+                ("units", 5 << 8, None, Some(Ok(true)), None),
+                (
+                    "units",
+                    5 << 8,
+                    None,
+                    Some(Ok(false)),
+                    Some("compiler command failed: exit status: 5"),
+                ),
+                (
+                    "units",
+                    5 << 8,
+                    None,
+                    Some(Err("legacy worker failed")),
+                    Some("legacy worker failed"),
+                ),
+                (
+                    "units",
+                    4 << 8,
+                    None,
+                    None,
+                    Some("compiler command failed: exit status: 4"),
+                ),
+                ("units", 5, None, None, None),
+                (
+                    "units",
+                    0,
+                    Some("compiler command failed: exit status: 5"),
+                    None,
+                    Some("compiler command failed: exit status: 5"),
+                ),
+                (
+                    "shards",
+                    5 << 8,
+                    None,
+                    None,
+                    Some("compiler command failed: exit status: 5"),
+                ),
+            ] {
+                let dir = fixture();
+                let mut mock = Mock {
+                    lookup: true,
+                    worker_exit: (raw != 0).then(|| ExitStatus::from_raw(raw)),
+                    worker_error: plain,
+                    handoff_result: handoff,
+                    ..Mock::default()
+                };
+                let assignment = if phase == "units" {
+                    json!(["d".repeat(64)])
+                } else {
+                    json!([0])
+                };
+                let result = run(
+                    &mut mock,
+                    Operation::Assigned,
+                    &dir.0,
+                    &[
+                        ("COMPILER_PHASE", phase),
+                        ("COMPILER_ASSIGNMENT", &assignment.to_string()),
+                        ("COMPILER_RECEIPTS", &encode(b"{}")),
+                    ],
+                );
+                if raw == 5 {
+                    assert_eq!(
+                        result.unwrap_err().to_string(),
+                        format!("compiler command failed: {}", ExitStatus::from_raw(raw))
+                    );
+                } else {
+                    assert_eq!(result.err().map(|e| e.to_string()).as_deref(), expected);
+                }
+                assert_eq!(
+                    mock.calls.iter().filter(|name| *name == "handoff").count(),
+                    usize::from(handoff.is_some())
+                );
+                if phase == "units" {
+                    assert_eq!(mock.calls[..2], ["lookup", "run-compiler-units"]);
+                } else {
+                    assert_eq!(mock.calls, ["run-compiler-shard-batch"]);
+                }
             }
         }
 

@@ -91,6 +91,31 @@ The local package uses one publication binary.
 | `src/source_graph.rs`, `src/compiler_keys.rs`, `src/module_page.rs`, `src/assigned_units.rs` | Bind the root Lake package and its declared targets. Accept an exact mathlib input revision only when it equals the resolved commit. Run the original batches of Lake targets in the prepared root. Omit the original host's report links for bound compiler releases. |
 | `tests/compiler_checkout.rs`, `tests/fixtures/` | Use the [upstream Rust doubles](https://github.com/the-omega-institute/trureturing-harness-lean/blob/d082fbc40245173028bf205046e9b2c0085e3449/compiler-cache/tests/compiler_checkout.rs) and [staged scenarios](https://github.com/the-omega-institute/trureturing-harness-lean/blob/1dd1368b5113f7c990177e7be35c3371b225f10b/compiler-cache/tests/staged_compiler.rs). Keep subprocess responses in Rust. |
 
+For [#83](https://github.com/the-omega-institute/lean-build-cache/issues/83)
+the [assignment launcher](https://github.com/the-omega-institute/trureturing-harness-lean/blob/e2098ebffbec3d09d835c4e963a72765d6ccd96d/tools/compiled-judge-runtime/src/runtime.rs#L718-L729) uses the
+[exit 5 rule](https://github.com/the-omega-institute/trureturing-harness-lean/blob/e2098ebffbec3d09d835c4e963a72765d6ccd96d/tools/compiled-judge-runtime/src/policy.rs#L109-L113) and the
+[Tools revision in its package](https://github.com/the-omega-institute/trureturing-harness-lean/blob/e2098ebffbec3d09d835c4e963a72765d6ccd96d/tools/compiled-judge-runtime/package.py#L13-L29)
+([Apache-2.0](https://github.com/the-omega-institute/trureturing-tools/blob/46ede580147cee8cf0cf0f717e274ee7b7e017a7/LICENSE)).
+The direct worker retains exit 5. After that exit, `dispatch_action.rs`
+can resume the same coherent assignment in Rust when its plan includes
+legacy checkpoints and needs no special builds. Other unsupported plans
+keep their original error.
+
+| Rust code under `compiler-cache/src` | Original behavior and tests |
+| --- | --- |
+| `assigned_units.rs`, `module_promotion.rs` | The [unit loop](https://github.com/the-omega-institute/trureturing-tools/blob/46ede580147cee8cf0cf0f717e274ee7b7e017a7/tools/scripts/worktree/lean_module_dag.py#L607-L688) tries historical frames after ordinary seeds. The Rust assignment tests cover [receipt reuse](https://github.com/the-omega-institute/trureturing-tools/blob/46ede580147cee8cf0cf0f717e274ee7b7e017a7/tools/scripts/worktree/test_lean_module_cache.py#L739) and [frame selection](https://github.com/the-omega-institute/trureturing-tools/blob/46ede580147cee8cf0cf0f717e274ee7b7e017a7/tools/scripts/worktree/test_lean_module_cache.py#L1000), including continued Lake work after a failed seed. |
+| `legacy_receipt.rs`, `legacy_frames.rs`, `legacy_install.rs` | Keep the [requested subset](https://github.com/the-omega-institute/trureturing-tools/blob/46ede580147cee8cf0cf0f717e274ee7b7e017a7/tools/scripts/worktree/lean_module_cache.py#L628-L649), [physical order and install scope](https://github.com/the-omega-institute/trureturing-tools/blob/46ede580147cee8cf0cf0f717e274ee7b7e017a7/tools/scripts/worktree/lean_cache_generation.py#L184-L243) and [frame inventory](https://github.com/the-omega-institute/trureturing-tools/blob/46ede580147cee8cf0cf0f717e274ee7b7e017a7/tools/scripts/worktree/lean_release_index.py#L217-L257). Frame and installation tests exercise the reader side of [inherited volumes](https://github.com/the-omega-institute/trureturing-tools/blob/46ede580147cee8cf0cf0f717e274ee7b7e017a7/tools/scripts/worktree/test_lean_cache_generation.py#L113) and [bad digests](https://github.com/the-omega-institute/trureturing-tools/blob/46ede580147cee8cf0cf0f717e274ee7b7e017a7/tools/scripts/worktree/test_lean_cache_generation.py#L614). |
+| `legacy_discovery.rs`, `staged_asset.rs` | Resolve the [volume](https://github.com/the-omega-institute/trureturing-tools/blob/46ede580147cee8cf0cf0f717e274ee7b7e017a7/tools/scripts/worktree/lean_generation_remote.py#L93-L111) and [read its byte range](https://github.com/the-omega-institute/trureturing-tools/blob/46ede580147cee8cf0cf0f717e274ee7b7e017a7/tools/scripts/worktree/lean_generation_objects.py#L130-L215). Rust doubles cover [redirects, explicit ranges and short reads](https://github.com/the-omega-institute/trureturing-tools/blob/46ede580147cee8cf0cf0f717e274ee7b7e017a7/tools/scripts/worktree/test_lean_cache_generation.py#L207-L360). |
+
+The strict publication proof covers decisions over observed worker exits,
+read progress, frame selection and install outcomes. Its external assumptions
+include process and clock observations, JSON and HTTP decoding, gzip, tar,
+hashing and filesystem operations. Each native boundary records its reason
+and source digest. The existing curl transport caps each request at 120
+seconds. The original socket timeout applies to individual waits. A long
+continuous transfer can therefore require an additional range request.
+The assignment deadline still bounds the reads.
+
 For [#19](https://github.com/the-omega-institute/lean-build-cache/issues/19)
 the port raises the original 128 MiB limit to 1 GiB for `compiler-plan-v2.json`
 alone. The writer, pin selector and Release reader share the exact name and

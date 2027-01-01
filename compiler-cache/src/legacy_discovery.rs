@@ -242,7 +242,7 @@ spec fn load<S:Store>(s:S,tag:Name)->(S,Result<(),S::Fault>){
         }
     }
 }
-spec fn probe<S:Store>(s:S,d:Name,name:Name,n:int)->(S,Result<Option<S::Item>,S::Fault>)
+spec fn probe<S:Store>(s:S,d:Name,name:Name,n:int)->(S,Result<Option<(Name,S::Item)>,S::Fault>)
     decreases 65-n
 {
     if n>=65{(s,Err(S::Item::reason(EXHAUSTED@)))}
@@ -258,15 +258,28 @@ spec fn probe<S:Store>(s:S,d:Name,name:Name,n:int)->(S,Result<Option<S::Item>,S:
                     if (found && is_text(b[name].field("state"@),"starter"@) && b[name].field("size"@).number()==Some(0u64))
                         || (!found && b.dom().len()>=980){
                         probe(after,d,name,n+1)
-                    }else{(after,Ok(if found{Some(b[name])}else{None}))}
+                    }else{(after,Ok(if found{Some((tag,b[name]))}else{None}))}
                 }
             }
         }
     }
 }
-spec fn located<S:Store>(s:S,d:Name,index:bool)->(S,Result<Option<S::Item>,S::Fault>){
+spec fn addressed<S:Store>(s:S,d:Name,index:bool)->(S,Result<Option<(Name,S::Item)>,S::Fault>){
     if hex(vstd::utf8::encode_utf8(d),64){probe(s,d,key_name(d,index),0)}
     else{(s,Err(S::Item::reason(ADDRESS@)))}
+}
+spec fn located<S:Store>(s:S,d:Name,index:bool)->(S,Result<Option<S::Item>,S::Fault>){
+    let (after,r)=addressed(s,d,index);
+    (after,match r{Err(e)=>Err(e),Ok(None)=>Ok(None),Ok(Some((_,v)))=>Ok(Some(v))})
+}
+spec fn resolved<S:Store>(s:S,d:Name,size:u64)->(S,Result<(Name,u64),S::Fault>){
+    let (after,r)=addressed(s,d,false);
+    (after,match r{
+        Err(e)=>Err(e),Ok(None)=>Err(S::Item::reason(MISSING_VOLUME@)),
+        Ok(Some((tag,v)))=>match checked_id(v,d,size){
+            None=>Err(S::Item::reason(CHANGED@)),Some(id)=>Ok((tag,id)),
+        }
+    })
 }
 }
 #[cfg(not(verus_keep_ghost))]
@@ -305,6 +318,24 @@ fn locate<'a, S: Store>(
     digest: &str,
     index: bool,
 ) -> Result<Option<&'a S::Item>, S::Fault> {
+    Ok(match locate_with_tag(remote, digest, index)? {
+        Some((_, item)) => Some(item),
+        None => None,
+    })
+}
+
+// The worker must address a range on the actual bucket, including any
+// overflow prefix followed by discovery. A plan provides no trusted URL.
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    addressed(*old(remote),digest@,index)==(*final(remote),match out{
+        Ok(Some((tag,v)))=>Ok(Some((tag@,*v))),Ok(None)=>Ok(None),Err(e)=>Err(e)
+    }),
+))]
+fn locate_with_tag<'a, S: Store>(
+    remote: &'a mut S,
+    digest: &str,
+    index: bool,
+) -> Result<Option<(String, &'a S::Item)>, S::Fault> {
     if !lowercase_hex(digest.as_bytes(), 64) {
         return Err(S::Item::error(ADDRESS));
     }
@@ -318,7 +349,7 @@ fn locate<'a, S: Store>(
     #[cfg_attr(verus_keep_ghost,verus_spec(
         invariant depth<=65,hex(digest.spec_bytes(),64),depth==0 ==> tag@==ROOT@,
             name@==key_name(digest@,index),
-            probe(*remote,digest@,name@,depth as int)==located(*old(remote),digest@,index),
+            probe(*remote,digest@,name@,depth as int)==addressed(*old(remote),digest@,index),
         decreases 65-depth,
     ))]
     while depth <= 64 {
@@ -338,11 +369,33 @@ fn locate<'a, S: Store>(
             let Some(found) = remote.assets(tag.as_str()) else {
                 return Ok(None);
             };
-            return Ok(S::lookup(found, name.as_str()));
+            return Ok(match S::lookup(found, name.as_str()) {
+                Some(value) => Some((tag, value)),
+                None => None,
+            });
         }
         depth += 1;
     }
     Err(S::Item::error(EXHAUSTED))
+}
+
+const MISSING_VOLUME: &str = "missing immutable generation volume";
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    resolved(*old(remote),digest@,size)==(*final(remote),match out{
+        Ok((tag,id))=>Ok((tag@,id)),Err(e)=>Err(e)
+    }),
+))]
+fn resolve_volume<S: Store>(
+    remote: &mut S, digest: &str, size: u64,
+) -> Result<(String, u64), S::Fault> {
+    let Some((tag, asset)) = locate_with_tag(remote, digest, false)? else {
+        return Err(S::Item::error(MISSING_VOLUME));
+    };
+    match checked(asset, digest, size) {
+        Some(id) => Ok((tag, id)),
+        None => Err(S::Item::error(CHANGED)),
+    }
 }
 
 type Volumes = BTreeMap<String, u64>;
@@ -1472,6 +1525,16 @@ pub(crate) mod runtime {
             req,
         )
     }
+    // verus-boundary c67eb27b958aa684147eb37c1e002c445c0cc9bf7415a12e49a98b7dbae30fe0 Bind the read-only Release API and cache its object buckets across one assignment.
+    pub(crate) fn volume_reader(deadline: std::time::Instant) -> impl FnMut(&str, u64) -> Result<(String, u64)> {
+        let mut remote = Remote {
+            buckets: BTreeMap::new(),
+            runs: BTreeMap::new(),
+            get: move |path: &str| crate::module_promotion::runtime::optional_until(path, deadline),
+        };
+        move |digest, size| resolve_volume(&mut remote, digest, size)
+    }
+
     struct Native;
     impl Console<&OsStr> for Native {
         type Value = Value;
@@ -1509,6 +1572,26 @@ pub(crate) mod runtime {
         fn release(tag: &str, assets: Vec<Value>) -> Value {
             json!({"tag_name":tag,"id":42,"draft":false,"assets":assets})
         }
+        #[test]
+        fn volume_reader_keeps_the_checked_overflow_tag_and_rejects_changes() {
+            let digest = "5".repeat(64);
+            let child = format!("{ROOT}-5");
+            let mut calls = vec![];
+            let mut r = remote(|path| {
+                calls.push(path.to_owned());
+                Ok(Some(if path.ends_with(ROOT) {
+                    release(ROOT, vec![json!({"name":digest,"state":"starter","size":0})])
+                } else {
+                    release(&child, vec![json!({"name":digest,"state":"uploaded","size":44,
+                        "id":27,"digest":format!("sha256:{digest}")})])
+                }))
+            });
+            assert_eq!(resolve_volume(&mut r, &digest, 44).unwrap(), (child.clone(), 27));
+            assert_eq!(resolve_volume(&mut r, &digest, 45).unwrap_err().to_string(), CHANGED);
+            assert_eq!(resolve_volume(&mut r, &"6".repeat(64), 44).unwrap_err().to_string(), MISSING_VOLUME);
+            assert_eq!(calls.len(), 2);
+        }
+
         #[test]
         fn locate_descends_only_for_occupied_or_reserved_tags_and_caches_misses() {
             let digest = "5".repeat(64);

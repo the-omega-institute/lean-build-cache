@@ -212,6 +212,7 @@
       ],
       "evidence": [
         "https://github.com/the-omega-institute/lean-build-cache/issues/19",
+        "https://github.com/the-omega-institute/lean-build-cache/issues/83",
         "https://github.com/the-omega-institute/lean-build-cache/issues/47",
         "https://github.com/the-omega-institute/lean-build-cache/issues/13",
         "https://github.com/the-omega-institute/lean-build-cache/pull/30",
