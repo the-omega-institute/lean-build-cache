@@ -23,6 +23,12 @@ on:
       candidate_sha256:
         description: Digest of the compiler candidate used by the successful Lake verification
         value: ${{ jobs.recover.outputs.candidate_sha256 }}
+      published_sha256:
+        description: Digest of the published compiler index loaded without rebuilding
+        value: ${{ jobs.recover.outputs.published_sha256 }}
+      verified_source:
+        description: Source commit of the index loaded without rebuilding
+        value: ${{ jobs.recover.outputs.verified_source }}
 
 permissions: {}
 
@@ -41,6 +47,8 @@ jobs:
     timeout-minutes: 120
     outputs:
       candidate_sha256: ${{ steps.restore_compilers.outputs.candidate_sha256 }}
+      published_sha256: ${{ steps.load.outcome == 'success' && steps.restore_compilers.outputs.published_sha256 || '' }}
+      verified_source: ${{ steps.load.outcome == 'success' && (steps.restore_compilers.outputs.candidate_sha256 || steps.restore_compilers.outputs.published_sha256) && inputs.source || '' }}
     permissions:
       contents: read
       actions: read
@@ -95,6 +103,7 @@ jobs:
         run: |
           "$PUBLISHER" module-shard-recovery restore compiler "$STAGED" "$SHARD_RELEASE_TAG" targets-file "$RUNNER_TEMP/verification-compilers"
       - name: Load all three targets without rebuilding
+        id: load
         working-directory: source/examples/reader
         run: |
           set -eu

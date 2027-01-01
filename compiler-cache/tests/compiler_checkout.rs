@@ -3386,7 +3386,7 @@ fn compiler_test_archive(manifest: &Value, trace: &[u8], fault: &str) -> Vec<u8>
 // Only the Release, Git and SDK commands are doubled. No Lake or compiler
 // executable exists in this fixture, including for key misses.
 fn restore_compiler_files() {
-    for case in [
+    let cases = [
         "cold",
         "sparse-root",
         "warm",
@@ -3416,7 +3416,13 @@ fn restore_compiler_files() {
         "previous-source",
         "verified-no-v2",
         "bad-file",
-    ] {
+    ];
+    for (case, trace_read) in cases.into_iter().map(|case| (case, false)).chain([
+        ("cold", true),
+        ("promoted", true),
+        ("named-published", true),
+        ("unknown-final-root", true),
+    ]) {
         let d = fixture("restore-exact");
         d.file("Trureturing.lean", "");
         d.file("lean-toolchain", "leanprover/lean4:v4.35.0\n");
@@ -3581,6 +3587,9 @@ fn restore_compiler_files() {
         };
         let cache = matches!(case, "warm" | "damaged-cache");
         let mut restore = command(&d, "module-shard-recovery");
+        if trace_read {
+            restore.env("LEAN_MODULE_READ_TRACE", "1");
+        }
         if scoped {
             restore.env("LEAN_COMPILER_WORKSPACE", if case == "wrong-workspace" { "portable" } else { "comparison" });
         }
@@ -3626,6 +3635,8 @@ fn restore_compiler_files() {
         );
         let received = if staged && !matches!(case, "wrong-index" | "corrupt-index" | "wrong-workspace" | "wrong-workspace-index") {
             format!("candidate_sha256={digest}\n")
+        } else if trace_read && !staged && valid {
+            format!("published_sha256={digest}\n")
         } else {
             String::new()
         };

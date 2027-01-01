@@ -371,6 +371,7 @@ pub(crate) mod runtime {
             write_compiler_member,
         },
     };
+    use crate::staged_compiler::finish_published;
     use crate::staged_compiler::runtime::{Observer, digest, staged_index, truthy};
     use serde_json::{Value, json};
     use std::{
@@ -386,8 +387,12 @@ pub(crate) mod runtime {
     // lean_module_remote.published accepts only a promoted Release. Keep
     // #631's label, marker, historical ref and source checks. The index cache
     // carries bytes only and never supplies the authoritative digest.
-    // verus-boundary ccc102ef6dc8ca5bf44fe9e2a0ba3614a9d95cd2df00ad305a5a0e67d59a71dc Parse compiler coordinates and authenticate the exact promoted index.
-    fn published_index(observer: &Observer, tag: &str) -> Result<Option<Value>> {
+    // verus-boundary 7aa16d741d9c1bb4b2e46c0c5f0e0e8622deaed28807b4a2037108087cfe19e8 Retain the digest used by Observer::index after authenticating the promoted index and its coordinates.
+    fn published_index(
+        observer: &Observer,
+        tag: &str,
+        published_digest: &mut Option<String>,
+    ) -> Result<Option<Value>> {
         let source = tag
             .get(13..53)
             .filter(|s| crate::publication_policy::compiler_tag(tag.as_bytes(), s.as_bytes()))
@@ -401,6 +406,7 @@ pub(crate) mod runtime {
         let address = digest(asset).ok_or("invalid module index metadata")?;
         let index = observer.index(tag, asset, address)?;
         check_index_identity(&index, tag, source, "compiler")?;
+        *published_digest = Some(address.to_owned());
         Ok(Some(index))
     }
 
@@ -445,6 +451,7 @@ pub(crate) mod runtime {
 
     struct Recovery<'a> {
         observer: Observer<'a>,
+        published_digest: Option<String>,
         tag: &'a str,
         staged: bool,
         roots: &'a [OsString],
@@ -456,9 +463,9 @@ pub(crate) mod runtime {
         fn staged(&mut self) -> Result<Option<Value>> {
             staged_index(&mut self.observer, self.tag)
         }
-        // verus-boundary 6798b6de3890808c5a1e03cddf8fd16131a783a6dac004dae2d7374f2413c309 Pass the bound tag and Release observer to the published index adapter.
+        // verus-boundary 887e64c998a8be8f572a216765141ecb7eb11c54f3b8864620b96c65d8ef647b Pass the bound tag and Release observer to the published index adapter.
         fn published(&mut self) -> Result<Option<Value>> {
-            published_index(&self.observer, self.tag)
+            published_index(&self.observer, self.tag, &mut self.published_digest)
         }
 
         // verus-boundary a6f6f880dd44d9cb59ad8f5b159cd5972b66bb5b554a3fa9c2cdcf7d71acb15c Forward the process observation setting to the exact reader.
@@ -557,7 +564,7 @@ pub(crate) mod runtime {
         }
     }
 
-    // verus-boundary aa22eea35bc97c4b870df9a69b2d7992bfc54b427bb77ec21e4ae898ab6680dc Decode OS arguments and the target file, supply sorted distinct notice names, and open the bound Release observer.
+    // verus-boundary 1d763fc7bd1c8d423159113e22484c45c90e74c8612b5cdc9895f72d84638c5a Decode OS inputs, open the bound observer and pass its published index address and the exact recovery status to finish_published.
     fn command(args: &[OsString]) -> Result<u8> {
         let [entry, kind, staged, version, mode, file] = args else {
             return Err("expected restore KIND STAGED VERSION MODE TARGETS".into());
@@ -586,11 +593,18 @@ pub(crate) mod runtime {
         crate::publication_policy::check_compiler_workspace_address(tag)?;
         let mut io = Recovery {
             observer: Observer::start(Path::new("."))?,
+            published_digest: None,
             tag,
             staged,
             roots: &roots,
         };
-        restore_published(&mut io, staged, &notice_roots)
+        let code = restore_published(&mut io, staged, &notice_roots)?;
+        finish_published(
+            &io.observer,
+            code,
+            std::env::var("LEAN_MODULE_READ_TRACE").as_deref() == Ok("1"),
+            io.published_digest.as_deref(),
+        )
     }
 
     // verus-boundary 9b8b1d204a9eb483733f125b929eb23dbaa2e282a2fef702a90996a48f775db0 Write the CLI diagnostic to stderr and expose the reader status as a process exit code.
