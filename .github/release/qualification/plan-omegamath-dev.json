@@ -1,7 +1,7 @@
 {
   "repository": "the-omega-institute/lean-build-cache",
-  "source": "c130e6e0d56746b6aae3dc439ef388db9bfabc24",
-  "tree": "dfcbe2f924d5a7bc27d4f702c82ece1184c05949",
+  "source": "87874ca4966c8d216b0a2ba2bc6c761220ba8d8d",
+  "tree": "9f6d339b11d1045554ed6bd8737955f5d6bb2f18",
   "binding": {
     "repository": "the-omega-institute/omegamath",
     "branch": "dev"
