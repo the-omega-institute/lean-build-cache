@@ -939,6 +939,7 @@
             "compiler_keys::runtime::dependency_order_checks_all_missing_edges_before_cycles",
             "compiler_keys::runtime::package_pin_uses_full_lock_for_custom_or_any_unknown_import",
             "compiler_alias::runtime::tests::only_complete_published_replay_replaces_a_miss",
+            "compiler_alias::runtime::tests::resource_replay_preserves_lock_and_strong_inputs",
             "compiler_alias::runtime::tests::alias_preserves_every_field_except_the_direct_spelling",
             "compiler_alias::runtime::tests::physical_packages_and_peeled_tag_must_match",
             "compiler_keys::runtime::matrix_checkout_reads_graph_then_environment_and_returns_native_modules",
