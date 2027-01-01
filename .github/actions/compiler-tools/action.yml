@@ -7,6 +7,9 @@ inputs:
   seed:
     description: Save the verified distribution after a miss
     default: 'false'
+  shard_stager:
+    description: Install the pinned stager for coherent compiler shard publication
+    default: 'false'
 runs:
   using: composite
   steps:
@@ -34,11 +37,11 @@ runs:
       shell: sh
       run: |
         set -eu
-        tag=compiler-tools-v0.3.14
+        tag=compiler-tools-v0.3.15
         repo=the-omega-institute/lean-build-cache
-        source_commit=82843b89adc601305cd7fad74ea4a865aa4d9de8
+        source_commit=8434d7b7605402654f7a8fbea58d70318ec1d02f
         bundle=lean-build-cache-main-linux-x86_64
-        versions_sha256=18e38fdb871c334a7972e6d08de8b5146a5bdae2906eb103756af423d885458b
+        versions_sha256=51f50919eae58dd606ba419967e494bbbf7a5d7b4006ebf6e83b6b122ff434c8
         base="https://github.com/$repo/releases/download/$tag"
         dest="$RUNNER_TEMP/target/release"
         work=$(mktemp -d "$RUNNER_TEMP/compiler-tools.XXXXXXXX")
@@ -129,3 +132,12 @@ runs:
       with:
         key: ${{ steps.keys.outputs.lean }}
         path: lean-4.35.0-linux.tar.zst
+    - name: Install the shard asset stager
+      if: inputs.shard_stager == 'true'
+      shell: sh
+      run: |
+        p="$RUNNER_TEMP/chrono-host-release"
+        curl -fsSL https://github.com/chrono-harness/chrono-harness-host-release/releases/download/v0.2.3/chrono-host-release-linux-x86_64 -o "$p"
+        printf '%s  %s\n' 45232ab08d436592491785951244db3574dfe4e1b8e240eae15c778f6a3b9c50 "$p" | sha256sum -c -
+        chmod 0555 "$p"
+        printf 'TRURETURING_COMPILER_SHARD_STAGER=%s\n' "$p" >> "$GITHUB_ENV"

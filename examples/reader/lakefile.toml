@@ -1,5 +1,5 @@
 name = "reader"
-defaultTargets = ["Core", "Entry", "Side"]
+defaultTargets = ["Core", "Entry", "Side", "Branch", "Join"]
 
 [[lean_lib]]
 name = "Core"
@@ -9,3 +9,9 @@ name = "Entry"
 
 [[lean_lib]]
 name = "Side"
+
+[[lean_lib]]
+name = "Branch"
+
+[[lean_lib]]
+name = "Join"

@@ -1053,6 +1053,38 @@
       }
     },
     {
+      "path": "examples/reader/Branch.lean",
+      "owner": "host",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/ci-compiler-release-writer.yml"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/ci-lean-generation-compile.yml"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/ci-lean-module-publication.yml"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/ci-lean-module-verify.yml"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:examples/reader/Join.lean"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
       "path": "examples/reader/Core.lean",
       "owner": "host",
       "surface": "product",
@@ -1077,6 +1109,10 @@
         {
           "kind": "runtime-input",
           "to": "file:examples/reader/Entry.lean"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:examples/reader/Branch.lean"
         }
       ],
       "verification": {
@@ -1086,6 +1122,38 @@
     },
     {
       "path": "examples/reader/Entry.lean",
+      "owner": "host",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/ci-compiler-release-writer.yml"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/ci-lean-generation-compile.yml"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/ci-lean-module-publication.yml"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/ci-lean-module-verify.yml"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:examples/reader/Join.lean"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "examples/reader/Join.lean",
       "owner": "host",
       "surface": "product",
       "cost": "unmeasured",
