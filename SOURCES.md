@@ -125,7 +125,7 @@ Ordinary compiler DAGs with missing or false `coherent` follow the
 in Rust when a [worker snapshot](https://github.com/the-omega-institute/trureturing-tools/blob/865a9dbfa61b368ce78cde0dca1eda9e8f088400/tools/scripts/worktree/lean_module_dag.py#L177-L213)
 is present. Any of `environment`, `files` or `modules` starts validation,
 including null or incomplete input. The checkout still handles layouts
-without any snapshot fields, plans without a DAG, and snapshots with
+without any snapshot fields and snapshots with
 [extra or shared build directories](https://github.com/the-omega-institute/trureturing-tools/blob/865a9dbfa61b368ce78cde0dca1eda9e8f088400/tools/scripts/worktree/lean_module_cache.py#L210-L252).
 `assigned_units.rs` restores [owned members and rebuilds misses](https://github.com/the-omega-institute/trureturing-tools/blob/865a9dbfa61b368ce78cde0dca1eda9e8f088400/tools/scripts/worktree/lean_module_dag.py#L473-L604).
 `module_promotion.rs` preserves the [split address](https://github.com/the-omega-institute/trureturing-tools/blob/865a9dbfa61b368ce78cde0dca1eda9e8f088400/tools/scripts/worktree/lean_module_remote.py#L1077-L1089)
@@ -138,6 +138,29 @@ The proof models the observed snapshot, receipt,
 free space, Lake, filesystem and publication results. Native adapters supply
 those observations and encode the worker counters.
 [Tools license, Apache-2.0](https://github.com/the-omega-institute/trureturing-tools/blob/865a9dbfa61b368ce78cde0dca1eda9e8f088400/LICENSE)
+
+For [#96](https://github.com/the-omega-institute/lean-build-cache/issues/96),
+the same Tools revision and Apache-2.0 license apply to the ordinary
+[matrix worker](https://github.com/the-omega-institute/trureturing-tools/blob/865a9dbfa61b368ce78cde0dca1eda9e8f088400/tools/scripts/worktree/lean_module_cache.py#L960-L1097).
+The existing batch accepts typed compiler plans. An absent `compiler_dag`
+selects this path only when `legacy` is absent or null and the checkout lacks
+the [overlay marker](https://github.com/the-omega-institute/trureturing-tools/blob/865a9dbfa61b368ce78cde0dca1eda9e8f088400/tools/scripts/worktree/lean_module_cache.py#L49-L148)
+observed by `source_graph.rs`. A present null DAG still goes through the
+original launcher. A plan without `kind` still fails batch admission.
+
+| Rust file | Original behavior and verification scope |
+| --- | --- |
+| `compiler_pending.rs` | After assignment, installation and output checks, recheck plan identity. Apply the [256 lane limit](https://github.com/the-omega-institute/trureturing-tools/blob/865a9dbfa61b368ce78cde0dca1eda9e8f088400/tools/scripts/worktree/lean_module_remote.py#L308-L327) before the timeout and receipt reads. Use the existing duplicate-rejecting decoder for the [bounded worker reads](https://github.com/the-omega-institute/trureturing-tools/blob/865a9dbfa61b368ce78cde0dca1eda9e8f088400/tools/scripts/worktree/lean_generation_index.py#L24-L35). Expand splits, compare checkout, read the specified base and resolve completed rows in that order. Keep the [partial index](https://github.com/the-omega-institute/trureturing-tools/blob/865a9dbfa61b368ce78cde0dca1eda9e8f088400/tools/scripts/worktree/lean_module_cache.py#L666-L668) across groups even after low-space eviction. Checkpoint counts after saving the entire group. |
+| `compiler_keys.rs`, `source_graph.rs` | Recompute [checkout targets](https://github.com/the-omega-institute/trureturing-tools/blob/865a9dbfa61b368ce78cde0dca1eda9e8f088400/tools/scripts/worktree/lean_module_cache.py#L327-L426) with the compiled package settings and compare every row, omitting only the planned top-level `shard`. Reads follow the existing Rust graph order. Error order among simultaneous failures in multiple packages can differ from Python set iteration. |
+| `module_promotion.rs` | Resolve the [explicit base](https://github.com/the-omega-institute/trureturing-tools/blob/865a9dbfa61b368ce78cde0dca1eda9e8f088400/tools/scripts/worktree/lean_module_remote.py#L783-L808) in the configured repository. An invalid index cache entry falls back to the same Release asset. [Restore](https://github.com/the-omega-institute/trureturing-tools/blob/865a9dbfa61b368ce78cde0dca1eda9e8f088400/tools/scripts/worktree/lean_module_cache.py#L755-L830) matching members from partial rows first, then request only missing members from the base. Preserve physical owners. A failed selected archive stops the batch. The current Rust transport, ref checks and published-owner requirements apply. |
+| `assigned_units.rs` | Reuse the bound Lake launcher. Only terminal missing roots are passed for this ordinary path. The [incremental regression](https://github.com/the-omega-institute/trureturing-tools/blob/579eb97458c8ea2f1eb3b3571cae19fe3ba8cb1d/tools/scripts/worktree/test_lean_module_cache.py#L795-L822) supplies the A, B and C reuse pattern. The checkout test uses the deployed revision's effective lock projection for its actual keys. |
+
+The worker proof covers selection, call order, error propagation, missing
+roots and counters over observed results. Its assumptions include ordered
+JSON and set iteration, native encoding and decoding, checkout observations,
+archive and cache transports, installation, file operations and process
+results. A completed-group receipt skips that group without downloading its
+payload. The batch receipt alone cannot certify payload recovery.
 
 The strict publication proof covers decisions over observed worker exits,
 read progress, frame selection and install outcomes. Its external assumptions

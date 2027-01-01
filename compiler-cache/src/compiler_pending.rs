@@ -144,6 +144,20 @@ pub(crate) mod runtime {
         spec fn batch_json(completed:Seq<usize>)->Self;
         fn completed_lanes(completed:&Vec<usize>)->(r:Self) ensures r==Self::batch_json(completed@);
         spec fn boolean(&self)->Option<bool>;
+        spec fn null(&self)->bool;
+        spec fn matrix_decoded(bytes:Seq<u8>)->Checked<Self,Self>;
+        spec fn partial_empty()->Self;
+        spec fn request_data(modules:Self,targets:Map<Name,Self>)->Self;
+        fn partial_index()->(p:Self) ensures p==Self::partial_empty();
+        fn checkout_query(modules:&Self,targets:Self::Rows)->(q:Self) ensures q==Self::request_data(*modules,Self::table(&targets));
+        fn uncovered<'a>(scope:&Needed<'a>,installed:&Vec<String>)->(r:Vec<&'a str>)
+            ensures r.deep_view()==Self::sorted_units(scope.deep_view().difference(installed.deep_view().to_set())),
+                r.deep_view().to_set()==scope.deep_view().difference(installed.deep_view().to_set()),r.deep_view().no_duplicates();
+        fn except<'a>(keys:&Needed<'a>,deps:&Needed<'a>)->(r:Vec<&'a str>)
+            ensures r.deep_view()==Self::sorted_units(keys.deep_view().difference(deps.deep_view())),
+                r.deep_view().to_set()==keys.deep_view().difference(deps.deep_view()),r.deep_view().no_duplicates();
+        fn decode_unique(bytes:&[u8])->(v:Checked<Self,Self>) ensures v==Self::matrix_decoded(bytes@);
+        fn is_null_value(&self)->(b:bool) ensures b==self.null();
         fn as_mode(&self)->(r:Option<bool>) ensures r==self.boolean();
         fn requested_set(xs:&Vec<usize>)->(r:BTreeSet<usize>) ensures r@==xs@.to_set();
         fn last_lane(keys:&BTreeSet<usize>)->(r:Option<usize>) ensures match r{None=>keys@.len()==0,Some(n)=>keys@.contains(n) && forall|k:usize| #[trigger] keys@.contains(k)==> k<=n};
@@ -356,6 +370,12 @@ pub(crate) mod runtime {
         fn error(s: &'static str) -> Self::Fault;
         fn completed_lanes(completed: &Vec<usize>) -> Self;
         fn as_mode(&self) -> Option<bool>;
+        fn is_null_value(&self) -> bool;
+        fn decode_unique(bytes: &[u8]) -> Checked<Self, Self>;
+        fn partial_index() -> Self;
+        fn checkout_query(modules: &Self, targets: Self::Rows) -> Self;
+        fn uncovered<'a>(scope: &Needed<'a>, installed: &Vec<String>) -> Vec<&'a str>;
+        fn except<'a>(keys: &Needed<'a>, deps: &Needed<'a>) -> Vec<&'a str>;
         fn requested_set(xs: &Vec<usize>) -> BTreeSet<usize>;
         fn last_lane(keys: &BTreeSet<usize>) -> Option<usize>;
         fn worker_result(saved: usize) -> Self;
@@ -451,6 +471,31 @@ pub(crate) mod runtime {
 
     #[cfg(not(verus_keep_ghost))]
     impl PendingValue for Value {
+        // verus-boundary 47db52fff6e1421ce934ccd017b677680a3b7849c048df3f27aa45ba5546e270 Serialize the empty compiler partial index in its original four-field wire shape.
+        fn partial_index() -> Self {
+            json!({"schema":"lean-module-shards-v1","kind":"compiler","targets":{},"shards":{}})
+        }
+        // verus-boundary f43d118759adba33743fb6899eca1bffff254355ed099193cc3932708bbd4043 Serialize the provided module and target maps without selecting or changing their contents.
+        fn checkout_query(modules: &Self, targets: Self::Rows) -> Self {
+            json!({"modules":modules,"targets":targets})
+        }
+        // verus-boundary 37c6bc151187e123d0124a74660897999ed15ee924bfebb637033ee7ed225053 Collect the standard library set difference from the owned string list, in ascending key order.
+        fn uncovered<'a>(scope: &Needed<'a>, installed: &Vec<String>) -> Vec<&'a str> {
+            let prior = installed.iter().map(String::as_str).collect::<BTreeSet<_>>();
+            scope.iter().copied().filter(|name| !prior.contains(name)).collect()
+        }
+        // verus-boundary d10b135c787f760919bcfa83a2cc864c3867029b08695c58aa3d706ac49b372f Collect the standard library BTreeSet difference in ascending key order.
+        fn except<'a>(keys: &Needed<'a>, deps: &Needed<'a>) -> Vec<&'a str> {
+            keys.difference(deps).copied().collect()
+        }
+        // verus-boundary 4d4faf5704a1fd058f8c97158d5cf4e1339c2c236d335048e456ba9f3e40ef47 Bind the existing duplicate-rejecting generation JSON decoder to the observed wire bytes.
+        fn decode_unique(bytes: &[u8]) -> Result<Self> {
+            crate::sparse_manifest::runtime::decode(bytes)
+        }
+        // verus-boundary 72e35d514239a88aeb6c6d6b1478385857e3ccf3302f5a82c1f747ad77089c8d Observe the explicit serde_json null variant, independently of field presence.
+        fn is_null_value(&self) -> bool {
+            self.is_null()
+        }
         type Fault = Box<dyn std::error::Error>;
         type Rows = Rows;
         // verus-boundary 9544c8663ae7478329af2dfe2cababc45a61eb318481ed0353d8db4ed12813f8 Serialize the supplied lane sequence in its original order under the lanes field.
@@ -922,9 +967,13 @@ pub(crate) mod runtime {
     verus! {
     type Selected=BTreeMap<String,(String,String)>;
     enum Observation<V:PendingValue> {
+        Overlay(bool),
         Plan(Seq<u8>,Checked<V,(String,V)>),
         Timeout(Option<Vec<u8>>),
         Raw(Seq<u8>,Checked<V,V>),
+        MatrixFile(Seq<u8>,Checked<V,V>),
+        Projection(V,Checked<V,V>),
+        Base(Name,Checked<V,V>),
         Checked(V,Seq<u8>,Checked<V,V>),
         Assignment(Seq<u8>,Checked<V,Vec<usize>>),
         Metadata(Name,Checked<V,(bool,bool)>),
@@ -3004,6 +3053,9 @@ pub(crate) mod runtime {
         Clear(Seq<String>,V,Checked<V,()>),
         Checkpoint(L,CountsForLane,Checked<V,()>),
         Report(CountsForLane,Checked<V,()>),
+        RecoverMatrix(Name,V,V,Checked<V,Vec<String>>),
+        CompileMatrix(V,Seq<Name>,Checked<V,()>),
+        SaveMatrix(V,V,Name,L,Checked<V,V>),
     }
     type PublishedSteps<V,I>=Seq<PublishStep<V,<I as Publication<V>>::Archive,<I as Publication<V>>::Arg>>;
 
@@ -5139,6 +5191,12 @@ pub(crate) mod runtime {
     #[cfg(verus_keep_ghost)]
     verus! {
     trait HistoricalPublication<V:PendingValue>:Publication<V> {
+        fn recover_matrix(&mut self,source:&str,index:&V,query:&V)->(r:Checked<V,Vec<String>>)
+            ensures final(self).steps()==old(self).steps().push(PublishStep::RecoverMatrix(source@,*index,*query,r));
+        fn compile_matrix(&mut self,modules:&V,roots:&Vec<String>)->(r:Checked<V,()>)
+            ensures final(self).steps()==old(self).steps().push(PublishStep::CompileMatrix(*modules,roots.deep_view(),r));
+        fn save_matrix(&mut self,plan:&V,modules:&V,group:&String,lane:&Self::Arg)->(r:Checked<V,V>)
+            ensures final(self).steps()==old(self).steps().push(PublishStep::SaveMatrix(*plan,*modules,group@,*lane,r));
         fn prepare_output(&mut self,dir:&Self::Arg)->(r:Checked<V,()>)
             ensures final(self).steps()==old(self).steps().push(PublishStep::Output(*dir,r));
         fn validate(&mut self,plan:&V,raw:&V)->(r:Checked<V,V>)
@@ -5160,6 +5218,9 @@ pub(crate) mod runtime {
 
     #[cfg(not(verus_keep_ghost))]
     trait HistoricalPublication<V: PendingValue>: Publication<V> {
+        fn recover_matrix(&mut self, source: &str, index: &V, query: &V) -> Checked<V, Vec<String>>;
+        fn compile_matrix(&mut self, modules: &V, roots: &Vec<String>) -> Checked<V, ()>;
+        fn save_matrix(&mut self, plan: &V, modules: &V, group: &String, lane: &Self::Arg) -> Checked<V, V>;
         fn prepare_output(&mut self, dir: &Self::Arg) -> Checked<V, ()>;
         fn validate(&mut self, plan: &V, raw: &V) -> Checked<V, V>;
         fn install_old(&mut self, archive: &Self::Archive, modules: &V, installed: &mut Vec<String>, members: &[String]) -> Checked<V, usize>;
@@ -5172,6 +5233,18 @@ pub(crate) mod runtime {
 
     #[cfg(not(verus_keep_ghost))]
     impl HistoricalPublication<Value> for Published {
+        // verus-boundary 96ae0aa0849dd07a78d1d2618ea8330a9461f355aa1dffc5bb916c5e6d375721 Forward the exact index and scoped request to the ordinary physical compiler reader.
+        fn recover_matrix(&mut self, source: &str, index: &Value, query: &Value) -> Result<Vec<String>> {
+            crate::module_promotion::runtime::restore_matrix(source, index, query)
+        }
+        // verus-boundary ddf82ee5d560aa0eef18237ada1c3d7df34c2cf4b28c8ebe0521af8f4e66cb61 Bind the native process status to the original Lake root batcher on the supplied checkout.
+        fn compile_matrix(&mut self, modules: &Value, roots: &Vec<String>) -> Result<()> {
+            crate::assigned_units::runtime::build_roots(modules, roots, std::process::Command::status)
+        }
+        // verus-boundary 6ba322e4a78d2034e7f574b73604a5f8a8c3cc0365225eebbfacd98b759b2fbf Pass the physical group and lane to the checked matrix publisher.
+        fn save_matrix(&mut self, plan: &Value, modules: &Value, group: &String, lane: &OsString) -> Result<Value> {
+            crate::module_promotion::runtime::publish_matrix_group(plan, modules, group, lane)
+        }
         // verus-boundary b78c75ae263674493cd548dde23df6e07b51c9fbbccf1499cb5c149238d9ebb9 Create the lane output directory through the original recursive mkdir operation.
         fn prepare_output(&mut self, dir: &OsString) -> Result<()> {
             Ok(std::fs::create_dir_all(dir)?)
@@ -5531,6 +5604,586 @@ pub(crate) mod runtime {
         restore_historical_lane(&plan, &input.source, raw, modules, arg, dir, &pending, publisher)
     }
 
+    // Keep a distinct partial index. A split saved during this lane changes
+    // its owners without changing the checkout keys or the original assignment.
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn add_targets<V:PendingValue>(targets:&V,group:Name,left:Seq<&str>,current:V)->Checked<V,V>
+        decreases left.len()
+    {
+        if left.len()==0 {Ok(current)}
+        else {let name=left[0]@;
+            match targets.item(name) {
+                None=>Err(V::message("unknown compiler prerequisite"@)),
+                Some(row)=>add_targets(targets,group,left.drop_first(),
+                    current.set_json(name,row.set_json("shard"@,V::string_value(group)))),
+            }
+        }
+    }
+    spec fn added_parts<V:PendingValue>(targets:&V,left:Items<V>,current:V)->Checked<V,V>
+        decreases left.len()
+    {
+        if left.len()==0 {Ok(current)}
+        else {let (group,row)=left[0];
+            match parsed(row.at("members"@)){
+                Err(e)=>Err(e),
+                Ok(names)=>match add_targets(targets,group@,names,*current.at("targets"@)){
+                    Err(e)=>Err(e),
+                    Ok(t)=>{
+                        let p=current.set_json("targets"@,t);
+                        added_parts(targets,left.drop_first(),p.set_json("shards"@,p.at("shards"@).set_json(group@,*row)))
+                    }
+                }
+            }
+        }
+    }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        add_targets(targets,group@,members@,*old(current))==match out{Err(e)=>Err(e),Ok(())=>Ok(*final(current))},
+    ))]
+    fn index_members<V: PendingValue>(
+        targets: &V, group: &String, members: &[&str], current: &mut V,
+    ) -> Checked<V,()> {
+        let mut left = members;
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant add_targets(targets,group@,left@,*current)==add_targets(targets,group@,members@,*old(current)),
+            decreases left.len(),
+        ))]
+        while !left.is_empty() {
+            #[cfg(verus_keep_ghost)]
+            proof! {reveal_with_fuel(add_targets,2);}
+            let name = left[0];
+            let Some(row) = targets.lookup(name) else {
+                return Err(V::error("unknown compiler prerequisite"));
+            };
+            let mut target = row.copy_json();
+            *target.edit("shard") = V::address(group);
+            *current.edit(name) = target;
+            left = &left[1..];
+        }
+        Ok(())
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        out==added_parts(targets,V::ordered(parts),current),
+    ))]
+    fn index_parts<'a,V: Entries<'a>>(
+        targets: &V, parts: &'a V::Rows, current: V,
+    ) -> Checked<V,V> {
+        let mut index = current;
+        let mut it = V::entries(parts);
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant added_parts(targets,V::remaining(&it),index)==added_parts(targets,V::ordered(parts),current),
+            decreases V::remaining(&it).len(),
+        ))]
+        loop {
+            #[cfg(verus_keep_ghost)]
+            proof! {reveal_with_fuel(added_parts,2);}
+            let Some((group,row)) = V::next(&mut it) else { return Ok(index) };
+            let members = names(row.field("members"))?;
+            index_members(targets, group, &members, index.edit("targets"))?;
+            *index.edit("shards").edit(group.as_str()) = row.copy_json();
+        }
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn direct_parents<V:PendingValue>(targets:&V,left:Seq<&str>,seen:Set<Name>)->Result<Set<Name>,V::Fault>
+        decreases left.len()
+    {
+        if left.len()==0 {Ok(seen)}
+        else {match parsed(targets.at(left[0]@).at("deps"@)){
+            Err(e)=>Err(e),
+            Ok(deps)=>direct_parents(targets,left.drop_first(),seen.union(labels(deps).to_set())),
+        }}
+    }
+    spec fn terminal_choice<V:PendingValue>(targets:&V,missing:Seq<&str>)->Checked<V,Seq<Name>>{
+        match direct_parents(targets,missing,Set::empty()){
+            Err(e)=>Err(e),
+            Ok(parents)=>Ok(V::sorted_units(labels(missing).to_set().difference(parents))),
+        }
+    }
+    }
+    // Only direct edges between missing modules remove a root. Lake builds
+    // their closure but the worker counts every miss, not just the roots.
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        terminal_choice(targets,missing@)==match out{Err(e)=>Err(e),Ok(roots)=>Ok(roots.deep_view())},
+    ))]
+    fn terminal_roots<V: PendingValue>(targets: &V, missing: &Vec<&str>) -> Checked<V,Vec<String>> {
+        let mut parents = Needed::new();
+        let mut left = missing.as_slice();
+        #[cfg(verus_keep_ghost)]
+        proof! {vstd::assert_sets_equal!(parents.deep_view(),Set::<Name>::empty());}
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant direct_parents(targets,left@,parents.deep_view())==direct_parents(targets,missing@,Set::empty()),
+            decreases left.len(),
+        ))]
+        while !left.is_empty() {
+            #[cfg(verus_keep_ghost)]
+            proof! {reveal_with_fuel(direct_parents,2);}
+            let deps = names(targets.field(left[0]).field("deps"))?;
+            V::merge(&mut parents,V::receipt_set(&deps));
+            left = &left[1..];
+        }
+        let roots = V::except(&V::receipt_set(missing),&parents);
+        #[cfg(verus_keep_ghost)]
+        proof! {vstd::assert_seqs_equal!(labels(roots@),roots.deep_view());}
+        Ok(V::owned_groups(roots))
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn matrix_scope<V:PendingValue>(plan:&V,key:Name)->Result<Set<Name>,V::Fault>{
+        match plan.at("targets"@).as_rows(){
+            None=>Err(V::message("expected compiler map"@)),
+            Some(ts)=>match parsed(plan.at("shards"@).at(key).at("members"@)){
+                Err(e)=>Err(e),Ok(roots)=>walk(V::table(ts),labels(roots),Set::empty()),
+            },
+        }
+    }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        matrix_scope(plan,key@)==match out{Err(e)=>Err(e),Ok(scope)=>Ok(scope.deep_view())},
+    ))]
+    fn group_imports<'a,V: PendingValue>(plan: &'a V, key: &str) -> Checked<V,Needed<'a>> {
+        let targets = rows(plan.field("targets"))?;
+        let roots = names(plan.field("shards").field(key).field("members"))?;
+        ancestors::<V>(targets,roots)
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn matrix_restore<V:PendingValue,I:HistoricalPublication<V>>(
+        source:Name,targets:&V,modules:&V,index:&V,scope:Set<Name>,names:Seq<String>,
+        prefix:PublishedSteps<V,I>,log:PublishedSteps<V,I>,out:Checked<V,Seq<String>>)->bool{
+        let remaining=V::sorted_units(scope.difference(names.map_values(|name:String|name@).to_set()));
+        if remaining.len()==0 {log==prefix && out==Ok(names)}
+        else {
+            exists|xs:Seq<&str>| labels(xs)==remaining && match #[trigger] group_table(targets,xs,Map::empty()) {
+                Err(e)=>log==prefix && out==Err(e),
+                Ok(query)=>log.len()==prefix.len()+1 && log==prefix.push(log.last()) && match log.last(){
+                    PublishStep::RecoverMatrix(s,idx,q,r)=>s==source && idx==*index && q==V::request_data(*modules,query)
+                        && out==match r {Err(e)=>Err(e),Ok(delta)=>Ok(names+delta@)},
+                    _=>false,
+                },
+            }
+        }
+    }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        matrix_restore::<V,I>(source@,targets,modules,index,scope.deep_view(),installed@,old(io).steps(),final(io).steps(),
+            match out{Err(e)=>Err(e),Ok(done)=>Ok(done@)}),
+    ))]
+    fn restore_matrix_rows<V: PendingValue, I: HistoricalPublication<V>>(
+        source: &str, targets: &V, modules: &V, index: &V,
+        scope: &Needed<'_>, installed: Vec<String>, io: &mut I,
+    ) -> Checked<V,Vec<String>> {
+        let remaining = V::uncovered(scope,&installed);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            vstd::assert_seqs_equal!(installed@.map_values(|name:String|name@),installed.deep_view());
+            vstd::assert_seqs_equal!(labels(remaining@),remaining.deep_view());
+        }
+        if remaining.is_empty() { return Ok(installed) }
+        let query = V::checkout_query(modules,collect_shards(targets,&remaining)?);
+        let mut added = io.recover_matrix(source,index,&query)?;
+        let mut result = installed;
+        result.append(&mut added);
+        Ok(result)
+    }
+    struct Matrix<'a,V> {
+        source: &'a String,
+        plan: &'a V,
+        modules: &'a V,
+        base: Option<V>,
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn matrix_build<V:PendingValue,I:HistoricalPublication<V>>(targets:&V,modules:&V,scope:Set<Name>,names:Seq<String>,
+        prefix:PublishedSteps<V,I>,log:PublishedSteps<V,I>,out:Checked<V,(Seq<String>,usize)>)->bool {
+        let remaining=V::sorted_units(scope.difference(names.map_values(|name:String|name@).to_set()));
+        if remaining.len()==0 {log==prefix && out==Ok((names,0usize))}
+        else { exists|xs:Seq<&str>| labels(xs)==remaining && match #[trigger] terminal_choice(targets,xs){
+            Err(e)=>log==prefix && out==Err(e),
+            Ok(roots)=>log.len()==prefix.len()+1 && log==prefix.push(log.last()) && match log.last(){
+                PublishStep::CompileMatrix(m,rs,r)=>m==*modules && rs==roots && match r {
+                    Err(e)=>out==Err(e),
+                    Ok(())=>out matches Ok((all,n)) && n==xs.len() && all.map_values(|name:String|name@)==names.map_values(|name:String|name@)+remaining,
+                },
+                _=>false,
+            },
+        }}
+    }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        matrix_build::<V,I>(targets,modules,scope.deep_view(),installed@,old(io).steps(),final(io).steps(),
+            match out{Err(e)=>Err(e),Ok((xs,count))=>Ok((xs@,count))}),
+    ))]
+    fn build_matrix_missing<V:PendingValue,I:HistoricalPublication<V>>(
+        targets:&V, modules:&V, scope:&Needed<'_>, installed:Vec<String>, io:&mut I,
+    ) -> Checked<V,(Vec<String>,usize)> {
+        let missing = V::uncovered(scope,&installed);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            vstd::assert_seqs_equal!(installed@.map_values(|name:String|name@),installed.deep_view());
+            vstd::assert_seqs_equal!(labels(missing@),missing.deep_view());
+        }
+        if missing.is_empty() { return Ok((installed,0)) }
+        let roots = terminal_roots(targets,&missing)?;
+        io.compile_matrix(modules,&roots)?;
+        let count = missing.len();
+        let mut added = V::owned_groups(missing);
+        let mut result = installed;
+        result.append(&mut added);
+        #[cfg(verus_keep_ghost)]
+        proof! {vstd::assert_seqs_equal!(result@.map_values(|name:String|name@),installed.deep_view()+missing.deep_view());}
+        Ok((result,count))
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn matrix_after_partial<V:PendingValue,I:HistoricalPublication<V>>(
+        job:&Matrix<V>,scope:Set<Name>,a:Seq<String>,prior:PublishedSteps<V,I>,
+        log:PublishedSteps<V,I>,out:Checked<V,(Seq<String>,usize)>)->bool{
+        let targets=job.plan.at("targets"@);
+        match job.base {
+            None=>matrix_build::<V,I>(targets,job.modules,scope,a,prior,log,out),
+            Some(base)=>
+                (out matches Err(e) && matrix_restore::<V,I>(job.source@,targets,job.modules,&base,scope,a,prior,log,Err(e)))
+                || exists|b:Seq<String>,seen:PublishedSteps<V,I>| #[trigger] matrix_build::<V,I>(targets,job.modules,scope,b,seen,log,out)
+                    && matrix_restore::<V,I>(job.source@,targets,job.modules,&base,scope,a,prior,seen,Ok(b)),
+        }
+    }
+    spec fn matrix_inputs<V:PendingValue,I:HistoricalPublication<V>>(job:&Matrix<V>,idx:&V,key:Name,installed:Seq<String>,
+        initial:PublishedSteps<V,I>,log:PublishedSteps<V,I>,out:Checked<V,(Seq<String>,usize)>)->bool{
+        let targets=job.plan.at("targets"@);
+        match matrix_scope(job.plan,key){
+            Err(e)=>initial==log && out==Err(e),
+            Ok(scope)=>
+                (out matches Err(e) && matrix_restore::<V,I>(job.source@,targets,job.modules,idx,scope,installed,initial,log,Err(e)))
+                || exists|a:Seq<String>,prior:PublishedSteps<V,I>| #[trigger] matrix_after_partial::<V,I>(job,scope,a,prior,log,out) &&
+                    matrix_restore::<V,I>(job.source@,targets,job.modules,idx,scope,installed,initial,prior,Ok(a)),
+        }
+    }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        matrix_inputs::<V,I>(job,idx,key@,installed@,old(io).steps(),final(io).steps(),
+            match out{Err(e)=>Err(e),Ok((xs,count))=>Ok((xs@,count))}),
+    ))]
+    fn install_matrix<V:PendingValue,I:HistoricalPublication<V>>(
+        job:&Matrix<V>, idx:&V, key:&str, installed:Vec<String>, io:&mut I,
+    ) -> Checked<V,(Vec<String>,usize)> {
+        let scope = group_imports(job.plan,key)?;
+        let targets = job.plan.field("targets");
+        let source = job.source.as_str();
+        let names = restore_matrix_rows(source,targets,job.modules,idx,&scope,installed,io)?;
+        #[cfg(verus_keep_ghost)]
+        let prior: Ghost<PublishedSteps<V,I>> = verus_exec_expr!(Ghost(io.steps()));
+        let result = finish_matrix_inputs(job,&scope,names,io);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let value = match &result {Err(e)=>Err(*e),Ok((xs,count))=>Ok((xs@,*count))};
+            assert(matrix_scope(job.plan,key@)==Ok(scope.deep_view()));
+            assert(matrix_restore::<V,I>(job.source@,targets,job.modules,idx,scope.deep_view(),installed@,old(io).steps(),prior@,Ok(names@)));
+            assert(matrix_after_partial::<V,I>(job,scope.deep_view(),names@,prior@,io.steps(),value));
+            assert(exists|a:Seq<String>,seen:PublishedSteps<V,I>|
+                #[trigger] matrix_after_partial::<V,I>(job,scope.deep_view(),a,seen,io.steps(),value) &&
+                matrix_restore::<V,I>(job.source@,targets,job.modules,idx,scope.deep_view(),installed@,old(io).steps(),seen,Ok(a)));
+            assert(matrix_inputs::<V,I>(job,idx,key@,installed@,old(io).steps(),io.steps(),value));
+        }
+        result
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        matrix_after_partial::<V,I>(job,scope.deep_view(),names@,old(io).steps(),final(io).steps(),
+            match out{Err(e)=>Err(e),Ok((xs,count))=>Ok((xs@,count))}),
+    ))]
+    fn finish_matrix_inputs<V:PendingValue,I:HistoricalPublication<V>>(
+        job:&Matrix<V>, scope:&Needed<'_>, names:Vec<String>, io:&mut I,
+    ) -> Checked<V,(Vec<String>,usize)> {
+        let targets = job.plan.field("targets");
+        if let Some(base) = &job.base {
+            let all = restore_matrix_rows(job.source.as_str(),targets,job.modules,base,scope,names,io)?;
+            build_matrix_missing(targets,job.modules,scope,all,io)
+        } else {
+            build_matrix_missing(targets,job.modules,scope,names,io)
+        }
+    }
+
+    struct MatrixState<V> {
+        index: V,
+        installed: Vec<String>,
+        counts: CountsForLane,
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn matrix_saved<V:for<'a> Entries<'a>,I:HistoricalPublication<V>>(
+        job:&Matrix<V>,idx:V,names:Seq<String>,group:Name,lane:&I::Arg,dir:&I::Arg,
+        counts:CountsForLane,initial:PublishedSteps<V,I>,log:PublishedSteps<V,I>,out:Checked<V,MatrixState<V>>)->bool{
+        (out matches Err(e) && log==initial.push(PublishStep::Output(*dir,Err(e)))) ||
+        exists|result:Checked<V,V>|
+            #![trigger initial.push(PublishStep::Output(*dir,Ok(()))).push(PublishStep::SaveMatrix(*job.plan,*job.modules,group,*lane,result))] {
+            let start=initial.push(PublishStep::Output(*dir,Ok(())));
+            let prior=start.push(PublishStep::SaveMatrix(*job.plan,*job.modules,group,*lane,result));
+            match result {
+                Err(e)=>log==prior && out==Err(e),
+                Ok(rows)=>match rows.as_rows(){
+                    None=>log==prior && out==Err(V::message("expected compiler map"@)),
+                    Some(parts)=>if V::table(parts).len()+counts.1>usize::MAX {
+                        log==prior && out==Err(V::message("compiler worker count overflow"@))
+                    } else {match added_parts(job.plan.at("targets"@),V::ordered(parts),idx){
+                        Err(e)=>log==prior && out==Err(e),
+                        Ok(index)=>{
+                            let next=(counts.0,(V::table(parts).len()+counts.1) as usize);
+                            (out matches Err(e) && exists|after:Seq<String>| #[trigger] checkpointed::<V,I>(job.modules,dir,next,names,after,prior,log,Err(e)))
+                            || (out matches Ok(st) && st.index==index && st.counts==next &&
+                                checkpointed::<V,I>(job.modules,dir,next,names,st.installed@,prior,log,Ok(())))
+                        },
+                    }},
+                },
+            }
+        }
+    }
+
+    spec fn matrix_group<V:for<'a> Entries<'a>,I:HistoricalPublication<V>>(
+        job:&Matrix<V>,state:MatrixState<V>,group:Name,lane:&I::Arg,dir:&I::Arg,
+        initial:PublishedSteps<V,I>,log:PublishedSteps<V,I>,out:Checked<V,MatrixState<V>>)->bool{
+        (out matches Err(e) && matrix_inputs::<V,I>(job,&state.index,group,state.installed@,initial,log,Err(e))) ||
+        exists|xs:Seq<String>,n:usize,seen:PublishedSteps<V,I>| #[trigger] matrix_inputs::<V,I>(job,&state.index,group,
+            state.installed@,initial,seen,Ok((xs,n))) &&
+            if state.counts.0+n>usize::MAX {log==seen && out==Err(V::message("compiler worker count overflow"@))}
+            else {matrix_saved::<V,I>(job,state.index,xs,group,lane,dir,((state.counts.0+n) as usize,state.counts.1),seen,log,out)}
+    }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        matrix_saved::<V,I>(job,idx,names@,group@,lane,dir,counts,old(io).steps(),final(io).steps(),out),
+    ))]
+    fn save_matrix_group<V:for<'a> Entries<'a>,I:HistoricalPublication<V>>(
+        job:&Matrix<V>, idx:V, names:Vec<String>, group:&String, lane:&I::Arg, dir:&I::Arg,
+        counts:CountsForLane, io:&mut I,
+    ) -> Checked<V,MatrixState<V>> {
+        io.prepare_output(dir)?;
+        let published = io.save_matrix(job.plan,job.modules,group,lane)?;
+        let parts = rows(&published)?;
+        let saved = V::length(parts);
+        if saved > usize::MAX - counts.1 {
+            return Err(V::error("compiler worker count overflow"));
+        }
+        let index = index_parts::<V>(job.plan.field("targets"),parts,idx)?;
+        let counts = (counts.0,counts.1+saved);
+        let mut installed = names;
+        checkpoint_group(job.modules,dir,counts,&mut installed,io)?;
+        Ok(MatrixState {index,installed,counts})
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        matrix_group::<V,I>(job,state,group@,lane,dir,old(io).steps(),final(io).steps(),out),
+    ))]
+    fn run_matrix_group<V:for<'a> Entries<'a>,I:HistoricalPublication<V>>(
+        job:&Matrix<V>, state:MatrixState<V>, group:&String, lane:&I::Arg, dir:&I::Arg, io:&mut I,
+    ) -> Checked<V,MatrixState<V>> {
+        let (installed,compiled) = install_matrix(job,&state.index,group.as_str(),state.installed,io)?;
+        if compiled > usize::MAX-state.counts.0 {
+            return Err(V::error("compiler worker count overflow"));
+        }
+        save_matrix_group(job,state.index,installed,group,lane,dir,(state.counts.0+compiled,state.counts.1),io)
+    }
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn matrix_prefix<V:for<'a> Entries<'a>,I:HistoricalPublication<V>>(
+        job:&Matrix<V>,lane:&I::Arg,dir:&I::Arg,groups:Seq<Name>,initial:PublishedSteps<V,I>,
+        log:PublishedSteps<V,I>,idx:V,end:MatrixState<V>)->bool
+        decreases groups.len()
+    {
+        if groups.len()==0 {initial==log && end.index==idx && end.installed@.len()==0 && end.counts==(0usize,0usize)}
+        else {exists|prior:PublishedSteps<V,I>,state:MatrixState<V>|
+            matrix_prefix::<V,I>(job,lane,dir,groups.drop_last(),initial,prior,idx,state)
+            && #[trigger] matrix_group::<V,I>(job,state,groups.last(),lane,dir,prior,log,Ok(end))}
+    }
+    spec fn matrix_loop<V:for<'a> Entries<'a>,I:HistoricalPublication<V>>(
+        job:&Matrix<V>,lane:&I::Arg,dir:&I::Arg,groups:Seq<Name>,idx:V,initial:PublishedSteps<V,I>,
+        log:PublishedSteps<V,I>,out:Checked<V,()>)->bool {
+        (exists|prior:PublishedSteps<V,I>,end:MatrixState<V>|
+            #[trigger] matrix_prefix::<V,I>(job,lane,dir,groups,initial,prior,idx,end)
+            && log==prior.push(PublishStep::Report(end.counts,out)))
+        || (out matches Err(e) && exists|i:int,prior:PublishedSteps<V,I>,state:MatrixState<V>| 0<=i<groups.len() &&
+            #[trigger] matrix_prefix::<V,I>(job,lane,dir,groups.take(i),initial,prior,idx,state) &&
+            #[trigger] matrix_group::<V,I>(job,state,groups[i],lane,dir,prior,log,Err(e)))
+    }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        matrix_loop::<V,I>(job,lane,dir,groups.deep_view(),idx,old(io).steps(),final(io).steps(),out),
+    ))]
+    fn matrix_children<V:for<'a> Entries<'a>,I:HistoricalPublication<V>>(
+        job:&Matrix<V>, lane:&I::Arg, dir:&I::Arg, groups:&Vec<&String>, idx:V, io:&mut I,
+    ) -> Checked<V,()> {
+        let mut state = MatrixState { index:idx, installed:Vec::new(), counts:(0,0) };
+        let mut i = 0;
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant i<=groups.len(),matrix_prefix::<V,I>(job,lane,dir,groups.deep_view().take(i as int),old(io).steps(),io.steps(),idx,state),
+            decreases groups.len()-i,
+        ))]
+        while i < groups.len() {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(groups.deep_view().take(i+1).drop_last()==groups.deep_view().take(i as int));
+                assert(groups.deep_view().take(i+1).last()==groups.deep_view()[i as int]);
+            }
+            state = run_matrix_group(job,state,groups[i],lane,dir,io)?;
+            i += 1;
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {assert(groups.deep_view().take(i as int)==groups.deep_view());}
+        io.report(state.counts)
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn matrix_ready<V:for<'a> Entries<'a>,I:HistoricalPublication<V>>(
+        job:&Matrix<V>,lane:&I::Arg,dir:&I::Arg,groups:Seq<Name>,parts:&V::Rows,
+        prefix:PublishedSteps<V,I>,log:PublishedSteps<V,I>,out:Checked<V,()>)->bool {
+        if groups.len()==0 {log==prefix.push(PublishStep::Report((0usize,0usize),out))}
+        else {
+            (out matches Err(e) && log==prefix.push(PublishStep::Worker(Err(e)))) ||
+            match added_parts(job.plan.at("targets"@),V::ordered(parts),V::partial_empty()) {
+                Err(e)=>out==Err(e) && log==prefix.push(PublishStep::Worker(Ok(()))),
+                Ok(idx)=>matrix_loop::<V,I>(job,lane,dir,groups,idx,prefix.push(PublishStep::Worker(Ok(()))),log,out),
+            }
+        }
+    }
+    spec fn matrix_layout<V:for<'a> Entries<'a>,I:HistoricalPublication<V>>(
+        job:&Matrix<V>,original:&V,lane:usize,arg:&I::Arg,dir:&I::Arg,splits:&BTreeMap<String,V>,parts:&V::Rows,
+        prefix:PublishedSteps<V,I>,log:PublishedSteps<V,I>,out:Checked<V,()>)->bool {
+        match lane_scope(original,lane) {
+            Err(e)=>prefix==log && out==Err(e),
+            Ok((groups,_))=>match assigned_children(splits,groups,Seq::empty()){
+                Err(e)=>prefix==log && out==Err(e),
+                Ok(xs)=>match missing_children(job.plan,false,V::table(parts),xs,Seq::empty()){
+                    Err(e)=>prefix==log && out==Err(e),
+                    Ok(pending)=>matrix_ready::<V,I>(job,arg,dir,pending,parts,prefix,log,out),
+                },
+            }
+        }
+    }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        matrix_layout::<V,I>(job,original,lane,arg,dir,splits,parts,old(io).steps(),final(io).steps(),out),
+    ))]
+    fn run_matrix_lane<V:for<'a> Entries<'a>,I:HistoricalPublication<V>>(
+        job:&Matrix<V>, original:&V, lane:usize, arg:&I::Arg, dir:&I::Arg, splits:&BTreeMap<String,V>,
+        parts:&V::Rows, io:&mut I,
+    ) -> Checked<V,()> {
+        let (groups,_) = assigned_groups(original,lane)?;
+        let assigned = lane_children(splits,&groups)?;
+        let pending = pending_children(job.plan,false,parts,&assigned)?;
+        if pending.is_empty() {
+            return io.report((0,0));
+        }
+        io.authorize()?;
+        let index = index_parts::<V>(job.plan.field("targets"),parts,V::partial_index())?;
+        matrix_children(job,arg,dir,&pending,index,io)
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn matrix_base_read<V:PendingValue>(p:&V,prefix:Seq<Observation<V>>,log:Seq<Observation<V>>,out:Checked<V,Option<V>>)->bool {
+        match p.item("base_version"@){
+            None=>log==prefix && out==Err(V::message("missing compiler base version"@)),
+            Some(version)=>if version.null() {log==prefix && out==Ok(None)}
+                else {match version.as_name(){
+                    None=>log==prefix && out==Err(V::message("expected compiler name"@)),
+                    Some(v)=>if v@.len()==0 {log==prefix && out==Ok(None)}
+                        else { exists|r:Checked<V,V>| log==#[trigger] prefix.push(Observation::Base(v@,r)) &&
+                            out==match r {Err(e)=>Err(e),Ok(index)=>Ok(Some(index))} },
+                }},
+        }
+    }
+    spec fn matrix_after_expand<V:for<'a> Entries<'a>,I:HistoricalPublication<V>>(
+        input:&BatchPlan<V>,expanded:&V,lane:usize,arg:&I::Arg,dir:&I::Arg,splits:&BTreeMap<String,V>,
+        prefix:Seq<Observation<V>>,log:Seq<Observation<V>>,before:PublishedSteps<V,I>,after:PublishedSteps<V,I>,out:Checked<V,()>)->bool {
+        (out matches Err(e) && before==after && log==prefix.push(Observation::Projection(*expanded,Err(e))))
+        || exists|modules:V|
+            #![trigger prefix.push(Observation::Projection(*expanded,Ok(modules)))] { let seen=prefix.push(Observation::Projection(*expanded,Ok(modules)));
+            (out matches Err(e) && before==after && matrix_base_read(expanded,seen,log,Err(e))) ||
+            exists|base:Option<V>,next:Seq<Observation<V>>| #[trigger] matrix_base_read(expanded,seen,next,Ok(base)) &&
+                ((out matches Err(e) && before==after && exists|p:V| #[trigger] receipt_phase(expanded,None,next,log,&p,Err(e))) ||
+                 exists|p:V,parts:V::Rows| #[trigger] receipt_phase(expanded,None,next,log,&p,Ok(V::table(&parts))) &&
+                    #[trigger] matrix_layout::<V,I>(&Matrix{source:&input.source,plan:&p,modules:&modules,base},&input.plan,
+                        lane,arg,dir,splits,&parts,before,after,out))
+        }
+    }
+    spec fn matrix_work<V:for<'a> Entries<'a>,C:BatchWorker<V>,I:HistoricalPublication<V,Arg=C::Arg>>(
+        input:&BatchPlan<V>,lane:usize,arg:&C::Arg,dir:&C::Arg,prefix:Seq<Observation<V>>,log:Seq<Observation<V>>,
+        before:PublishedSteps<V,I>,after:PublishedSteps<V,I>,out:Checked<V,()>)->bool{
+        (out matches Err(e) && before==after && exists|p:V| #[trigger] split_phase(&input.plan,None,prefix,log,&p,Err(e))) ||
+        exists|p:V,seen:Seq<Observation<V>>,splits:BTreeMap<String,V>| #[trigger] split_phase(&input.plan,None,prefix,seen,&p,Ok(splits)) &&
+            matrix_after_expand::<V,I>(input,&p,lane,arg,dir,&splits,seen,log,before,after,out)
+    }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        matrix_base_read(plan,old(io).log(),final(io).log(),out),
+    ))]
+    fn matrix_base<V: PendingValue,C: BatchWorker<V>>(plan:&V,io:&mut C) -> Checked<V,Option<V>> {
+        let Some(version) = plan.lookup("base_version") else {
+            return Err(V::error("missing compiler base version"));
+        };
+        if version.is_null_value() { return Ok(None) }
+        let tag = text(version)?;
+        if tag.is_empty() { return Ok(None) }
+        Ok(Some(io.base_index(tag)?))
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        matrix_after_expand::<V,I>(input,&plan,lane,arg,dir,splits,old(io).log(),final(io).log(),old(publisher).steps(),final(publisher).steps(),out),
+    ))]
+    fn compare_matrix<V:for<'a> Entries<'a>,C:BatchWorker<V>,I:HistoricalPublication<V,Arg=C::Arg>>(
+        input:&BatchPlan<V>,plan:V,lane:usize,arg:&C::Arg,dir:&C::Arg,splits:&BTreeMap<String,V>,io:&mut C,publisher:&mut I,
+    ) -> Checked<V,()> {
+        let modules = io.projection(&plan)?;
+        let base = matrix_base(&plan,io)?;
+        let mut expanded = plan;
+        let complete = assembled_receipts(&mut expanded,None,io)?;
+        let job = Matrix { source:&input.source, plan:&expanded, modules:&modules, base };
+        run_matrix_lane(&job,&input.plan,lane,arg,dir,splits,&complete,publisher)
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        matrix_work::<V,C,I>(input,lane,arg,dir,old(io).log(),final(io).log(),old(publisher).steps(),final(publisher).steps(),out),
+    ))]
+    fn work_matrix<V:for<'a> Entries<'a>,C:BatchWorker<V>,I:HistoricalPublication<V,Arg=C::Arg>>(
+        input:&BatchPlan<V>,lane:usize,arg:&C::Arg,dir:&C::Arg,io:&mut C,publisher:&mut I,
+    ) -> Checked<V,()> {
+        let mut plan = input.plan.copy_json();
+        let splits = expand_ready(&mut plan,None,io)?;
+        compare_matrix(input,plan,lane,arg,dir,&splits,io,publisher)
+    }
+
+    // A null DAG is still a present field. Legacy volumes keep their original
+    // checkout worker. The batch parser has already validated kind and schema.
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn plain_matrix<V:PendingValue>(plan:&V)->bool {
+        plan.item("compiler_dag"@).is_none() &&
+        (plan.at("kind"@).as_name() matches Some(k) && k@=="compiler"@) &&
+        match plan.item("legacy"@) { None=>true,Some(x)=>x.null() }
+    }
+    spec fn legal_matrix_lane<V:PendingValue>(plan:&V,lane:usize)->bool {
+        plan.at("lanes"@).as_list() matches Some(xs) && lane<xs.len() && xs.len()<=256
+    }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==plain_matrix(plan)))]
+    fn ordinary_matrix<V: PendingValue>(plan: &V) -> bool {
+        plan.lookup("compiler_dag").is_none()
+            && matches!(plan.field("kind").string(), Some(k) if k == "compiler")
+            && match plan.lookup("legacy") {
+                Some(value) => value.is_null_value(),
+                None => true,
+            }
+    }
+
     // The worker reads the receipt file at entry but validates the rows after
     // recovering this lane. Snapshot and receipt errors also apply to full hits.
     #[cfg(verus_keep_ghost)]
@@ -5541,46 +6194,101 @@ pub(crate) mod runtime {
             Some(bytes)=>crate::operation_budget::timeout_prefix(bytes@,bytes@.len()) matches Some(n) && n>0,
         }
     }
+    }
+    const MATRIX_LIMIT: usize = 128 * 1024 * 1024;
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        out==if bytes.len()>MATRIX_LIMIT {Err(V::message("generation index exceeds size limit"@))}
+            else {V::matrix_decoded(bytes@)},
+    ))]
+    fn matrix_json<V: PendingValue>(bytes: &[u8]) -> Checked<V,V> {
+        if bytes.len() > MATRIX_LIMIT {
+            return Err(V::error("generation index exceeds size limit"));
+        }
+        V::decode_unique(bytes)
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn worker_start<V:PendingValue>(p:&V,path:Seq<u8>,lane:usize,start:Seq<Observation<V>>,
+        log:Seq<Observation<V>>,out:Checked<V,()>)->bool{
+        if !plain_matrix(p) {log==start && out==Ok(())}
+        else {
+            (out matches Err(e) && log==start.push(Observation::MatrixFile(path,Err(e)))) ||
+            exists|value:V| log==#[trigger] start.push(Observation::MatrixFile(path,Ok(value))) &&
+                out==if !value.equal_json(p){Err(V::message("compiler plan changed before worker"@))}
+                     else if !legal_matrix_lane(p,lane){Err(V::message("invalid module Release lane"@))}
+                     else {Ok(())}
+        }
+    }
+    spec fn worker_file<V:PendingValue>(matrix:bool,file:Seq<u8>,out:Checked<V,V>)->Observation<V>{
+        if matrix {Observation::MatrixFile(file,out)} else {Observation::Raw(file,out)}
+    }
+    spec fn worker_reads<V:PendingValue>(p:&V,file:Seq<u8>,source:Name,start:Seq<Observation<V>>,
+        log:Seq<Observation<V>>,out:Checked<V,V>)->bool{
+        exists|setting:Option<Vec<u8>>|
+            #![trigger start.push(Observation::Timeout(setting))] { let prefix=start.push(Observation::Timeout(setting));
+            if !lane_deadline(setting) {
+                log==prefix && out==Err(V::message(LANE_TIMEOUT@))
+            } else {
+                (out matches Err(e) && log==prefix.push(worker_file(plain_matrix(p),file,Err(e))))
+                || (out matches Ok(raw) && log==prefix.push(worker_file(plain_matrix(p),file,Ok(raw)))
+                    .push(Observation::Verify(source,Ok(()))))
+                || (out matches Err(e) && exists|raw:V| log==(#[trigger] prefix.push(worker_file(plain_matrix(p),file,Ok(raw))))
+                    .push(Observation::Verify(source,Err(e))))
+            }
+        }
+    }
     spec fn historical_call<V:for<'a> Entries<'a>,C:BatchWorker<V>,I:HistoricalPublication<V,Arg=C::Arg>>(
         path:&C::Arg,receipts:&C::Arg,input:&BatchPlan<V>,lane:usize,start:Seq<Observation<V>>,log:Seq<Observation<V>>,
         before:PublishedSteps<V,I>,after:PublishedSteps<V,I>,out:Checked<V,()>)->bool{
-        let file=C::raw(receipts);
         let dag=input.plan.at("compiler_dag"@);
         match C::parent_of(path) {
             None=>log==start && before==after && out==Err(V::message("missing compiler plan parent"@)),
-            Some(dir)=>exists|setting:Option<Vec<u8>>| {
-                let prefix=#[trigger] start.push(Observation::Timeout(setting));
-                if !lane_deadline(setting) {
-                    log==prefix && before==after && out==Err(V::message(LANE_TIMEOUT@))
-                } else {
-                (out matches Err(e) && before==after && log==prefix.push(Observation::Raw(file,Err(e))))
-                || (out matches Err(e) && before==after && exists|raw:V| log==
-                    (#[trigger] prefix.push(Observation::Raw(file,Ok(raw)))).push(Observation::Verify(input.source@,Err(e))))
-                || (out matches Err(e) && after==before.push(PublishStep::Modules(*dag,Err(e)))
-                    && exists|raw:V| log==(#[trigger] prefix.push(Observation::Raw(file,Ok(raw)))).push(Observation::Verify(input.source@,Ok(()))))
-                || exists|raw:V,modules:V| #[trigger] historical_work::<V,I>(input,&raw,&modules,lane,
-                    &C::literal(V::decimal_key(lane as u64)),&C::shard_dir(&dir,lane),
-                    prefix.push(Observation::Raw(file,Ok(raw))).push(Observation::Verify(input.source@,Ok(()))),
-                    log,before.push(PublishStep::Modules(*dag,Ok(modules))),after,out)
-                }
+            Some(dir)=>{
+                let arg=C::literal(V::decimal_key(lane as u64));
+                let dest=C::shard_dir(&dir,lane);
+                (out matches Err(e) && before==after && worker_start(&input.plan,C::raw(path),lane,start,log,Err(e)))
+                || exists|seen:Seq<Observation<V>>| #[trigger] worker_start(&input.plan,C::raw(path),lane,start,seen,Ok(())) && (
+                    (out matches Err(e) && before==after && worker_reads(&input.plan,C::raw(receipts),input.source@,seen,log,Err(e)))
+                    || exists|raw:V,next:Seq<Observation<V>>| #[trigger] worker_reads(&input.plan,C::raw(receipts),input.source@,seen,next,Ok(raw)) &&
+                    if plain_matrix(&input.plan) {
+                        matrix_work::<V,C,I>(input,lane,&arg,&dest,next,log,before,after,out)
+                    } else {
+                        (out matches Err(e) && log==next && after==before.push(PublishStep::Modules(*dag,Err(e))))
+                        || exists|modules:V| #[trigger] historical_work::<V,I>(input,&raw,&modules,lane,&arg,&dest,
+                            next,log,before.push(PublishStep::Modules(*dag,Ok(modules))),after,out)
+                    })
             }
         }
     }
     }
 
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        worker_start(plan,C::raw(path),lane,old(io).log(),final(io).log(),out),
+    ))]
+    fn start_matrix<V: PendingValue, C: BatchWorker<V>>(
+        plan: &V, path: &C::Arg, lane: usize, io: &mut C,
+    ) -> Checked<V,()> {
+        if ordinary_matrix(plan) {
+            let current = io.matrix_file(path)?;
+            if !current.same(plan) {
+                return Err(V::error("compiler plan changed before worker"));
+            }
+            if !matches!(plan.field("lanes").list(), Some(xs) if lane < xs.len() && xs.len() <= 256) {
+                return Err(V::error("invalid module Release lane"));
+            }
+        }
+        Ok(())
+    }
+
     const LANE_TIMEOUT: &str = "STRATALINT_LEAN_CACHE_RELEASE_TIMEOUT_SECONDS must be 1..21600";
     #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
-        historical_call::<V,C,I>(path,receipts,input,lane,old(io).log(),final(io).log(),old(publisher).steps(),final(publisher).steps(),out),
+        worker_reads(&input.plan,C::raw(receipts),input.source@,old(io).log(),final(io).log(),out),
     ))]
-    fn historical_dag<V: for<'a> Entries<'a>, C: BatchWorker<V>, I: HistoricalPublication<V, Arg = C::Arg>>(
-        path: &C::Arg, receipts: &C::Arg, input: &BatchPlan<V>, lane: usize,
-        io: &mut C, publisher: &mut I,
-    ) -> Checked<V, ()> {
-        let Some(parent) = C::parent(path) else {
-            return Err(V::error("missing compiler plan parent"));
-        };
-        // The old Remote validates this setting before opening the receipt file.
-        // An empty unit assignment never uses a legacy volume.
+    fn worker_receipts<V: PendingValue, C: BatchWorker<V>>(
+        input: &BatchPlan<V>, receipts: &C::Arg, io: &mut C,
+    ) -> Checked<V,V> {
         let setting = io.release_timeout();
         let timeout = match &setting {
             Some(bytes) => Some(bytes.as_slice()),
@@ -5589,17 +6297,51 @@ pub(crate) mod runtime {
         if crate::operation_budget::operation_timeout(timeout).is_none() {
             return Err(V::error(LANE_TIMEOUT));
         }
-        let raw = io.raw_receipts(receipts)?;
+        #[cfg(verus_keep_ghost)]
+        let prior: Ghost<Seq<Observation<V>>> = verus_exec_expr!(Ghost(io.log()));
+        let raw = if ordinary_matrix(&input.plan) {
+            io.matrix_file(receipts)?
+        } else {
+            io.raw_receipts(receipts)?
+        };
+        #[cfg(verus_keep_ghost)]
+        proof! {assert(io.log()==prior@.push(worker_file(plain_matrix(&input.plan),C::raw(receipts),Ok(raw))));}
         io.verify(input.source.as_str())?;
-        let modules = publisher.modules(input.plan.field("compiler_dag"))?;
+        Ok(raw)
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        historical_call::<V,C,I>(path,receipts,input,lane,old(io).log(),final(io).log(),old(publisher).steps(),final(publisher).steps(),out),
+    ))]
+    fn native_history<V: for<'a> Entries<'a>, C: BatchWorker<V>, I: HistoricalPublication<V, Arg = C::Arg>>(
+        path: &C::Arg, receipts: &C::Arg, input: &BatchPlan<V>, lane: usize,
+        io: &mut C, publisher: &mut I,
+    ) -> Checked<V, ()> {
+        let Some(parent) = C::parent(path) else {
+            return Err(V::error("missing compiler plan parent"));
+        };
+        start_matrix(&input.plan, path, lane, io)?;
+        let raw = worker_receipts(input, receipts, io)?;
         let arg = C::native(V::decimal(lane as u64).as_str());
         let dir = C::shard_path(&parent, lane);
+        if ordinary_matrix(&input.plan) {
+            return work_matrix(input, lane, &arg, &dir, io, publisher);
+        }
+        let modules = publisher.modules(input.plan.field("compiler_dag"))?;
         work_historical(input, &raw, &modules, lane, &arg, &dir, io, publisher)
     }
 
     #[cfg(verus_keep_ghost)]
     verus! {
     trait BatchWorker<V:PendingValue>:ReceiptFiles<V>+Lane<V>{
+        fn overlay(&mut self)->(r:bool)
+            ensures final(self).log()==old(self).log().push(Observation::Overlay(r));
+        fn matrix_file(&mut self,path:&Self::Arg)->(r:Checked<V,V>)
+            ensures final(self).log()==old(self).log().push(Observation::MatrixFile(Self::raw(path),r));
+        fn projection(&mut self,plan:&V)->(r:Checked<V,V>)
+            ensures final(self).log()==old(self).log().push(Observation::Projection(*plan,r));
+        fn base_index(&mut self,version:&str)->(r:Checked<V,V>)
+            ensures final(self).log()==old(self).log().push(Observation::Base(version@,r));
         fn release_timeout(&mut self)->(r:Option<Vec<u8>>)
             ensures final(self).log()==old(self).log().push(Observation::Timeout(r));
         fn raw_receipts(&mut self,path:&Self::Arg)->(r:Checked<V,V>)
@@ -5646,6 +6388,9 @@ pub(crate) mod runtime {
             }
         } else if input.ordinary {
             historical_call::<V,C,I>(path,receipts,input,lane,prefix,log,before,after,out)
+        } else if plain_matrix(&input.plan) {
+            historical_call::<V,C,I>(path,receipts,input,lane,prefix.push(Observation::Overlay(false)),log,before,after,out)
+            || (before==after && legacy_call::<V,C>(path,receipts,script,lane,prefix.push(Observation::Overlay(true)),log,out))
         } else {
             before==after && legacy_call::<V,C>(path,receipts,script,lane,prefix,log,out)
         }
@@ -5653,6 +6398,10 @@ pub(crate) mod runtime {
     }
     #[cfg(not(verus_keep_ghost))]
     trait BatchWorker<V: PendingValue>: ReceiptFiles<V> + Lane<V> {
+        fn overlay(&mut self) -> bool;
+        fn matrix_file(&mut self, path: &Self::Arg) -> Checked<V, V>;
+        fn projection(&mut self, plan: &V) -> Checked<V, V>;
+        fn base_index(&mut self, version: &str) -> Checked<V, V>;
         fn release_timeout(&mut self) -> Option<Vec<u8>>;
         fn raw_receipts(&mut self, path: &Self::Arg) -> Checked<V, V>;
         fn native(text: &str) -> Self::Arg;
@@ -5662,6 +6411,25 @@ pub(crate) mod runtime {
     }
     #[cfg(not(verus_keep_ghost))]
     impl BatchWorker<Value> for Published {
+        // verus-boundary 62115098d9ab35f40339c1b1ab2d125ec844f019ff95f12b7d4f9121190221b8 Forward the inventory's checkout marker observation, leaving worker selection in run_member.
+        fn overlay(&mut self) -> bool {
+            crate::source_graph::runtime::overlay_present()
+        }
+        // verus-boundary cc42a1ba346da3017337164de993d2c9a2da8852fc698ef175ec3a02052ca5ed Read at most the old generation reader's limit plus one byte, preserving the first file or decoder error.
+        fn matrix_file(&mut self, path: &OsString) -> Result<Value> {
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            std::fs::File::open(path)?.take((MATRIX_LIMIT + 1) as u64).read_to_end(&mut bytes)?;
+            matrix_json::<Value>(&bytes)
+        }
+        // verus-boundary 0d4d382fd7f74c8f347b89847e454c011fe00236c26e2d8cce7873b320722298 Forward the expanded plan to the checkout key comparison with the bound host's source and package observers.
+        fn projection(&mut self, plan: &Value) -> Result<Value> {
+            crate::compiler_keys::runtime::matrix_checkout(plan)
+        }
+        // verus-boundary 668e0326e3866c3017cc064bdd619d9b4f62d2679cf12b838e2ba9f00ce768b3 Read the exact version selected by the plan using the repository's existing index transport.
+        fn base_index(&mut self, version: &str) -> Result<Value> {
+            crate::module_promotion::runtime::matrix_base(version)
+        }
         // verus-boundary 32e5870b0bb04da88e5a7d7e69613f27adc6ba24858f21ac730e4c2967ed3451 Observe the native Release timeout bytes without lossy conversion.
         fn release_timeout(&mut self) -> Option<Vec<u8>> {
             std::env::var_os("STRATALINT_LEAN_CACHE_RELEASE_TIMEOUT_SECONDS")
@@ -5753,8 +6521,8 @@ pub(crate) mod runtime {
             #[cfg(verus_keep_ghost)]
             proof! {vstd::assert_seqs_equal!(args@,seq![*path,C::literal(V::decimal_key(lane as u64)),*receipts]);}
             lane_layout(&args, true, io, publisher)?;
-        } else if input.ordinary {
-            historical_dag(path, receipts, input, lane, io, publisher)?;
+        } else if input.ordinary || (ordinary_matrix(&input.plan) && !io.overlay()) {
+            native_history(path, receipts, input, lane, io, publisher)?;
         } else {
             historical_lane(path, receipts, script, lane, io)?;
         }
@@ -6371,6 +7139,9 @@ pub(crate) mod runtime {
         }
 
         enum WorkerStep {
+            RecoverMatrix(Value, Value, Result<Vec<String>>),
+            CompileMatrix(Vec<&'static str>, Result<()>),
+            SaveMatrix(&'static str, Result<Value>),
             Output(Result<()>),
             Snapshot(Value, Result<Value>),
             Validate(Result<Value>),
@@ -6465,6 +7236,33 @@ pub(crate) mod runtime {
             }
         }
         impl HistoricalPublication<Value> for WorkerScript {
+            fn recover_matrix(&mut self, source: &str, index: &Value, query: &Value) -> Result<Vec<String>> {
+                let Some(WorkerStep::RecoverMatrix(expected, targets, result)) = self.0.pop_front() else {
+                    panic!("unexpected matrix restore")
+                };
+                assert_eq!(source, "source");
+                assert_eq!(index, &expected);
+                assert_eq!(query, &json!({"modules":"modules","targets":targets}));
+                result
+            }
+            fn compile_matrix(&mut self, modules: &Value, roots: &Vec<String>) -> Result<()> {
+                let Some(WorkerStep::CompileMatrix(expected, result)) = self.0.pop_front() else {
+                    panic!("unexpected matrix build")
+                };
+                assert_eq!(modules, &json!("modules"));
+                assert_eq!(roots.as_slice(), expected);
+                result
+            }
+            fn save_matrix(&mut self, plan: &Value, modules: &Value, group: &String, lane: &OsString) -> Result<Value> {
+                let Some(WorkerStep::SaveMatrix(expected, result)) = self.0.pop_front() else {
+                    panic!("unexpected matrix save")
+                };
+                assert_eq!(group, expected);
+                assert_eq!(lane, "0");
+                assert!(plan.get("compiler_dag").is_none() && plan["shards"][group].is_object());
+                assert_eq!(modules, &json!("modules"));
+                result
+            }
             fn prepare_output(&mut self, dir: &OsString) -> Result<()> {
                 assert!(dir == "compiler-shards-0" || dir == "compiler-shards-1");
                 let Some(WorkerStep::Output(r)) = self.0.pop_front() else {
@@ -6666,6 +7464,9 @@ pub(crate) mod runtime {
         }
 
         enum Step {
+            Overlay(bool),
+            Projection(Result<Value>),
+            Base(&'static str, Result<Value>),
             Timeout(Option<Vec<u8>>),
             Raw(Result<Value>),
             Command(usize, Result<bool>),
@@ -7382,6 +8183,28 @@ pub(crate) mod runtime {
         }
 
         impl BatchWorker<Value> for Script {
+            fn overlay(&mut self) -> bool {
+                let Some(Step::Overlay(value)) = self.0.pop_front() else { panic!("unexpected overlay query") };
+                value
+            }
+            fn matrix_file(&mut self, path: &OsString) -> Result<Value> {
+                if path == "receipts" {
+                    return self.raw_receipts(path);
+                }
+                assert_eq!(path,"plan");
+                let Some(Step::Plan(r)) = self.0.pop_front() else { panic!("unexpected matrix plan") };
+                r
+            }
+            fn projection(&mut self, plan: &Value) -> Result<Value> {
+                assert!(!plan["shards"].is_null());
+                let Some(Step::Projection(r)) = self.0.pop_front() else { panic!("unexpected projection") };
+                r
+            }
+            fn base_index(&mut self, version: &str) -> Result<Value> {
+                let Some(Step::Base(v,r)) = self.0.pop_front() else { panic!("unexpected base") };
+                assert_eq!(version,v);
+                r
+            }
             fn release_timeout(&mut self) -> Option<Vec<u8>> {
                 let Some(Step::Timeout(setting)) = self.0.pop_front() else {
                     panic!("unexpected timeout observation")
@@ -7443,6 +8266,194 @@ pub(crate) mod runtime {
                 Scratch(Ok(())),
             ]
         }
+        fn matrix_start(plan: Value) -> Vec<Step> {
+            let mut steps = historical_batch(json!([0]));
+            steps[0] = Step::Plan(Ok(plan.clone()));
+            steps.extend(open_steps());
+            if ordinary_matrix(&plan) { steps.extend([Step::Overlay(false), Step::Plan(Ok(plan))]); }
+            steps
+        }
+
+        #[test]
+        fn matrix_lane_limit_precedes_timeout_receipts_and_second_checkout() {
+            use Step::*;
+            let start = |n| matrix_start(json!({
+                "lanes":vec![vec!["D5"];n], "kind":"compiler","legacy":null
+            }));
+            let mut steps = start(257);
+            assert_eq!(scripted_batch(steps).unwrap_err().to_string(), "invalid module Release lane");
+            steps = start(256);
+            steps.push(Timeout(Some(b"0".to_vec())));
+            assert_eq!(scripted_batch(steps).unwrap_err().to_string(), LANE_TIMEOUT);
+            let mut steps = start(256);
+            steps.extend([Timeout(None),Raw(Err("bad receipt".into()))]);
+            assert_eq!(scripted_batch(steps).unwrap_err().to_string(), "bad receipt");
+            let mut steps = start(1);
+            steps.extend([Timeout(None),Raw(Ok(json!([]))),Verify(Err("changed".into()))]);
+            assert_eq!(scripted_batch(steps).unwrap_err().to_string(), "changed");
+            let mut steps = matrix_start(json!({
+                "compiler_dag":{"modules":{}},"lanes":vec![vec!["D5"];500],
+            }));
+            steps.extend([Timeout(None),Raw(Err("read for DAG".into()))]);
+            assert_eq!(scripted_batch(steps).unwrap_err().to_string(), "read for DAG");
+            let mut steps = start(1);
+            steps.truncate(steps.len()-2);
+            steps.extend([Overlay(true),Command(0,Err("overlay launcher".into()))]);
+            assert_eq!(scripted_batch(steps).unwrap_err().to_string(), "overlay launcher");
+            for guard in [
+                json!({"kind":"compiler","legacy":{},"lanes":[["D5"]]}),
+                json!({"kind":"compiler","compiler_dag":null,"lanes":[["D5"]]}),
+                json!({"kind":"compiler","compiler_dag":{},"lanes":[["D5"]]}),
+            ] {
+                let mut steps = matrix_start(guard);
+                steps.push(Command(0,Err("launcher".into())));
+                assert_eq!(scripted_batch(steps).unwrap_err().to_string(), "launcher");
+            }
+        }
+
+        fn d5_plan() -> Value {
+            json!({
+                "kind":"compiler","lanes":[["D5"]],"base_version":"prior","inherited":{},
+                "targets":{
+                    "D5.A":{"deps":[],"key":"new A","shard":"D5"},
+                    "D5.B":{"deps":[],"key":"same B","shard":"D5"},
+                    "D5.C":{"deps":["D5.A"],"key":"new C","shard":"D5"}
+                },
+                "shards":{"D5":{"members":["D5.A","D5.B","D5.C"],"fingerprint":"new"}}
+            })
+        }
+
+        fn matrix_expanded(plan:&Value, splits:Splits, shards:&Value) -> Vec<Step> {
+            use Step::*;
+            let mut steps = matrix_start(plan.clone());
+            steps.extend([
+                Timeout(None), Raw(Ok(json!({}))), Verify(Ok(())),
+                Load(plan["shards"].clone(),Ok(splits.clone())),
+                Expand(plan["shards"].clone(),splits,shards.clone(),Ok(())),
+            ]);
+            steps
+        }
+
+        fn matrix_finish(steps:&mut Vec<Step>) {
+            steps.extend([Step::Verify(Ok(())),Step::Write(json!({"lanes":[0]}),Ok(())),Step::Link(Ok(()))]);
+        }
+
+        #[test]
+        fn matrix_plan_and_receipts_are_bounded_and_checkout_precedes_published_reads() {
+            assert!(matrix_json::<Value>(br#"{"rows":{"f":1,"f":2}}"#).unwrap_err().to_string().contains("duplicate JSON field"));
+            assert_eq!(matrix_json::<Value>(&vec![0; MATRIX_LIMIT+1]).unwrap_err().to_string(), "generation index exceeds size limit");
+            let plan = d5_plan();
+            let mut steps = matrix_start(plan.clone());
+            *steps.last_mut().unwrap() = Step::Plan(Ok(json!({})));
+            assert_eq!(scripted_batch(steps).unwrap_err().to_string(),"compiler plan changed before worker");
+            let mut steps = matrix_expanded(&plan, Splits::new(), &plan["shards"]);
+            steps.push(Step::Projection(Err("keys".into())));
+            assert_eq!(scripted_batch(steps).unwrap_err().to_string(),"keys");
+            let mut steps = matrix_expanded(&plan, Splits::new(), &plan["shards"]);
+            steps.extend([Step::Projection(Ok(json!("modules"))),Step::Base("prior",Err("index".into()))]);
+            assert_eq!(scripted_batch(steps).unwrap_err().to_string(),"index");
+        }
+
+        #[test]
+        fn matrix_d5_prior_restores_b_compiles_c_and_saves_all_or_stops_on_first_error() {
+            use WorkerStep::*;
+            let plan = d5_plan();
+            let targets = plan["targets"].clone();
+            let empty = json!({"schema":"lean-module-shards-v1","kind":"compiler","targets":{},"shards":{}});
+            let owner = json!({"version":"previous","asset":"physical.tar.gz","sha256":"unchanged","members":["D5.A","D5.B","D5.C"]});
+            let prior = json!({"shards":{"D5":owner},"targets":{"D5.B":targets["D5.B"]}});
+            for failure in 0..=5 {
+                let mut steps = matrix_expanded(&plan,Splits::new(),&plan["shards"]);
+                steps.extend([Step::Projection(Ok(json!("modules"))),Step::Base("prior",Ok(prior.clone())),
+                    Step::Read(plan["shards"].clone(),Ok(json!({})))]);
+                let at = |i| if failure==i {Err(format!("failure {i}").into())} else {Ok(())};
+                let mut work = vec![Authorize(Ok(()))];
+                work.extend([
+                    RecoverMatrix(empty.clone(),targets.clone(),at(0).map(|_|vec![])),
+                    RecoverMatrix(prior.clone(),targets.clone(),at(1).map(|_|vec!["D5.B".into()])),
+                    CompileMatrix(vec!["D5.C"],at(2)),
+                    Output(at(3)),
+                    SaveMatrix("D5",at(4).map(|_|plan["shards"].clone())),
+                ].into_iter().take(failure+1));
+                if failure < 5 {
+                    assert_eq!(old_batch(steps,work).unwrap_err().to_string(),format!("failure {failure}"));
+                } else {
+                    work.extend([Space(Ok(1<<32)),Checkpoint((2,1),Ok(())),Report((2,1),Ok(()))]);
+                    matrix_finish(&mut steps);
+                    assert_eq!(old_batch(steps,work).unwrap(),json!({"lanes":[0]}));
+                }
+            }
+        }
+
+        #[test]
+        fn matrix_complete_skips_worker_and_split_resume_uses_partial_before_base() {
+            use WorkerStep::*;
+            let mut plan = d5_plan();
+            plan["legacy"] = Value::Null;
+            let mut steps = matrix_expanded(&plan,Splits::new(),&plan["shards"]);
+            steps.extend([Step::Projection(Ok(json!("modules"))),Step::Base("prior",Ok(json!("fixed"))),
+                Step::Read(plan["shards"].clone(),Ok(plan["shards"].clone()))]);
+            matrix_finish(&mut steps);
+            assert_eq!(old_batch(steps,vec![Report((0,0),Ok(()))]).unwrap(),json!({"lanes":[0]}));
+
+            let shards = json!({"left":{"members":["D5.A"]},"right":{"members":["D5.B","D5.C"]}});
+            let splits = Splits::from([("D5".into(),json!({"left":["D5.A"],"right":["D5.B","D5.C"]}))]);
+            let mut steps = matrix_expanded(&plan,splits,&shards);
+            let row = json!({"members":["D5.A"],"version":"original","asset":"saved","sha256":"fixed"});
+            steps.extend([Step::Projection(Ok(json!("modules"))),Step::Base("prior",Ok(json!("fixed"))),
+                Step::Read(shards.clone(),Ok(json!({"left":row})))]);
+            let mut a = plan["targets"]["D5.A"].clone();
+            a["shard"]=json!("left");
+            let partial = json!({"schema":"lean-module-shards-v1","kind":"compiler","shards":{"left":row},"targets":{"D5.A":a}});
+            let mut remaining = plan["targets"].clone();
+            remaining.as_object_mut().unwrap().remove("D5.A");
+            let work = vec![
+                Authorize(Ok(())),
+                RecoverMatrix(partial,plan["targets"].clone(),Ok(vec!["D5.A".into()])),
+                RecoverMatrix(json!("fixed"),remaining,Ok(vec!["D5.B".into()])),
+                CompileMatrix(vec!["D5.C"],Ok(())),Output(Ok(())),
+                SaveMatrix("right",Ok(json!({"right":shards["right"]}))),Space(Ok(0)),
+                Clear(vec!["D5.A","D5.B","D5.C"],Ok(())),Checkpoint((1,1),Ok(())),Report((1,1),Ok(())),
+            ];
+            matrix_finish(&mut steps);
+            assert_eq!(old_batch(steps,work).unwrap(),json!({"lanes":[0]}));
+        }
+
+        #[test]
+        fn matrix_low_space_reopens_saved_split_at_its_physical_owner() {
+            use WorkerStep::*;
+            let plan = json!({
+                "kind":"compiler","lanes":[["first","second"]],"base_version":null,"inherited":{},
+                "targets":{"A":{"deps":[],"shard":"first"},"B":{"deps":[],"shard":"first"},"C":{"deps":["A"],"shard":"second"}},
+                "shards":{"first":{"members":["A","B"]},"second":{"members":["C"]}}
+            });
+            let shards = &plan["shards"];
+            let mut steps = matrix_expanded(&plan,Splits::new(),shards);
+            steps.extend([Step::Projection(Ok(json!("modules"))),Step::Read(shards.clone(),Ok(json!({})))]);
+            let empty = json!({"schema":"lean-module-shards-v1","kind":"compiler","targets":{},"shards":{}});
+            let first = json!({"A":plan["targets"]["A"],"B":plan["targets"]["B"]});
+            let split = json!({
+                "one":{"members":["A"],"asset":"one.tar.gz","version":"owner-1","part":4},
+                "two":{"members":["B"],"asset":"two.tar.gz","version":"owner-2","part":2}
+            });
+            let mut index = empty.clone();
+            index["targets"] = first.clone();
+            index["targets"]["A"]["shard"]=json!("one");
+            index["targets"]["B"]["shard"]=json!("two");
+            index["shards"] = split.clone();
+            let next = json!({"A":plan["targets"]["A"],"C":plan["targets"]["C"]});
+            let work = vec![
+                Authorize(Ok(())), RecoverMatrix(empty,first,Ok(vec![])),
+                CompileMatrix(vec!["A","B"],Ok(())), Output(Ok(())), SaveMatrix("first",Ok(split)),
+                Space(Ok((1u64<<32)-1)), Clear(vec!["A","B"],Ok(())), Checkpoint((2,2),Ok(())),
+                RecoverMatrix(index,next,Ok(vec!["A".into()])), CompileMatrix(vec!["C"],Ok(())),
+                Output(Ok(())), SaveMatrix("second",Ok(json!({"second":shards["second"]}))),
+                Space(Ok(1u64<<32)),Checkpoint((3,3),Ok(())),Report((3,3),Ok(())),
+            ];
+            matrix_finish(&mut steps);
+            assert_eq!(old_batch(steps,work).unwrap(),json!({"lanes":[0]}));
+        }
+
         fn historical_batch(assignment: Value) -> Vec<Step> {
             use Step::*;
             let mut steps = vec![

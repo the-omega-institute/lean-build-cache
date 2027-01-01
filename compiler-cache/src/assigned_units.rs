@@ -3255,8 +3255,8 @@ pub mod runtime {
         }
     }
 
-    // verus-boundary de4a57c261bbed62d371dd2e2e882f7638facbfd0fadab9b86adb997864123eb Bind the module JSON and process callback to the verified build_roots loop.
-    fn build_roots(
+    // verus-boundary 6cd787afb20af8d715937b8151f671cbcaec0177228a715ae600368940bea3a5 Bind the module JSON and process callback to the verified build_roots loop.
+    pub(crate) fn build_roots(
         modules: &Value,
         roots: &[String],
         run: impl FnMut(&mut Command) -> std::io::Result<std::process::ExitStatus>,
