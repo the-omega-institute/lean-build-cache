@@ -647,6 +647,32 @@ fn read_index<O: IndexRead>(
     Ok(index)
 }
 
+// A traced, exact read of a promoted index returns its own authenticated
+// address. Only a staged read can supply the candidate used for promotion.
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    out == if code == 0 && traced && address is Some && io.output() {
+        match io.publish("published_sha256"@, address.unwrap()@) {
+            Ok(()) => Ok(0u8),
+            Err(e) => Err(e),
+        }
+    } else { Ok(code) },
+))]
+pub(crate) fn finish_published<O: IndexRead>(
+    io: &O,
+    code: u8,
+    traced: bool,
+    address: Option<&str>,
+) -> IndexResult<O, u8> {
+    if code == 0 && traced {
+        if let Some(sha) = address {
+            if io.enabled() {
+                io.write("published_sha256", sha)?;
+            }
+        }
+    }
+    Ok(code)
+}
+
 // A prerelease may change between the two observations. Re-read only
 // the selected name. Never downgrade a changed candidate to index.json.
 #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
@@ -3105,6 +3131,10 @@ pub mod runtime {
                         assert_eq!(value, "f".repeat(64));
                         ("digest", "candidate-output")
                     }
+                    "published_sha256" => {
+                        assert_eq!(value, "a".repeat(64));
+                        ("published", "published-output")
+                    }
                     "staged_complete" => (value, "output"),
                     other => panic!("unexpected output: {other}"),
                 };
@@ -3123,6 +3153,29 @@ pub mod runtime {
             fn incomplete(_: &str) -> Self::Error {
                 panic!("unexpected digest request")
             }
+        }
+
+        #[test]
+        fn published_digest_requires_complete_traced_recovery_and_an_output() {
+            let mut io = CatalogProbe::default();
+            let digest = "a".repeat(64);
+            let address = Some(digest.as_str());
+            assert_eq!(finish_published(&io, 0, true, address).unwrap(), 0);
+            io.index = json!({});
+            for (code, traced, read) in [
+                (0, false, address),
+                (0, true, None),
+                (1, true, address),
+                (3, true, None),
+            ] {
+                assert_eq!(finish_published(&io, code, traced, read).unwrap(), code);
+            }
+            assert!(io.trace.borrow().is_empty());
+            assert_eq!(finish_published(&io, 0, true, address).unwrap(), 0);
+            io.fault = "published-output";
+            let error = finish_published(&io, 0, true, address).unwrap_err();
+            assert_eq!(error.to_string(), "append failed");
+            assert_eq!(io.trace.borrow().as_slice(), ["published", "published"]);
         }
 
         impl<'a> StagedCommand<'a> for CatalogProbe {
