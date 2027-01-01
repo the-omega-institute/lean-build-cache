@@ -111,10 +111,12 @@ The strict publication proof covers decisions over observed worker exits,
 read progress, frame selection and install outcomes. Its external assumptions
 include process and clock observations, JSON and HTTP decoding, gzip, tar,
 hashing and filesystem operations. Each native boundary records its reason
-and source digest. The existing curl transport caps each request at 120
-seconds. The original socket timeout applies to individual waits. A long
-continuous transfer can therefore require an additional range request.
-The assignment deadline still bounds the reads.
+and source digest. For [legacy intervals](https://github.com/the-omega-institute/trureturing-tools/blob/46ede580147cee8cf0cf0f717e274ee7b7e017a7/tools/scripts/worktree/lean_generation_objects.py#L97-L116),
+the reader observes progress on the local socket carrying unbuffered curl
+output. Each receive can wait up to 120 seconds. The remaining assignment
+budget limits the entire request. A stalled stream keeps only committed
+blocks and consumes the usual retry budget. Whole-asset requests retain
+their 120-second total cap.
 
 For [#19](https://github.com/the-omega-institute/lean-build-cache/issues/19)
 the port raises the original 128 MiB limit to 1 GiB for `compiler-plan-v2.json`
