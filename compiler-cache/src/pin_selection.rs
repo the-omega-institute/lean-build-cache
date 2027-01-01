@@ -1,4 +1,4 @@
-//! Select a compiler publication on the first-parent chain of a fixed dev tip.
+//! Select a compiler publication on the first-parent chain of a fixed protected branch tip.
 use crate::publication_policy::{equal_bytes, lowercase_hex, release_metadata_size, verified_index};
 #[cfg(verus_keep_ghost)]
 use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
@@ -1196,7 +1196,7 @@ trait Scan: Sized {
     fn retain(rows: &mut Vec<String>, tags: &Tags<Self::Row>);
 }
 
-const BAD_TIP: &str = "invalid protected dev tip";
+const BAD_TIP: &str = "invalid protected {branch} tip";
 struct Opening<T> {
     marker: Option<String>,
     current: Listing<T>,
@@ -1524,9 +1524,9 @@ pub(crate) mod runtime {
         fn target(&self) -> Result<&str, Self::Error> {
             field(&self["object"], "sha")
         }
-        // verus-boundary 7a48ff344ad050be3e5e229c277e50d51adf200610a8f359ff568d4b969cc173 Box the supplied static diagnostic.
+        // verus-boundary 093d73f51ff01e6f0893ce4d747af45cf2b6f336b6aa78776deb39812a800202 Render the static diagnostic with the branch fixed by the build.
         fn failure(reason: &'static str) -> Self::Error {
-            reason.into()
+            reason.replace("{branch}", crate::publication_policy::BRANCH).into()
         }
     }
 
@@ -2745,7 +2745,7 @@ pub(crate) mod runtime {
             let none = Mock(RefCell::new(VecDeque::new()));
             assert_eq!(
                 select(&none, "bad", Some("bad"), None).unwrap_err().to_string(),
-                "invalid protected dev tip"
+                format!("invalid protected {} tip", option_env!("LEAN_CACHE_BRANCH").unwrap_or("dev"))
             );
             assert_eq!(
                 run(vec![Marker(json!({}))], Some("bad"))

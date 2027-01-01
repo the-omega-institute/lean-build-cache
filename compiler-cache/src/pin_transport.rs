@@ -621,12 +621,12 @@ fn gh<S: Retry>(
 }
 
 use crate::publication_policy::commit_id;
-const INVALID_REV: &str = "invalid protected dev revision";
+const INVALID_REV: &str = "invalid protected {branch} revision";
 const NO_BASE: &str = "missing merge base";
 const BAD_AHEAD: &str = "invalid comparison depth";
-const BAD_RANGE: &str = "invalid protected dev comparison";
-const MISSING_TIP: &str = "missing tip or marker in protected dev first-parent history";
-const BAD_PARENT: &str = "invalid protected dev first parent";
+const BAD_RANGE: &str = "invalid protected {branch} comparison";
+const MISSING_TIP: &str = "missing tip or marker in protected {branch} first-parent history";
+const BAD_PARENT: &str = "invalid protected {branch} first parent";
 const FIRST_PARENTS: &str = "compiler-pin-first-parents";
 #[cfg(verus_keep_ghost)]
 verus! {
@@ -1071,9 +1071,9 @@ pub(crate) mod runtime {
         fn owned(row: &[u8]) -> Result<String, Self::Error> {
             Ok(std::str::from_utf8(row)?.to_owned())
         }
-        // verus-boundary 43179bd7c102358e2f2adcc3254ae7e39c79a3fc1e57a5072077550e172ecf1d Preserve the supplied protected history error.
+        // verus-boundary ed0177dec91aeb719a87bbf45fd4b0d646652e845320a4585e6f7f6f08539ab5 Render the protected history diagnostic with the branch fixed by the build.
         fn invalid(msg: &'static str) -> Self::Error {
-            msg.into()
+            msg.replace("{branch}", crate::publication_policy::BRANCH).into()
         }
     }
 
@@ -1218,7 +1218,7 @@ pub(crate) mod runtime {
             Ok(Some((serde_json::from_slice(&result.body)?, more)))
         }
 
-        // verus-boundary e0aefc3d72030f09e7c168d86450eeba656bb99819517823b48f8d950fdeb95a Run Git outside inherited Git directories and return stdout or the failed command's diagnostic.
+        // verus-boundary 655c81303bc10a4531c801ad2a85848af07be1e007cc75a50fc80595340bd2ff Run Git outside inherited Git directories and return stdout or the failed command's diagnostic.
         fn git(&self, command: &mut Command, seconds: u64) -> PinResult<Vec<u8>> {
             let output = (self.run)(
                 command.env_remove("GIT_DIR").env_remove("GIT_WORK_TREE"),
@@ -1226,7 +1226,8 @@ pub(crate) mod runtime {
             )?;
             if !output.status.success() {
                 return Err(format!(
-                    "read protected dev history: {}",
+                    "read protected {} history: {}",
+                    crate::publication_policy::BRANCH,
                     String::from_utf8_lossy(&output.stderr).trim()
                 )
                 .into());
@@ -1665,11 +1666,25 @@ pub(crate) mod runtime {
                     }
                 })
             };
-            assert!(run("T\nM\n", true).history(TIP, Some(STOP)).is_err());
+            let branch = option_env!("LEAN_CACHE_BRANCH").unwrap_or("dev");
+            let missing = format!("missing tip or marker in protected {branch} first-parent history");
+            assert_eq!(
+                run("T\nM\n", true).history(TIP, Some(STOP)).unwrap_err().to_string(),
+                missing
+            );
             assert!(!history.exists());
-            assert!(run("M\nS\n", true).history(TIP, Some(STOP)).is_err());
-            assert!(run("T\nbad\nS\n", true).history(TIP, Some(STOP)).is_err());
-            assert!(run("fail-fetch", true).history(TIP, Some(STOP)).is_err());
+            assert_eq!(
+                run("M\nS\n", true).history(TIP, Some(STOP)).unwrap_err().to_string(),
+                missing
+            );
+            assert_eq!(
+                run("T\nbad\nS\n", true).history(TIP, Some(STOP)).unwrap_err().to_string(),
+                format!("invalid protected {branch} first parent")
+            );
+            assert_eq!(
+                run("fail-fetch", true).history(TIP, Some(STOP)).unwrap_err().to_string(),
+                format!("read protected {branch} history: fetch failed")
+            );
             assert!(!history.exists());
             assert_eq!(run("T\nM\nS\n", true).history(TIP, Some(STOP))?, [TIP, MID]);
             assert_eq!(run("T\nM\n", false).history(TIP, None)?, [TIP, MID]);
@@ -1845,11 +1860,13 @@ pub(crate) mod runtime {
         }
         #[test]
         fn history_refuses_bad_ids_before_any_read_and_reports_comparison_fields_in_order() {
+            let branch = option_env!("LEAN_CACHE_BRANCH").unwrap_or("dev");
+            let comparison = format!("invalid protected {branch} comparison");
             let client = mock(Path::new("."), |_, _, _| panic!("unexpected observation"));
             for (tip, marker) in [("bad", Some("bad")), (TIP, Some("bad")), ("bad", None)] {
                 assert_eq!(
                     client.history(tip, marker).unwrap_err().to_string(),
-                    "invalid protected dev revision"
+                    format!("invalid protected {branch} revision")
                 );
             }
             for (body, msg) in [
@@ -1860,7 +1877,7 @@ pub(crate) mod runtime {
                 ),
                 (
                     json!({"merge_base_commit":{"sha":TIP},"ahead_by":2}),
-                    "invalid protected dev comparison",
+                    comparison.as_str(),
                 ),
             ] {
                 let client = mock(Path::new("."), move |program, _, timeout| {
