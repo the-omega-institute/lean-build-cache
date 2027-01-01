@@ -2291,18 +2291,22 @@ fn argument_name(s: &str) -> ArgName {
 enum Switch {
     Prepare,
     Matrix,
+    Local,
     Other,
 }
 
 #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
     (out is Prepare)==(raw@=="--prepare-only"@),
     (out is Matrix)==(raw@=="--matrix"@),
+    (out is Local)==(raw@=="--local"@),
 ))]
 fn mode_option(raw: &str) -> Switch {
     if raw == "--prepare-only" {
         Switch::Prepare
     } else if raw == "--matrix" {
         Switch::Matrix
+    } else if raw == "--local" {
+        Switch::Local
     } else {
         Switch::Other
     }
@@ -3255,6 +3259,238 @@ fn still_active(batches: usize) -> bool {
     batches != 0
 }
 
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok == (!local || (!prepare && !matrix))))]
+fn compatible_mode(local: bool, prepare: bool, matrix: bool) -> bool {
+    !local || (!prepare && !matrix)
+}
+
+const LOCAL_GROUP_COUNT: &str = "expected one ready compiler batch";
+const LOCAL_EMPTY_BATCH: &str = "empty compiler batch";
+const LOCAL_NO_PROGRESS: &str = "local compiler batch did not advance the schedule";
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn local_advanced(before: (usize, usize), after: (usize, usize)) -> bool {
+    after.0 <= before.0 && after.1 <= before.1 && (after.0 < before.0 || after.1 < before.1)
+}
+
+enum LocalEvent<G,S,J,R,E> {
+    Select(u64, u64, Result<Vec<G>,E>),
+    Scopes(Seq<G>, Result<S,E>),
+    Assign(u64, Seq<G>, S, Result<Option<J>,E>, (usize,usize), (usize,usize)),
+    Execute(J, Result<R,E>),
+    Accept(J, R, Result<(),E>),
+    Report(u64, Result<(),E>),
+}
+
+type LocalLog<T> = Seq<LocalEvent<
+    <T as LocalRounds>::Group, <T as LocalRounds>::Scopes, <T as LocalRounds>::Job,
+    <T as LocalRounds>::Row, <T as LocalRounds>::Error
+>>;
+
+trait LocalRounds: Sized {
+    type Group;
+    type Scopes;
+    type Job;
+    type Row;
+    type Error;
+    spec fn remaining(&self) -> (usize, usize);
+    spec fn events(&self) -> LocalLog<Self>;
+    spec fn number(job: &Self::Job) -> u64;
+    spec fn diagnostic(message: Seq<char>) -> Self::Error;
+
+    fn pending_work(&self) -> (r: (usize, usize))
+        ensures r == self.remaining();
+    fn batch_number(job: &Self::Job) -> (n: u64)
+        ensures n == Self::number(job);
+    fn invalid(message: &'static str) -> (e: Self::Error)
+        ensures e == Self::diagnostic(message@);
+
+    fn select(&mut self, previous: u64, slots: u64) -> (r: Result<Vec<Self::Group>,Self::Error>)
+        ensures final(self).events() == old(self).events().push(LocalEvent::Select(previous,slots,r)),
+            final(self).remaining() == old(self).remaining();
+    fn scopes(&mut self, groups: &[Self::Group]) -> (r: Result<Self::Scopes,Self::Error>)
+        ensures final(self).events() == old(self).events().push(LocalEvent::Scopes(groups@,r)),
+            final(self).remaining() == old(self).remaining();
+    fn assign(&mut self, previous: u64, groups: Vec<Self::Group>, scopes: Self::Scopes)
+        -> (r: Result<Option<Self::Job>,Self::Error>)
+        ensures
+            final(self).events() == old(self).events().push(
+                LocalEvent::Assign(previous,groups@,scopes,r,old(self).remaining(),final(self).remaining())),
+            r matches Ok(Some(job)) ==> (groups.len() == 1 ==> Self::number(&job) == previous + 1);
+    fn execute(&mut self, job: &Self::Job) -> (r: Result<Self::Row,Self::Error>)
+        ensures final(self).events() == old(self).events().push(LocalEvent::Execute(*job,r)),
+            final(self).remaining() == old(self).remaining();
+    fn accept(&mut self, job: &Self::Job, row: Self::Row) -> (r: Result<(),Self::Error>)
+        ensures final(self).events() == old(self).events().push(LocalEvent::Accept(*job,row,r)),
+            final(self).remaining() == old(self).remaining();
+    fn report(&mut self, id: u64) -> (r: Result<(),Self::Error>)
+        ensures final(self).events() == old(self).events().push(LocalEvent::Report(id,r)),
+            final(self).remaining() == old(self).remaining();
+}
+
+spec fn local_worker_trace<T: LocalRounds>(
+    log: LocalLog<T>, i: int, job: T::Job, out: Result<u64,T::Error>,
+) -> bool {
+    0 <= i < log.len() && match log[i] {
+        LocalEvent::Execute(ran,result) => ran == job && match result {
+            Err(e) => i+1 == log.len() && out == Err(e),
+            Ok(row) => i+1 < log.len() && match log[i+1] {
+                LocalEvent::Accept(accepted,input,verdict) => accepted == job && input == row && match verdict {
+                    Err(e) => i+2 == log.len() && out == Err(e),
+                    Ok(()) => i+3 == log.len() && match log[i+2] {
+                        LocalEvent::Report(id,reported) => id == T::number(&job) &&
+                            out == match reported { Err(e) => Err(e), Ok(()) => Ok(id) },
+                        _ => false,
+                    },
+                },
+                _ => false,
+            },
+        },
+        _ => false,
+    }
+}
+
+spec fn local_round_trace<T: LocalRounds>(
+    log: LocalLog<T>, i: int, previous: u64, out: Result<u64,T::Error>,
+) -> bool {
+    0 <= i < log.len() && match log[i] {
+        LocalEvent::Select(serial,slots,selection) => serial == previous && slots == 1 && match selection {
+            Err(e) => i+1 == log.len() && out == Err(e),
+            Ok(groups) => if groups.len() != 1 {
+                i+1 == log.len() && out == Err(T::diagnostic(LOCAL_GROUP_COUNT@))
+            } else {
+                i+1 < log.len() && match log[i+1] {
+                    LocalEvent::Scopes(selected,scoped) => selected == groups@ && match scoped {
+                        Err(e) => i+2 == log.len() && out == Err(e),
+                        Ok(scopes) => i+2 < log.len() && match log[i+2] {
+                            LocalEvent::Assign(n,assigned,used,result,before,after) =>
+                                n == previous && assigned == groups@ && used == scopes && match result {
+                                    Err(e) => i+3 == log.len() && out == Err(e),
+                                    Ok(None) => i+3 == log.len() && out == Err(T::diagnostic(LOCAL_EMPTY_BATCH@)),
+                                    Ok(Some(job)) => if !local_advanced(before,after) {
+                                        i+3 == log.len() && out == Err(T::diagnostic(LOCAL_NO_PROGRESS@))
+                                    } else {
+                                        local_worker_trace::<T>(log,i+3,job,out)
+                                    },
+                                },
+                            _ => false,
+                        },
+                    },
+                    _ => false,
+                }
+            },
+        },
+        _ => false,
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait LocalRounds: Sized {
+    type Group;
+    type Scopes;
+    type Job;
+    type Row;
+    type Error;
+    fn pending_work(&self) -> (usize, usize);
+    fn batch_number(job: &Self::Job) -> u64;
+    fn invalid(message: &'static str) -> Self::Error;
+    fn select(&mut self, previous: u64, slots: u64) -> Result<Vec<Self::Group>, Self::Error>;
+    fn scopes(&mut self, groups: &[Self::Group]) -> Result<Self::Scopes, Self::Error>;
+    fn assign(
+        &mut self,
+        previous: u64,
+        groups: Vec<Self::Group>,
+        scopes: Self::Scopes,
+    ) -> Result<Option<Self::Job>, Self::Error>;
+    fn execute(&mut self, job: &Self::Job) -> Result<Self::Row, Self::Error>;
+    fn accept(&mut self, job: &Self::Job, row: Self::Row) -> Result<(), Self::Error>;
+    fn report(&mut self, id: u64) -> Result<(), Self::Error>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==local_advanced(before,after)))]
+fn local_progress(before: (usize, usize), after: (usize, usize)) -> bool {
+    after.0 <= before.0 && after.1 <= before.1 && (after.0 < before.0 || after.1 < before.1)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    final(io).events().len() > old(io).events().len(),
+    final(io).events().take(old(io).events().len() as int) == old(io).events(),
+    local_round_trace::<T>(final(io).events(),old(io).events().len() as int,previous,out),
+    out matches Ok(id) ==> id == previous + 1 && local_advanced(old(io).remaining(),final(io).remaining()),
+))]
+fn run_local_round<T: LocalRounds>(io: &mut T, previous: u64) -> Result<u64, T::Error> {
+    let groups = io.select(previous, 1)?;
+    if !group_count(groups.len(), false) {
+        return Err(T::invalid(LOCAL_GROUP_COUNT));
+    }
+    let before = io.pending_work();
+    let scopes = io.scopes(&groups)?;
+    let Some(job) = io.assign(previous, groups, scopes)? else {
+        return Err(T::invalid(LOCAL_EMPTY_BATCH));
+    };
+    if !local_progress(before, io.pending_work()) {
+        return Err(T::invalid(LOCAL_NO_PROGRESS));
+    }
+    let row = io.execute(&job)?;
+    io.accept(&job, row)?;
+    let id = T::batch_number(&job);
+    io.report(id)?;
+    Ok(id)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn failed_local_round<I: LocalRounds>(log: LocalLog<I>, start: nat, e: I::Error) -> bool {
+    exists|i:int, previous:u64| start <= i &&
+        #[trigger] local_round_trace::<I>(log,i,previous,Err(e))
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    final(io).events().take(old(io).events().len() as int) == old(io).events(),
+    out is Ok ==> final(io).remaining() == (0usize, 0usize),
+    out matches Err(e) ==> failed_local_round::<I>(final(io).events(), old(io).events().len(), e),
+))]
+fn drive_local<I: LocalRounds>(io: &mut I) -> Result<(), I::Error> {
+    let mut serial = 0u64;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant io.events().len() >= old(io).events().len(),
+            io.events().take(old(io).events().len() as int) == old(io).events(),
+        decreases io.remaining().0 as int + io.remaining().1,
+    ))]
+    loop {
+        let (waiting, lanes) = io.pending_work();
+        if !work_left(waiting, lanes, 0) {
+            return Ok(());
+        }
+        #[cfg(verus_keep_ghost)]
+        let before: Ghost<LocalLog<I>> = verus_exec_expr!(Ghost(io.events()));
+        let next = run_local_round(io, serial);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(io.events().take(before@.len() as int) == before@);
+            vstd::assert_seqs_equal!(
+                io.events().take(old(io).events().len() as int),
+                before@.take(old(io).events().len() as int)
+            );
+        }
+        match next {
+            Ok(id) => serial = id,
+            Err(e) => {
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    assert(old(io).events().len() <= before@.len());
+                    assert(local_round_trace::<I>(io.events(),before@.len() as int,serial,Err(e)));
+                    assert(failed_local_round::<I>(io.events(), old(io).events().len(), e));
+                }
+                return Err(e);
+            }
+        }
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -3271,6 +3507,7 @@ pub mod runtime {
         pub plan: PathBuf,
         pub prepare_only: bool,
         pub matrix: bool,
+        pub local: bool,
         pub directory: Option<PathBuf>,
         pub pending: Option<PathBuf>,
         pub max_active: Option<u64>,
@@ -3278,11 +3515,11 @@ pub mod runtime {
         pub shards_per_batch: u64,
     }
 
-    // verus-boundary bad0476c923ec33d9de607369370db48ad9d9b9091e5dc4f7345c94595c19ef8 Read CLI tokens, split attached or separate values and convert paths and unsigned numbers through std. Bind mode_option, argument_name, initial_limits, override_limit and destination to the coordinator options.
+    // verus-boundary 38e73f5b483e8c0feb36a174bd5081c9d082df8a050fa95523a5e97a44f5bf5f Read CLI tokens, split attached or separate values and convert paths and unsigned numbers through std. Bind mode_option, argument_name, initial_limits, override_limit and destination to the coordinator options.
     pub fn parse(args: impl IntoIterator<Item = impl AsRef<str>>) -> Result<Options> {
         let mut args = args.into_iter();
         let (mut plan, mut directory, mut pending) = (None, None, None);
-        let (mut prepare_only, mut matrix) = (false, false);
+        let (mut prepare_only, mut matrix, mut local) = (false, false, false);
         let mut limits = initial_limits();
         while let Some(arg) = args.next() {
             let raw = arg.as_ref();
@@ -3293,6 +3530,10 @@ pub mod runtime {
                 }
                 Switch::Matrix => {
                     matrix = true;
+                    continue;
+                }
+                Switch::Local => {
+                    local = true;
                     continue;
                 }
                 Switch::Other => {}
@@ -3322,6 +3563,9 @@ pub mod runtime {
                 ArgName::Unknown => return Err(format!("unrecognized argument {flag}").into()),
             }
         }
+        if !compatible_mode(local, prepare_only, matrix) {
+            return Err("--local cannot be combined with --prepare-only or --matrix".into());
+        }
         let (plan, target) = destination(plan, prepare_only, directory, pending)?;
         let (directory, pending) = match target {
             Destination::Prepare(dir) => (Some(dir), None),
@@ -3331,6 +3575,7 @@ pub mod runtime {
             plan,
             prepare_only,
             matrix,
+            local,
             directory,
             pending,
             max_active: limits.active,
@@ -3922,6 +4167,121 @@ pub mod runtime {
                 Sha256::digest(serde_json::to_vec(&input).unwrap())
             ));
             (plan, pending, rows, child, parent)
+        }
+
+        #[test]
+        fn local_batches_credit_only_accepted_results_before_selecting_again() {
+            use std::cell::RefCell;
+
+            assert!(parse(["--plan", "p", "--pending", "q", "--local"]).unwrap().local);
+            assert!(!parse(["--plan", "p", "--pending", "q"]).unwrap().local);
+            assert!(parse(["--plan", "p", "--pending", "q", "--local", "--matrix"]).is_err());
+            assert!(parse(["--plan", "p", "--prepare-only", "--directory", "d", "--local"]).is_err());
+            let (plan, pending, rows, child, parent) = recovery_pair();
+            let opts = parse(["--plan", "p", "--pending", "q", "--local", "--max-active", "4",
+                "--units-per-batch", "1", "--shards-per-batch", "1"]).unwrap();
+            let expected = [
+                ("units", json!([parent]), json!([]), json!([])),
+                ("shards", json!([0]), json!([parent]), json!([parent])),
+                ("units", json!([child]), json!([parent]), json!([parent])),
+                ("shards", json!([1]), json!([child, parent]), json!([child, parent])),
+            ];
+            for stop in ["ok", "worker", "judge", "binding", "multiple", "empty", "scope", "stalled", "report"] {
+                let mut schedule = Schedule::new(&plan, pending.clone(), json!({}), &mut admit).unwrap();
+                let trace = RefCell::new(Vec::new());
+                let mut index = 0;
+                let mut query = |cmd: &str, request: &Value| -> Result<Value> {
+                    let (phase, keys, received, scoped) = &expected[index];
+                    trace.borrow_mut().push(cmd.to_owned());
+                    match cmd {
+                        "plan-compiler-dispatch" => {
+                            assert_eq!(request["graph"]["received"], *received);
+                            assert_eq!(request["active"], 0);
+                            assert_eq!(request["sent"], 0);
+                            assert_eq!(request["serial"], index);
+                            assert_eq!(request["matrix"], false);
+                            assert_eq!(request["maximum"], 1);
+                            let group = json!([phase, keys]);
+                            let groups = match stop {
+                                "multiple" => json!([group, group]),
+                                "empty" => json!([]),
+                                "stalled" => json!([["units", ["9".repeat(64)]]]),
+                                _ => json!([group]),
+                            };
+                            Ok(json!({"groups":groups}))
+                        }
+                        "compiler-receipt-scopes" => {
+                            if stop == "scope" { return Err("missing receipt scope".into()); }
+                            if stop != "stalled" {
+                                assert_eq!(request["groups"], json!([[phase, keys]]));
+                            }
+                            Ok(json!([scoped]))
+                        }
+                        "check-compiler-batch" => {
+                            assert_eq!(request["assignment"], *keys);
+                            assert_eq!(request["phase"], *phase);
+                            index += 1;
+                            if stop == "judge" { return Err("first receipt refusal".into()); }
+                            Ok(Value::Null)
+                        }
+                        _ => panic!("unexpected command {cmd}"),
+                    }
+                };
+                let result = serial_batches(&opts, &mut schedule, &mut query,
+                    |(id, phase, keys, scope)| {
+                        let (p, k, _, s) = &expected[*id as usize - 1];
+                        assert_eq!((phase.as_str(), json!(keys)), (*p, k.clone()));
+                        let expected_scope: Rows = s.as_array().unwrap().iter().map(|key| {
+                            let key = key.as_str().unwrap();
+                            (key.to_owned(), rows[key].clone())
+                        }).collect();
+                        assert_eq!(*scope, json!(expected_scope));
+                        trace.borrow_mut().push("worker".into());
+                        if stop == "worker" { return Err("first worker fault".into()); }
+                        if phase == "shards" { return Ok(json!({"lanes":keys})); }
+                        let key = keys[0].as_str().unwrap();
+                        let mut receipt = json!({(key):rows[key]});
+                        if stop == "binding" { receipt[key]["cache_id"] = json!("0".repeat(64)); }
+                        Ok(receipt)
+                    },
+                    |_, id| {
+                        assert!(id > 0);
+                        trace.borrow_mut().push("accepted".into());
+                        if stop == "report" { return Err("progress failed".into()); }
+                        Ok(())
+                    },
+                );
+                let success = [
+                    "plan-compiler-dispatch", "compiler-receipt-scopes", "worker",
+                    "check-compiler-batch", "accepted",
+                ];
+                if stop == "ok" {
+                    result.unwrap();
+                    assert_eq!(trace.into_inner(), success.repeat(4));
+                    assert_eq!(json!(schedule.receipts), rows);
+                    assert_eq!(schedule.finished, BTreeSet::from([0, 1]));
+                    serial_batches(&opts, &mut schedule, &mut |_, _| panic!("warm query"),
+                        |_| panic!("warm worker"), |_, _| panic!("warm report")).unwrap();
+                } else {
+                    let (message, events) = match stop {
+                        "scope" => ("missing receipt scope", 2),
+                        "stalled" => (LOCAL_NO_PROGRESS, 2),
+                        "report" => ("progress failed", 5),
+                        "worker" => ("first worker fault", 3),
+                        "judge" => ("first receipt refusal", 4),
+                        "binding" => ("compiler checkpoint differs from selected prerequisites", 4),
+                        _ => ("expected one ready compiler batch", 1),
+                    };
+                    assert_eq!(result.unwrap_err().to_string(), message);
+                    assert_eq!(trace.into_inner(), success[..events]);
+                    if stop == "report" {
+                        assert_eq!(json!(schedule.receipts), json!({(parent.clone()): rows[&parent]}));
+                    } else {
+                        assert!(schedule.receipts.is_empty());
+                    }
+                    assert!(schedule.finished.is_empty());
+                }
+            }
         }
 
         fn refresh_pair(
@@ -5508,6 +5868,149 @@ pub mod runtime {
         }
     }
 
+    // verus-boundary 096b8b78e124d0b57059edeb5e9275ffd1390423a1c1d098d4b0588b3fdbc39f Join the local command to the same publisher executable and inherit the protected workflow and SDK environment.
+    fn local_command() -> Result<Command> {
+        let mut command = publication()?;
+        command.arg("compiler-coordinate-batch");
+        command.env("LEAN_MODULE_ACTIONS_CACHE", "1");
+        Ok(command)
+    }
+
+    // verus-boundary 3d62d7eecf39f12bc75c7521f09f69830eec7562e2e75370844713a481693af9 Wait for the publisher process and retain its original output streams and termination status.
+    fn local_status(command: &mut Command) -> Result<()> {
+        let status = command.status()?;
+        if !status.success() {
+            return Err(format!("compiler-coordinate-batch failed: {status}").into());
+        }
+        Ok(())
+    }
+
+    // verus-boundary 2a08c4e7594531607812531ac9524d2786160fa16f47904549bfa3120f78f5c6 Save the assigned keys and scoped receipts in a new private batch directory, invoke the original worker with four paths, and decode only its successful result.
+    fn local_result(
+        plan: &Path,
+        dir: &Path,
+        (id, phase, values, scope): &Assignment,
+    ) -> Result<Value> {
+        let batch = dir.join(id.to_string());
+        fs::DirBuilder::new().mode(0o700).create(&batch)?;
+        let assignment = batch.join("assignment.json");
+        let receipts = batch.join("receipts.json");
+        let result = batch.join("result.json");
+        fs::write(&assignment, serde_json::to_vec(values)?)?;
+        fs::write(&receipts, serde_json::to_vec(scope)?)?;
+        local_status(
+            local_command()?
+                .arg(phase)
+                .args([plan, &assignment, &receipts, &result]),
+        )?;
+        read(&result)
+    }
+
+    struct Serial<'a, 'p, 'q, W, F> {
+        opts: &'a Options,
+        schedule: &'a mut Schedule<'p>,
+        query: &'a mut Query<'q>,
+        worker: W,
+        report: F,
+    }
+
+    impl<'p, W, F> LocalRounds for Serial<'_, 'p, '_, W, F>
+    where
+        W: FnMut(&Assignment) -> Result<Value>,
+        F: FnMut(&Schedule<'p>, u64) -> Result<()>,
+    {
+        type Group = Group;
+        type Scopes = Vec<Value>;
+        type Job = Assignment;
+        type Row = Value;
+        type Error = Box<dyn std::error::Error>;
+
+        // verus-boundary 0b63bf7dd000a1898b0776359f02ac308c2e83ae41de2d70aa58fc5c86557a8f Read the two live waiting sets.
+        fn pending_work(&self) -> (usize, usize) {
+            (self.schedule.waiting.len(), self.schedule.lanes.len())
+        }
+
+        // verus-boundary b1f3da7f642ade0894e1268f5c8b32bc47651a0b206850a8ae60e6e40ee815fd Project the number assigned by the existing batch numbering logic.
+        fn batch_number(job: &Assignment) -> u64 {
+            job.0
+        }
+
+        // verus-boundary 41448c008f4332a2f51b83f62f47e4cd2d50fc2af173795a808e1848ccd2ebe5 Convert the round's selected static diagnostic to the original boxed error.
+        fn invalid(message: &'static str) -> Self::Error {
+            message.into()
+        }
+
+        // verus-boundary b53813f8f9e086b723ed0f1e110c2c8ffe68e3ef606ae7223033809ad45fa681 Serialize the single-wave selector request and decode its groups. There is no workflow submission or in-flight work.
+        fn select(&mut self, serial: u64, slots: u64) -> Result<Vec<Group>> {
+            let mut request = self.schedule.request(self.opts, 0, serial, 0);
+            request.matrix = false;
+            request.maximum = Some(slots);
+            let mut wave = (self.query)("plan-compiler-dispatch", &serde_json::to_value(request)?)?;
+            Ok(serde_json::from_value(wave["groups"].take())?)
+        }
+
+        // verus-boundary 603e6fcc74e880eb8833294c72b16b3d6765cb7a0614b84fee688663a80b4c60 Forward the selected groups to the original receipt-scope projection.
+        fn scopes(&mut self, groups: &[Group]) -> Result<Vec<Value>> {
+            self.schedule.receipt_groups(groups, self.query)
+        }
+
+        // verus-boundary 0720d23af64af37f379e9fee9358ee02e9a480e7efe7f4991a47920b70775970 Forward groups and scopes to the existing numbering and pending-set update, then extract the last assignment if supplied.
+        fn assign(
+            &mut self,
+            previous: u64,
+            groups: Vec<Group>,
+            scopes: Vec<Value>,
+        ) -> Result<Option<Assignment>> {
+            Ok(self.schedule.assign(previous, groups, scopes)?.pop())
+        }
+
+        // verus-boundary 599ef44b4e6982f8dc4551777e0d96839b48aeb46167ce78150d113194db358d Call the same blocking worker adapter with the exact assignment.
+        fn execute(&mut self, job: &Assignment) -> Result<Value> {
+            (self.worker)(job)
+        }
+
+        // verus-boundary a3fb11f649b94ac223ed6df1c875e48b28ed2dae0c44d9fa7c8799f655b61f9f Pass the worker result and its assignment to the original batch verdict and inventory update.
+        fn accept(&mut self, job: &Assignment, row: Value) -> Result<()> {
+            self.schedule.accept(&job.1, &job.2, row, self.query)
+        }
+
+        // verus-boundary a66573c202257285a2c43f83c206fdc628e929eb69d87703b4ef0b4135ae8cbf Report the accepted batch through the existing progress adapter.
+        fn report(&mut self, id: u64) -> Result<()> {
+            (self.report)(self.schedule, id)
+        }
+    }
+
+    // verus-boundary 876eb58fbc2b765c5ddf892b769b9f298f701961106a5ab8829b02c7addcf171 Supply the native schedule and callbacks to drive_local, retaining its result.
+    fn serial_batches<'p>(
+        opts: &Options,
+        schedule: &mut Schedule<'p>,
+        query: &mut Query<'_>,
+        worker: impl FnMut(&Assignment) -> Result<Value>,
+        report: impl FnMut(&Schedule<'p>, u64) -> Result<()>,
+    ) -> Result<()> {
+        drive_local(&mut Serial { opts, schedule, query, worker, report })
+    }
+
+    // verus-boundary c6ebcaa4ab791cb3df3d5321ffb270a14fb8512b233a53612b90ae9020ef0476 Create a private runner-owned receipt directory and supply the ordinary worker and progress callbacks to the local coordinator.
+    fn local_ready(session: &mut Session<'_, '_, '_, '_, '_, '_>) -> Result<()> {
+        let temp = env::var_os("RUNNER_TEMP").ok_or("missing runner temp")?;
+        let dir = PathBuf::from(temp).join(format!("compiler-local-batches-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let opts = session.opts;
+        let progress = session.progress;
+        let active = &session.active;
+        serial_batches(
+            opts,
+            session.schedule,
+            session.query,
+            |job| local_result(&opts.plan, &dir, job),
+            |schedule, batch| {
+                println!("Accepted local compiler batch {batch}");
+                progress.report(schedule, active, true, None)
+            },
+        )
+    }
+
     // verus-boundary db9bb817d830209d37b5bb7d422295f7001ddecba7777b00232b4d0344d77fd1 Open the GitHub process client and sibling classifier, then drive dispatch_step with live collection sizes until the verified cursor stops. The host controls external response time and loop liveness.
     fn dispatch_ready(
         opts: &Options,
@@ -5623,9 +6126,20 @@ pub mod runtime {
             read(&path)
         }
     }
-    // verus-boundary 614779588fec05a1fff3ddb38ca2a73736b7d37fb97dbfdc46c850ebfa0e50f6 Bind the plan file, scratch paths and installed publisher to dispatch_inputs, Schedule::new and coordinate, passing the prepared flag to refresh_inventory.
+    // verus-boundary 648c359c4a458f5e0a618193ba82cb93290bfd0306078b8a40e43412181bee07 Bind prepared files and inventory to the installed publisher. Local mode checks parent admission before selecting work.
     fn dispatch(opts: Options) -> Result<()> {
+        if opts.local {
+            local_status(&mut local_command()?)?;
+            let parent = env::var("GITHUB_RUN_ID")?.parse::<u64>()?;
+            let attempt = env::var("GITHUB_RUN_ATTEMPT")?.parse::<u64>()?;
+            if !valid_parent(parent, attempt) {
+                return Err("expected a positive integer".into());
+            }
+        }
         let plan = read(&opts.plan)?;
+        if opts.local && plan["compiler_dag"]["coherent"] != true {
+            return Err("expected a coherent compiler plan for local coordination".into());
+        }
         let dir = Scratch::new()?;
         let root = &dir.0;
         let mut io = Inventory {
@@ -5782,8 +6296,11 @@ pub mod runtime {
             });
             (stop, heartbeat)
         }
-        // verus-boundary 5c43f791dca3e07cbbfa57cecec94e6595cfd8d7572d3ad734c59409f15eb958 Forward the borrowed dispatch state to dispatch_ready, preserving the result.
+        // verus-boundary 2c04c6861e940ea1ffe5e9a4d5eaa57cc2b22c74f4cc6e6dfcb4488e79a06f2a Run the selected native coordinator with its borrowed scheduling state.
         fn assign(&mut self) -> Result<()> {
+            if self.opts.local {
+                return local_ready(self);
+            }
             dispatch_ready(
                 self.opts,
                 self.root,

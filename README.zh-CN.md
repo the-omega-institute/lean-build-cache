@@ -51,10 +51,17 @@ PUBLISHER="$RUNNER_TEMP/target/release/trureturing-compiler-publication"
 | `module-plan` | 设置 `LEAN_MODULE_ACTIONS_CACHE=1`，先重放固定源码对应的计划。仅缺少 Release、缺少计划资产或遇到零字节 `starter` 时允许冷规划。此步可能写目录缓存和 Release 资产，替换 `$RUNNER_TEMP/module-plan.json` 前会再核对检出源码。 |
 | `compiler-coordinate-prepare` | 读取计划和现有回执，保留临时目录下的 `compiler-resume/module-plan.json` 和 `compiler-resume/pending.json`。 |
 | `compiler-coordinate` | 调用同目录协调器，派发未完成工作并核对结果。 |
+| `compiler-coordinate-local` | 在受保护的父任务中一次执行一个就绪批次。验收通过后才选择下一批。 |
 | `compiler-assigned` | 已核准的子任务按计划和分配执行，向父任务交回 `compiler-result/result.json`。 |
 | `module-stage` | 受保护的父任务读取 `$RUNNER_TEMP/module-plan.json`，仅在暂存成功后把同目录的 `module-index.json.partial` 改名为 `module-index.json`。 |
 | `module-shard-recovery restore compiler STAGED TAG targets-file FILE` | 在干净的检出中恢复。暂存索引用 `true`，正式索引用 `false`。缺少索引退出 3，恢复不全退出 1。 |
 | `module-promote` | 提供 `INPUT_VERSION` 和独立验证得到的 `LEAN_COMPILER_VERIFIED_INDEX_SHA256`（64 位小写十六进制）。发布程序核对索引与分片，读回正式索引后确认验收标签。 |
+
+小包可在同一准备步骤后改用 `compiler-coordinate-local`。发布器和协调器都须支持该命令，
+v0.3.14 尚不支持。父任务要准备和子任务相同的固定源码、Lean 工具链、Actions 缓存运行环境和分片上传工具。
+单机执行沿用原计划和批大小，一次只占一个执行槽，不派发子工作流。库存齐全时不启动编译任务。
+执行或回执验收失败时，查看 `$RUNNER_TEMP/compiler-local-batches-<pid>/<批号>/`，重试前刷新库存。
+只有结果文件还不能确认批次通过。暂存、独立验证和晋升步骤保持不变。
 
 Release 中的 `compiler-plan-v2.json` 最多为 1 GiB（1,073,741,824 字节）。
 本地 `module-plan.json` 末尾可额外附加一个换行符（LF）。

@@ -63,10 +63,21 @@ through the publisher with the real Actions environment and `INPUT_KIND=compiler
 | `module-plan` | Set `LEAN_MODULE_ACTIONS_CACHE=1`. Replay the plan for the pinned source. Only a missing Release, a missing plan asset or an empty `starter` permits cold planning. This step can write the catalog and Release assets. It rechecks the checkout before replacing `$RUNNER_TEMP/module-plan.json`. |
 | `compiler-coordinate-prepare` | Read the plan and inventory. Preserve `compiler-resume/module-plan.json` and `compiler-resume/pending.json` under the runner temporary directory. |
 | `compiler-coordinate` | Call the sibling coordinator to dispatch pending work and reconcile results. |
+| `compiler-coordinate-local` | Run one ready batch at a time on the protected parent runner. Check each result before selecting the next batch. |
 | `compiler-assigned` | The verified child uses the supplied plan and assignment. Forward `compiler-result/result.json` to the parent. |
 | `module-stage` | The protected parent reads `$RUNNER_TEMP/module-plan.json`. Only a successful stage renames `module-index.json.partial` to `module-index.json` in that directory. |
 | `module-shard-recovery restore compiler STAGED TAG targets-file FILE` | Pass `true` for a staged index and `false` for a published one. Use a clean checkout. A missing index returns 3. A partial restore returns 1. |
 | `module-promote` | Supply `INPUT_VERSION` and the independent verifier's `LEAN_COMPILER_VERIFIED_INDEX_SHA256` (64 lowercase hex digits). The protected publisher checks the staged bytes and shards, then reads back the final index before accepting its label. |
+
+For a small package, use `compiler-coordinate-local` in place of
+`compiler-coordinate` after the same prepare step. Both tools must support this
+command. The v0.3.14 pair predates it. The parent needs the pinned source,
+Lean toolchain, Actions cache runtime and shard uploader used by the workers.
+The local command keeps the plan and batch sizes, always uses one slot and
+submits no child workflows. A warm inventory needs no worker. On a worker or
+receipt error, inspect `$RUNNER_TEMP/compiler-local-batches-<pid>/<batch>/`
+and refresh the inventory before retrying. A result file alone does not
+establish acceptance. Staging, independent verification and promotion still apply.
 
 The Release asset `compiler-plan-v2.json` accepts up to 1 GiB (1,073,741,824 bytes).
 The local `module-plan.json` can contain one additional trailing LF. The
