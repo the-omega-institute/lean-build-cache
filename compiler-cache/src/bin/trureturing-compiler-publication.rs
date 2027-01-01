@@ -2674,6 +2674,7 @@ enum Invocation<'a, A> {
     ModulePlan,
     Publication(publication_action::Action),
     Coordinate(dispatch_action::Operation),
+    LocalBatch(&'a [A]),
     PlanCompiler,
     RecoverReceipts(&'a [A]),
     Baseline(&'a [A]),
@@ -2935,7 +2936,9 @@ spec fn publication_route<'a, A>(name: &str, a: &'a [A], rest: &'a [A]) -> Route
     else if n == 1 && name@ == "module-promote"@ { Some(Invocation::Publication(publication_action::Action::Promote)) }
     else if n == 1 && name@ == "compiler-coordinate-prepare"@ { Some(Invocation::Coordinate(dispatch_action::Operation::Prepare)) }
     else if n == 1 && name@ == "compiler-coordinate"@ { Some(Invocation::Coordinate(dispatch_action::Operation::Coordinate)) }
+    else if n == 1 && name@ == "compiler-coordinate-local"@ { Some(Invocation::Coordinate(dispatch_action::Operation::Local)) }
     else if n == 1 && name@ == "compiler-assigned"@ { Some(Invocation::Coordinate(dispatch_action::Operation::Assigned)) }
+    else if (n == 1 || n == 6) && name@ == "compiler-coordinate-batch"@ { Some(Invocation::LocalBatch(rest)) }
     else if n == 1 && name@ == "plan-compiler-checkout"@ { Some(Invocation::PlanCompiler) }
     else if name@ == "recover-module-receipts"@ { Some(Invocation::RecoverReceipts(rest)) }
     else if name@ == "read-published-index"@ { Some(Invocation::Baseline(rest)) }
@@ -2965,7 +2968,8 @@ fn publication_command<'a, A>(name: &str, a: &'a [A], rest: &'a [A]) -> Route<'a
         if let Some(op) = dispatch_action::operation(name) { return Some(Coordinate(op)); }
         if name == "plan-compiler-checkout" { return Some(PlanCompiler); }
     }
-    if name == "recover-module-receipts" { Some(RecoverReceipts(rest)) }
+    if (a.len() == 1 || a.len() == 6) && name == "compiler-coordinate-batch" { Some(LocalBatch(rest)) }
+    else if name == "recover-module-receipts" { Some(RecoverReceipts(rest)) }
     else if name == "read-published-index" { Some(Baseline(rest)) }
     else if name == "select-published-compiler" { Some(Published(rest, false)) }
     else if name == "restore-published-compiler" { Some(Published(rest, true)) }
@@ -3541,7 +3545,7 @@ mod graph_summary {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary cb169b14157fa2df09ed7766b826845e9098d3a4b371003bc6792f2f535bd403 Forward each typed invocation to its native handler and bind OS paths, standard streams and ExitCode.
+// verus-boundary 816875333fd8c1036c27ff1ca808ad1d8ab0c0ac2c10e8118b9fa155850f24e0 Forward each typed invocation to its native handler and bind OS paths, standard streams and ExitCode.
 fn invoke(command: Invocation<'_, OsString>) -> ExitCode {
     use Invocation::*;
     match command {
@@ -3601,6 +3605,7 @@ fn invoke(command: Invocation<'_, OsString>) -> ExitCode {
         PlanReports => report_matrix::runtime::job(),
         ModulePlan => compiler_checkout::runtime::plan_action(),
         Publication(action) => publication_action::runtime::job(action),
+        LocalBatch(args) => dispatch_action::runtime::local_batch(args),
         Coordinate(op) => dispatch_action::runtime::job(op),
         PlanCompiler => compiler_checkout::runtime::job(),
         RecoverReceipts(args) => module_promotion::runtime::recover(args),
@@ -3763,8 +3768,16 @@ mod tests {
         args[0] = "compiler-coordinate".into();
         assert!(matches!(routed(&args[..1]), Coordinate(Operation::Coordinate)));
         assert!(matches!(routed(&args), Json(_)));
+        args[0] = "compiler-coordinate-local".into();
+        assert!(matches!(routed(&args[..1]), Coordinate(Operation::Local)));
+        assert!(matches!(routed(&args), Json(_)));
         args[0] = "compiler-assigned".into();
         assert!(matches!(routed(&args[..1]), Coordinate(Operation::Assigned)));
+        let local = ["compiler-coordinate-batch", "units", "plan", "order", "receipts", "result"]
+            .map(OsString::from);
+        assert!(matches!(routed(&local[..1]), LocalBatch(paths) if paths.is_empty()));
+        assert!(matches!(routed(&local), LocalBatch(paths) if paths == &local[1..]));
+        assert!(matches!(routed(&local[..5]), Json(_)));
         for (verb, reuse) in [("reuse-module-index", true), ("assemble-module-index", false)] {
             args[0] = verb.into();
             assert!(matches!(routed(&args), ModuleIndex(input, flag)

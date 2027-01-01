@@ -13,20 +13,25 @@ use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
 pub(crate) enum Operation {
     Prepare,
     Coordinate,
+    Local,
     Assigned,
 }
 
 #[cfg_attr(verus_keep_ghost,verus_spec(op => ensures
     (op == Some(Operation::Prepare)) == (name@ == "compiler-coordinate-prepare"@),
     (op == Some(Operation::Coordinate)) == (name@ == "compiler-coordinate"@),
+    (op == Some(Operation::Local)) == (name@ == "compiler-coordinate-local"@),
     (op == Some(Operation::Assigned)) == (name@ == "compiler-assigned"@),
-    op.is_none() == (name@ != "compiler-coordinate-prepare"@ && name@ != "compiler-coordinate"@ && name@ != "compiler-assigned"@)
+    op.is_none() == (name@ != "compiler-coordinate-prepare"@ && name@ != "compiler-coordinate"@
+        && name@ != "compiler-coordinate-local"@ && name@ != "compiler-assigned"@)
 ))]
 pub(crate) fn operation(name: &str) -> Option<Operation> {
     if name == "compiler-coordinate-prepare" {
         Some(Operation::Prepare)
     } else if name == "compiler-coordinate" {
         Some(Operation::Coordinate)
+    } else if name == "compiler-coordinate-local" {
+        Some(Operation::Local)
     } else if name == "compiler-assigned" {
         Some(Operation::Assigned)
     } else {
@@ -103,8 +108,9 @@ spec fn option<'a>(args: Seq<&'a str>, flag: &'a str, value: &'a str) -> Seq<&'a
     if value@ == ""@ { args } else { args.push(flag).push(value) }
 }
 
-spec fn flags<'a>(input: &Inputs<'a>) -> Seq<&'a str> {
-    let args = if input.matrices@ == "true"@ { seq!["--matrix"] } else { seq![] };
+spec fn flags<'a>(input: &Inputs<'a>, local: bool) -> Seq<&'a str> {
+    let args = if local { seq!["--local"] }
+        else if input.matrices@ == "true"@ { seq!["--matrix"] } else { seq![] };
     let args = option(args, "--max-active", input.active);
     let args = option(args, "--units-per-batch", input.units);
     option(args, "--shards-per-batch", input.shards)
@@ -121,10 +127,12 @@ fn push_option<'a>(args: &mut Vec<&'a str>, flag: &'a str, value: &'a str) {
     }
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(args => ensures args@ == flags(input)))]
-fn coordinator_flags<'a>(input: &Inputs<'a>) -> Vec<&'a str> {
+#[cfg_attr(verus_keep_ghost, verus_spec(args => ensures args@ == flags(input, local)))]
+fn coordinator_flags<'a>(input: &Inputs<'a>, local: bool) -> Vec<&'a str> {
     let mut args = Vec::new();
-    if input.matrices == "true" {
+    if local {
+        args.push("--local");
+    } else if input.matrices == "true" {
         args.push("--matrix");
     }
     push_option(&mut args, "--max-active", input.active);
@@ -263,40 +271,45 @@ spec fn prepared<E,V>(log: Seq<Call<E,V>>, i: int, out: Result<(),E>) -> bool {
     }
 }
 
+spec fn worker_run<E,V>(log: Seq<Call<E,V>>, i: int, units: bool, out: Result<(),E>) -> bool {
+    let n = log.len() - i;
+    n >= 1 && if !units {
+        n == 1 && match log[i] {
+            Call::Worker(name,None,exit) => name == "run-compiler-shard-batch"@ && match exit {
+                WorkerExit::Done => out == Ok(()),
+                WorkerExit::Failed(e) | WorkerExit::Declined(e) => out == Err(e),
+            },
+            _ => false,
+        }
+    } else {
+        match log[i] {
+            Call::Lookup(Err(e)) => n == 1 && out == Err(e),
+            Call::Lookup(Ok(b)) => n >= 2 && match log[i+1] {
+                Call::Worker(name,Some(enabled),exit) => name == "run-compiler-units"@ && enabled == b && match exit {
+                    WorkerExit::Done => n == 2 && out == Ok(()),
+                    WorkerExit::Failed(e) => n == 2 && out == Err(e),
+                    WorkerExit::Declined(e) => n == 3 && match log[i+2] {
+                        Call::Handoff(enabled,r) => enabled == b && match r {
+                            Ok(true) => out == Ok(()),
+                            Ok(false) => out == Err(e),
+                            Err(error) => out == Err(error),
+                        },
+                        _ => false,
+                    },
+                },
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+}
+
 spec fn worker<E,V>(log: Seq<Call<E,V>>, i: int, values: Vec<V>, units: bool, out: Result<(),E>) -> bool {
     let n = log.len() - i;
     n >= 1 && match log[i] {
         Call::Save(v,r) => v == values && match r {
             Err(e) => n == 1 && out == Err(e),
-            Ok(()) => n >= 2 && if !units {
-                n == 2 && match log[i+1] {
-                    Call::Worker(name,None,exit) => name == "run-compiler-shard-batch"@ && match exit {
-                        WorkerExit::Done => out == Ok(()),
-                        WorkerExit::Failed(e) | WorkerExit::Declined(e) => out == Err(e),
-                    },
-                    _ => false,
-                }
-            } else {
-                match log[i+1] {
-                    Call::Lookup(Err(e)) => n == 2 && out == Err(e),
-                    Call::Lookup(Ok(b)) => n >= 3 && match log[i+2] {
-                        Call::Worker(name,Some(enabled),exit) => name == "run-compiler-units"@ && enabled == b && match exit {
-                            WorkerExit::Done => n == 3 && out == Ok(()),
-                            WorkerExit::Failed(e) => n == 3 && out == Err(e),
-                            WorkerExit::Declined(e) => n == 4 && match log[i+3] {
-                                Call::Handoff(enabled,r) => enabled == b && match r {
-                                    Ok(true) => out == Ok(()),
-                                    Ok(false) => out == Err(e),
-                                    Err(error) => out == Err(error),
-                                },
-                                _ => false,
-                            },
-                        },
-                        _ => false,
-                    },
-                    _ => false,
-                }
-            },
+            Ok(()) => worker_run(log,i+1,units,out),
         },
         _ => false,
     }
@@ -342,7 +355,8 @@ spec fn assigned<E,V: MatrixValue>(log: Seq<Call<E,V>>, i: int, input: &Inputs, 
 spec fn dispatched<E,V: MatrixValue>(log: Seq<Call<E,V>>, i: int, operation: Operation, input: &Inputs, out: Result<(),E>) -> bool {
     match operation {
         Operation::Prepare => prepared(log,i,out),
-        Operation::Coordinate => log.len() == i+1 && log[i] == Call::<E,V>::Coordinate(flags(input).map_values(|s: &str| s@),out),
+        Operation::Coordinate | Operation::Local => log.len() == i+1 && log[i] ==
+            Call::<E,V>::Coordinate(flags(input, operation is Local).map_values(|s: &str| s@),out),
         Operation::Assigned => if input.phase@ != "matrix"@ {
             log.len() > i && match log[i] {
                 Call::Parse(p,r) => p == input.phase@ && (r is Ok ==> r->Ok_0.0@ == p)
@@ -397,6 +411,14 @@ fn run_assigned<D: Dispatch>(
         Some(Receipts::Selected) => {}
     }
     io.save(values)?;
+    run_worker(io, units)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+    forall|j:int| 0 <= j < old(io).calls().len() ==> (#[trigger] final(io).calls()[j]) == old(io).calls()[j],
+    worker_run(final(io).calls(),old(io).calls().len() as int,units,out),
+))]
+fn run_worker<D: Dispatch>(io: &mut D, units: bool) -> Result<(), D::Error> {
     if units {
         let lookup = io.lookup()?;
         match io.worker("run-compiler-units", Some(lookup)) {
@@ -435,7 +457,8 @@ fn run_compiler_dispatch<D: Dispatch>(
             }
             Ok(())
         }
-        Operation::Coordinate => io.coordinate(coordinator_flags(input)),
+        Operation::Coordinate => io.coordinate(coordinator_flags(input, false)),
+        Operation::Local => io.coordinate(coordinator_flags(input, true)),
         Operation::Assigned => {
             let row = if input.phase == "matrix" {
                 if input.bundle == "" {
@@ -605,6 +628,7 @@ pub(crate) mod runtime {
         temp: &'a Path,
         launcher: &'a Path,
         env: &'a dyn Fn(&str) -> Option<String>,
+        paths: [OsString; 4],
     }
 
     // JSON.parse and Number.isSafeInteger also accept 1e1 and -0. Decode
@@ -624,17 +648,15 @@ pub(crate) mod runtime {
         Ok((phase, values))
     }
 
-    impl<A: Actions> Publisher<'_, A> {
-        // verus-boundary d02225e8b4e9e4bea76c1df5a789a476a7dd782e4d47b76ee48124d47df51166 Join the four fixed handoff filenames to the native runner directory.
-        fn worker_paths(&self) -> [OsString; 4] {
-            [
-                "module-plan.json",
-                "compiler-assignment.json",
-                "compiler-receipts.json",
-                "compiler-result/result.json",
-            ]
-            .map(|path| self.temp.join(path).into_os_string())
-        }
+    // verus-boundary 2f3ce9a69173fb3824e213289845260a3bee62f89e73596150b8d418407461ad Join the four fixed child handoff filenames to the native runner directory.
+    fn worker_paths(temp: &Path) -> [OsString; 4] {
+        [
+            "module-plan.json",
+            "compiler-assignment.json",
+            "compiler-receipts.json",
+            "compiler-result/result.json",
+        ]
+        .map(|path| temp.join(path).into_os_string())
     }
 
     impl<A: Actions> Dispatch for Publisher<'_, A> {
@@ -782,15 +804,14 @@ pub(crate) mod runtime {
             self.io.lookup()
         }
 
-        // verus-boundary 0b51fa8f5d0120c1132ac7457ae4926ca6a961bcf16240dba85afa5ac7fb3eee Invoke the worker on the four runner paths and pass its typed exit to worker_failure.
+        // verus-boundary 1f0e3c7b3d3498be8bcefd01551a167a813349f19b0c3162516ed1835bd9447b Invoke the worker on the same four paths and forward its typed exit.
         fn worker(&mut self, name: &str, lookup: Option<bool>) -> WorkerExit<Self::Error> {
             let mut cmd = Command::new(self.launcher);
             cmd.env("LEAN_MODULE_ACTIONS_CACHE", "1");
             if let Some(enabled) = lookup {
                 cmd.env("LEAN_COMPILER_UNIT_LOOKUP", if enabled { "1" } else { "0" });
             }
-            let paths = self.worker_paths();
-            match self.io.execute(cmd.arg(name).args(&paths), false) {
+            match self.io.execute(cmd.arg(name).args(&self.paths), false) {
                 Ok(_) => WorkerExit::Done,
                 Err(error) => {
                     let code = error
@@ -801,14 +822,13 @@ pub(crate) mod runtime {
             }
         }
 
-        // verus-boundary 67c7c3faf8e0c0b0d96b9d520718537946882c8d5845fb71a09e104d2f3e645e Forward the original four paths and lookup observation to the in-process handoff.
+        // verus-boundary f687c0918939a9249b228545e3afc682b487441042bceccf1c456a91263affd4 Forward the original four paths and lookup observation to the in-process handoff.
         fn handoff(&mut self, lookup: bool) -> Result<bool> {
-            let paths = self.worker_paths();
-            self.io.handoff(&paths, lookup)
+            self.io.handoff(&self.paths, lookup)
         }
     }
 
-    // verus-boundary 092d659b4bddebd3007bff2743a60c54a55700f8806133dc2b2288a43b0c0771 Read the named environment strings and supply the runner paths and process adapter to run_compiler_dispatch.
+    // verus-boundary c6dbf78daf56e624e7e5bf20b7cb80675c9a0c7baf48d435b5f25374b4022bc5 Supply the original job inputs, fixed paths and process adapter to run_compiler_dispatch.
     fn dispatch_env(
         io: &mut impl Actions,
         operation: Operation,
@@ -822,6 +842,7 @@ pub(crate) mod runtime {
                 io,
                 temp,
                 launcher,
+                paths: worker_paths(temp),
                 env: &env,
             },
             operation,
@@ -838,14 +859,11 @@ pub(crate) mod runtime {
         )
     }
 
-    // verus-boundary 84519e824cbc33f3483bce2c01773f6db0dad690b23e1a741666f70e9d4c6d9c Supply the job environment to admission::require_compiler_dispatch and convert its denial or the action result to a CLI diagnostic and exit status.
-    pub(crate) fn job(operation: Operation) -> ExitCode {
-        let execute = || -> Result<()> {
-            let branch = format!("refs/heads/{BRANCH}");
-            let refs = publisher(&branch);
-            with_job(|job| {
-                require_compiler_dispatch(&refs, job, matches!(operation, Operation::Assigned))
-            })?
+    // verus-boundary 3b6b572d236e3d9d21930c36aa2088699b086667c8edc8c60a4a0c013ca5b75d Feed the bound job environment into the existing parent or child admission and preserve its diagnostics.
+    fn authorize(assigned: bool) -> Result<()> {
+        let branch = format!("refs/heads/{BRANCH}");
+        let refs = publisher(&branch);
+        with_job(|job| require_compiler_dispatch(&refs, job, assigned))?
             .map_err(|e| match e {
                 Denied::PublisherRequired => {
                     format!("shared cache writes require the protected {BRANCH} Release publisher")
@@ -854,6 +872,13 @@ pub(crate) mod runtime {
                     "compiler assignment requires the protected child workflow".to_owned()
                 }
             })?;
+        Ok(())
+    }
+
+    // verus-boundary 9f63ef77fc912c6f9c03ba1c80759961611ee78ec49d7521b04a0ab43134d204 Supply the original runner paths and environment to dispatch_env only after the existing role check.
+    pub(crate) fn job(operation: Operation) -> ExitCode {
+        let execute = || -> Result<()> {
+            authorize(matches!(operation, Operation::Assigned))?;
             let temp = env::var_os("RUNNER_TEMP").ok_or("missing runner temp")?;
             dispatch_env(
                 &mut Runner,
@@ -861,6 +886,53 @@ pub(crate) mod runtime {
                 Path::new(&temp),
                 &env::current_exe()?,
                 |key| env::var(key).ok(),
+            )
+        };
+        match execute() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => ExitCode::from(failure(e)),
+        }
+    }
+
+    // verus-boundary e6237865c8d4afb7deacf3dbad0de7860e0c96645ad8e982b816edabe410e874 Convert the phase and four OS paths into the existing worker adapter. The child commands still validate plan, assignment and receipts before operating.
+    fn local_worker(
+        io: &mut impl Actions,
+        temp: &Path,
+        launcher: &Path,
+        phase: &OsString,
+        paths: [OsString; 4],
+    ) -> Result<()> {
+        let units = worker_phase(phase.to_str().unwrap_or_default(), true)
+            .ok_or("invalid compiler assignment")?;
+        run_worker(
+            &mut Publisher {
+                io,
+                temp,
+                launcher,
+                env: &|key| env::var(key).ok(),
+                paths,
+            },
+            units,
+        )
+    }
+
+    // verus-boundary 72f48b43191f51bd39d10cb8d715f2c60b3a0f950cda948446e27334e1eec715 Enforce the existing protected parent gate, then decode the private coordinator call or its empty admission probe.
+    pub(crate) fn local_batch(args: &[OsString]) -> ExitCode {
+        let execute = || -> Result<()> {
+            authorize(false)?;
+            if args.is_empty() {
+                return Ok(());
+            }
+            let [phase, plan, assignment, receipts, result] = args else {
+                return Err("expected phase, plan, assignment, receipts and result".into());
+            };
+            let temp = env::var_os("RUNNER_TEMP").ok_or("missing runner temp")?;
+            local_worker(
+                &mut Runner,
+                Path::new(&temp),
+                &env::current_exe()?,
+                phase,
+                [plan.clone(), assignment.clone(), receipts.clone(), result.clone()],
             )
         };
         match execute() {
@@ -1036,6 +1108,37 @@ pub(crate) mod runtime {
         }
 
         #[test]
+        fn protected_parent_adapter_reuses_the_four_paths_and_worker_status() {
+            let dir = fixture();
+            let paths = worker_paths(&dir.0);
+            fs::create_dir_all(dir.0.join("compiler-result")).unwrap();
+            fs::write(&paths[1], b"[0]").unwrap();
+            fs::write(&paths[2], b"{}").unwrap();
+            let launcher = Path::new("/dist/trureturing-compiler-publication");
+            let mut mock = Mock::default();
+            assert!(local_worker(&mut mock, &dir.0, launcher, &"matrix".into(), paths.clone()).is_err());
+            assert!(mock.calls.is_empty());
+            local_worker(&mut mock, &dir.0, launcher, &"shards".into(), paths.clone()).unwrap();
+            assert_eq!(mock.calls, ["run-compiler-shard-batch"]);
+            assert_eq!(fs::read(&paths[3]).unwrap(), b"{\"lanes\":[0]}");
+
+            fs::remove_file(&paths[3]).unwrap();
+            fs::write(&paths[1], serde_json::to_vec(&json!(["a".repeat(64)])).unwrap()).unwrap();
+            mock.calls.clear();
+            mock.worker_exit = Some(ExitStatus::from_raw(4 << 8));
+            mock.lookup = true;
+            assert!(local_worker(&mut mock, &dir.0, launcher, &"units".into(), paths.clone()).is_err());
+            assert_eq!(mock.calls, ["lookup", "run-compiler-units"]);
+            assert!(!Path::new(&paths[3]).exists());
+
+            mock.calls.clear();
+            mock.worker_exit = Some(ExitStatus::from_raw(5 << 8));
+            mock.handoff_result = Some(Ok(true));
+            local_worker(&mut mock, &dir.0, launcher, &"units".into(), paths).unwrap();
+            assert_eq!(mock.calls, ["lookup", "run-compiler-units", "handoff"]);
+        }
+
+        #[test]
         fn coordinator_prepares_before_moving_the_producer_and_preserves_the_attempt() {
             let dir = fixture();
             let root = &dir.0;
@@ -1100,6 +1203,21 @@ pub(crate) mod runtime {
             assert_eq!(
                 mock.calls.last().unwrap(),
                 &format!("{base} --matrix --max-active 4 --units-per-batch 3 --shards-per-batch 2")
+            );
+            run(
+                &mut mock,
+                Operation::Local,
+                root,
+                &[
+                    ("COMPILER_DISPATCH_MATRICES", "true"),
+                    ("COMPILER_UNITS_PER_BATCH", "3"),
+                    ("COMPILER_SHARDS_PER_BATCH", "2"),
+                ],
+            )
+            .unwrap();
+            assert_eq!(
+                mock.calls.last().unwrap(),
+                &format!("{base} --local --units-per-batch 3 --shards-per-batch 2")
             );
         }
 
