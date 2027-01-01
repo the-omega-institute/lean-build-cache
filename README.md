@@ -86,6 +86,37 @@ roots and their transitive dependencies. Verify every intended target with
 Lake builds disabled before accepting the digest. A successful plan or
 dispatch alone gives no assurance of a published index.
 
+### Read an earlier index after a resource flag change
+
+With a reader that includes [#99](https://github.com/the-omega-institute/lean-build-cache/pull/99),
+use the published-index restore command with `false` and the older tag. The
+fallback runs across source commits in an unnamed Git root when the current
+keys leave a gap. It reads the old `lakefile.toml` and lock from local Git
+history and recomputes keys using the current sources and dependency graph.
+The entire requested closure must match before the existing shard checks and
+local installation. It keeps the published index and keys intact. Use the
+[matching build-time key format](compiler-cache/TOOLS.md#install-the-compiler-publication-tools),
+including `include-package-version` for indexes that require it.
+
+The decoded lock and all other TOML settings must match. At the package level
+and in each `[[lean_lib]]`, `weakLeanArgs` must be absent or contain one
+resource flag, `-jN` or `--tstack=N`, with 1–9 decimal digits and no leading
+zero. Add or remove one such field, or change its number in place.
+Use visible Git inputs and set `packagesDir` to `.lake/packages` in the lock,
+with no package overrides. An empty lock must have no package requirements.
+A nonempty lock requires matching Git checkouts. Staged indexes, named
+workspaces and executable Lake configurations are outside this fallback.
+
+Lake [passes weak arguments to Lean without hashing them in its module trace](https://github.com/leanprover/lean4/blob/eb6cafb7290e8bd5f2937522d8d804f58f02bafc/src/lake/Lake/Config/LeanConfig.lean#L172-L180).
+Use them for resource limits. If compilation observes a value to determine
+its output, declare that value as a keyed build input.
+
+In the [offline replay](https://github.com/the-omega-institute/lean-build-cache/pull/99),
+adding package-level `-j4` restored all three modules and 21 original files
+from the same earlier index of a two-Git-dependency package. Git, Lean header
+probes and transport used substitutes. Lake 4.35.0 accepted the restored
+modules with rebuilding disabled.
+
 ## Local probe
 
 From a trusted Lake workspace with resolved dependencies, run the built

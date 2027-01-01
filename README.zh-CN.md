@@ -69,6 +69,28 @@ v1 计划、索引、布局、目录和分片清单仍受原有的 128 MiB 限�
 晋升前须复查暂存资产，在禁止补编的条件下用 Lake 核对全部预期目标，再采信独立验证的索引摘要。
 只完成计划或派发仍不能确认正式索引已发布。
 
+### 调整资源参数后读取旧索引
+
+使用包含 [#99](https://github.com/the-omega-institute/lean-build-cache/pull/99)
+的读者，按原正式索引恢复入口传入 `false` 和旧标签。仅当 Git 根工作区未命名、跨源码提交且当前键未覆盖请求时，
+才尝试从本地 Git 历史读取旧 `lakefile.toml` 和锁，用当前源码和依赖图重算旧键。
+所求模块及其全部传递依赖都匹配后，才按原分片检查安装到本地。
+已发布的索引和键照旧。使用[与索引匹配的构建时键格式](compiler-cache/TOOLS.md#install-the-compiler-publication-tools)，
+历史索引需要包版本时用 `include-package-version`。
+
+解码后的锁和其他 TOML 设置必须相同。包级和每个 `[[lean_lib]]` 的 `weakLeanArgs`
+须省略或只含一个资源参数 `-jN` 或 `--tstack=N`，数字为 1 至 9 位十进制且无前导零。
+只允许在一处增删该字段，或原位置换同类参数的数值。
+Git 输入必须可见，锁的 `packagesDir` 须为 `.lake/packages`，且无依赖覆盖。空锁须无依赖声明，非空锁须有相符的 Git 检出。
+此回退适用于正式索引和普通 TOML 根工作区，暂存索引、命名工作区和可执行 Lake 配置不在此范围。
+
+Lake [把弱参数传给 Lean，但不计入模块 trace 的输入哈希](https://github.com/leanprover/lean4/blob/eb6cafb7290e8bd5f2937522d8d804f58f02bafc/src/lake/Lake/Config/LeanConfig.lean#L172-L180)。
+将弱参数用于资源限制。如果编译读取某个参数值来决定输出，应把该值声明为参与计键的构建输入。
+
+[断网回放](https://github.com/the-omega-institute/lean-build-cache/pull/99)中，有两个 Git 依赖的小包仅增加包级
+`-j4`，便从同一旧索引恢复了三个模块的 21 件原文件。Git、Lean 文件头探测和传输使用替身，
+恢复结果由实际 Lake 4.35.0 禁补编验收。
+
 ## 本地检查
 
 在已解析依赖、可以信任的 Lake 工作区运行 `lean-build-cache Probe.Basic`。
