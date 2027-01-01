@@ -3756,6 +3756,18 @@
       "edges": [
         {
           "kind": "runtime-input",
+          "to": "file:compiler-cache/src/compiler_keys.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/source_graph.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/sparse_manifest.rs"
+        },
+        {
+          "kind": "runtime-input",
           "to": "file:compiler-cache/src/operation_budget.rs"
         },
         {
@@ -4211,6 +4223,10 @@
       "surface": "product",
       "cost": "unmeasured",
       "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/sparse_manifest.rs"
+        },
         {
           "kind": "runtime-input",
           "to": "file:compiler-cache/src/compiler_workers.rs"

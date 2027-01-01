@@ -4305,11 +4305,16 @@ pub mod runtime {
         config_dir: PathBuf,
     }
 
-    // verus-boundary 545b7bcadb3b06c9bc6efda382cb72a23e877f059aac83030ab7aeef2d04d1bf Wire filesystem, environment, pin and binding reads to inventory_manifest, inventory_packages, single_package and load_packages. Convert the ordered package rows into the native BTreeMap for collect.
+    // verus-boundary b8b264dacc6185ce043ba1b30ee46942d5527d4f66b62133507dcdc6b3fb1ce8 Observe the checkout's existing overlay marker as a regular file, as in inventory.
+    pub(crate) fn overlay_present() -> bool {
+        Path::new("src/OmegaChecks/strict_lake.py").is_file()
+    }
+
+    // verus-boundary 8da18038b17f8a1c8a060a2067207d1188dd5f4f85a07997e8ac94d3639d1a18 Wire filesystem, environment, pin and binding reads to inventory_manifest, inventory_packages, single_package and load_packages. Convert the ordered package rows into the native BTreeMap for collect.
     fn inventory(planning: bool) -> Result<Inventory> {
         let root = env::current_dir()?.canonicalize()?;
         let manifest = inventory_manifest::<PathBuf, _, _, _, _>(
-            Path::new("src/OmegaChecks/strict_lake.py").is_file(),
+            overlay_present(),
             planning,
             &regular_pin,
             || env::var_os("TRURETURING_CACHE_RUNTIME_HOST").is_some_and(|p| Path::new(&p) == root),

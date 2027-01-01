@@ -6012,11 +6012,185 @@ pub mod runtime {
         graph_targets(&env, data, interface, io, diagnostic)
     }
 
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    trait MatrixData: ScopeData {
+        spec fn members(&self) -> Option<Map<Name,Self>>;
+        fn copy_without_member(&self, name: &str) -> (out:Option<Self>)
+            ensures match (self.members(),out) {
+                (None,None) => true,
+                (Some(row),Some(copy)) => copy.members()==Some(row.remove(name@)),
+                _ => false,
+            };
+        fn same_value(&self, other: &Self) -> (out:bool)
+            ensures out == (*self==*other),
+                self.members().is_some() ==> out==(self.members()==other.members());
+    }
+
+    spec fn matrix_row<V: MatrixData>(plan: &V, checkout: &V) -> bool {
+        match plan.members() {
+            Some(row) => checkout.members()==Some(row.remove("shard"@)),
+            None => false,
+        }
+    }
+
+    // The native object iterator uses sorted unique names (serde_json BTreeMap).
+    // Walking it to exhaustion on both sides compares the whole target domain.
+    spec fn matrix_rows<V: MatrixData>(plan: InputPairs<V>, checkout: InputPairs<V>) -> bool
+        decreases plan.len()
+    {
+        if plan.len()==0 { checkout.len()==0 }
+        else if checkout.len()==0 { false }
+        else {
+            plan[0].0@==checkout[0].0@ && matrix_row(plan[0].1,checkout[0].1)
+                && matrix_rows(plan.drop_first(),checkout.drop_first())
+        }
+    }
+
+    spec fn matrix_matches<V: MatrixData>(plan: &V, checkout: &V) -> bool {
+        match (plan.object_entries(),checkout.object_entries()) {
+            (Some(left),Some(right)) => matrix_rows(left,right),
+            _ => false,
+        }
+    }
+
+    spec fn after_matrix_keys<V: MatrixData,S: KeySource<V>>(
+        plan: &V, env: &Env, data: &V, dir: &S::Path,
+        seen: Reads<V,S>, log: Reads<V,S>, out: KeyResult<V,V>,
+    ) -> bool {
+        exists|keyed:KeyResult<V,(V,S::Path)>|
+            #[trigger] graph_keys::<V,S>(env,data,dir,seen,log,keyed)
+            && out==match keyed {
+                Err(e) => Err(e),
+                Ok((checkout,_)) => matrix_result(plan,&checkout),
+            }
+    }
+
+    spec fn matrix_result<V: MatrixData>(plan: &V, checkout: &V) -> KeyResult<V,V> {
+        if matrix_matches(plan.at("targets"@),checkout.at("targets"@)) {
+            Ok(*checkout.at("modules"@))
+        } else {
+            Err(V::Graph::message("worker compiler inputs differ from its plan"@))
+        }
+    }
+
+    spec fn matrix_checkout_run<V: MatrixData,S: KeySource<V>>(
+        plan: &V, prefix: Reads<V,S>, log: Reads<V,S>, out: KeyResult<V,V>,
+    ) -> bool {
+        (out matches Err(e) && log==prefix.push(SourceStep::Graph(Seq::empty(),true,Err(e))))
+        || exists|data:V,dir:S::Path|{
+            let seen=#[trigger] prefix.push(SourceStep::Graph(Seq::empty(),true,Ok((data,dir))));
+            (out matches Err(e) && log==seen.push(SourceStep::Environment(Err(e))))
+            || exists|env:Env| after_matrix_keys::<V,S>(
+                plan,&env,&data,&dir,#[trigger] seen.push(SourceStep::Environment(Ok(env))),log,out)
+        }
+    }
+    }
+
+    #[cfg(not(verus_keep_ghost))]
+    trait MatrixData: ScopeData {
+        fn copy_without_member(&self, name: &str) -> Option<Self>;
+        fn same_value(&self, other: &Self) -> bool;
+    }
+
+    #[cfg(not(verus_keep_ghost))]
+    impl MatrixData for Value {
+        // verus-boundary 41ea0b6e85c8d9183c07ef9ac6012579338e293b9001af0d09626202fe4c21cb Clone the native JSON object and remove the supplied member alone.
+        fn copy_without_member(&self, name: &str) -> Option<Self> {
+            let mut fields = self.as_object()?.clone();
+            fields.remove(name);
+            Some(Value::Object(fields))
+        }
+
+        // verus-boundary e9ef2214b55cf918fbe2cc10da476b7535ce21452391830d9a261488f2e9678d Use native structural JSON equality, with object equality given by equality of the member maps.
+        fn same_value(&self, other: &Self) -> bool {
+            self == other
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures
+        ok==matrix_matches(plan,checkout),
+    ))]
+    fn match_matrix_targets<V: MatrixData>(plan: &V, checkout: &V) -> bool {
+        let (Some(mut planned), Some(mut observed)) = (plan.object_rows(), checkout.object_rows())
+        else {
+            return false;
+        };
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant matrix_matches(plan,checkout)==
+                matrix_rows(V::object_left(&planned),V::object_left(&observed)),
+            decreases V::object_left(&planned).len(),
+        ))]
+        loop {
+            #[cfg(verus_keep_ghost)]
+            let before: Ghost<(InputPairs<V>,InputPairs<V>)> =
+                verus_exec_expr!(Ghost((V::object_left(&planned), V::object_left(&observed))));
+            let left = V::next_object(&mut planned);
+            let right = V::next_object(&mut observed);
+            #[cfg(verus_keep_ghost)]
+            proof! { reveal_with_fuel(matrix_rows, 2); }
+            let ((name, row), (current_name, current)) = match (left, right) {
+                (None, None) => return true,
+                (Some(left), Some(right)) => (left, right),
+                _ => return false,
+            };
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(matrix_rows(before@.0,before@.1)==
+                    (name@==current_name@ && matrix_row(row,current)
+                        && matrix_rows(V::object_left(&planned),V::object_left(&observed))));
+            }
+            if name.as_str() != current_name.as_str() {
+                return false;
+            }
+            let Some(expected) = row.copy_without_member("shard") else {
+                return false;
+            };
+            if !expected.same_value(current) {
+                return false;
+            }
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==matrix_result(plan,checkout)))]
+    fn checked_matrix_modules<V: MatrixData>(plan: &V, checkout: &V) -> KeyResult<V, V> {
+        if !match_matrix_targets(plan.field("targets"), checkout.field("targets")) {
+            return Err(V::Graph::error(
+                "worker compiler inputs differ from its plan",
+            ));
+        }
+        Ok(checkout.field("modules").duplicate_json())
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        matrix_checkout_run::<V,S>(plan,old(io).log(),final(io).log(),out),
+    ))]
+    fn read_matrix_checkout<V: MatrixData, S: KeySource<V>>(
+        plan: &V,
+        io: &mut S,
+    ) -> KeyResult<V, V> {
+        let args: &[S::Arg] = &[];
+        #[cfg(verus_keep_ghost)]
+        proof! {vstd::assert_seqs_equal!(args@,Seq::<S::Arg>::empty());}
+        let (data, interface) = io.graph_for(args, true)?;
+        let env = io.environment()?;
+        let mut diagnostic = None;
+        let (checkout, _) = graph_targets(&env, data, interface, io, &mut diagnostic)?;
+        checked_matrix_modules(plan, &checkout)
+    }
+
+    #[cfg(not(verus_keep_ghost))]
+    // verus-boundary abfc55c36a2ca2e0e79e84b6ef44d833531ac26253d28f4183c7447d401ee01b Supply the checkout's existing KeyReader to the verified historical matrix checkout.
+    pub(crate) fn matrix_checkout(plan: &Value) -> Result<Value> {
+        read_matrix_checkout(plan, &mut KeyReader(None))
+    }
+
     #[cfg(test)]
     enum Input {
         Environment(Result<Env>),
         Graph(bool, Result<Value>),
         Load(&'static str, Result<Value>),
+        Package(&'static str, Package<Value>),
         File(&'static str, Result<String>),
     }
     #[cfg(test)]
@@ -6044,17 +6218,22 @@ pub mod runtime {
             Ok((r?, "interface".into()))
         }
         fn load(&mut self, owner: &str, interface: &Self::Path) -> Result<Package<Value>> {
-            let Some(Input::Load(expected, r)) = self.0.pop_front() else {
-                panic!("unexpected package load {owner}")
+            let (expected, loaded) = match self.0.pop_front() {
+                Some(Input::Load(expected, config)) => (
+                    expected,
+                    config.map(|config| Package {
+                        config,
+                        plain: "plain".into(),
+                        mathlib: "math".into(),
+                        complete: "all".into(),
+                    }),
+                ),
+                Some(Input::Package(expected, package)) => (expected, Ok(package)),
+                _ => panic!("unexpected package load {owner}"),
             };
             assert_eq!(owner, expected);
             assert_eq!(interface, Path::new("interface"));
-            Ok(Package {
-                config: r?,
-                plain: "plain".into(),
-                mathlib: "math".into(),
-                complete: "all".into(),
-            })
+            loaded
         }
         fn file(&mut self, path: &str) -> Result<String> {
             let Some(Input::File(expected, r)) = self.0.pop_front() else {
@@ -6090,6 +6269,232 @@ pub mod runtime {
     fn module(name: &str) -> Value {
         json!({"source":format!("{name}.lean"),"build":".","package":"toy","plugin_input":false,"conditional_backends":false})
     }
+
+    #[cfg(test)]
+    #[test]
+    fn matrix_checkout_reads_graph_then_environment_and_returns_native_modules() {
+        let modules = json!({
+            "A":{"package":"toy","source":"lib/A.lean","build":"toy-out",
+                "extra_builds":[],"shared_builds":[],"report":false,"report_utility":null,
+                "conditional_backends":false,"plugin_input":false},
+            "Other":module("Other"),
+        });
+        let data = json!({"graph":{"A":[]},"external":{"A":[]},"modules":modules,"roots":["A"]});
+        let config = json!({"name":"toy","version":"0.7.1"});
+        let file = "a".repeat(64);
+        let hash = |text: &str| format!("{:x}", Sha256::digest(text.as_bytes()));
+        let settings = hash(if option_env!("LEAN_CACHE_COMPILER_KEY_FORMAT").is_some() {
+            r#"{"lean_exe":[],"lean_lib":[],"name":"toy","version":"0.7.1"}"#
+        } else {
+            r#"{"lean_exe":[],"lean_lib":[],"name":"toy"}"#
+        });
+        let key = hash(&format!(
+            r#"[["lean",["linux"],"toolchain"],"toy","plain","lib/A.lean","toy-out","{settings}","{file}",[]]"#
+        ));
+        let plan = json!({"targets":{"A":{"key":key,"deps":[],"shard":"lane"}}});
+        let mut io = Reader(
+            vec![
+                Input::Graph(true, Ok(data.clone())),
+                input_env(),
+                Input::Load("toy", Ok(config)),
+                Input::File("lib/A.lean", Ok(file)),
+            ]
+            .into(),
+        );
+        assert_eq!(read_matrix_checkout(&plan, &mut io).unwrap(), modules);
+        assert!(io.0.is_empty());
+
+        for (steps, first_error) in [
+            (
+                vec![Input::Graph(true, Err("read graph".into()))],
+                "read graph",
+            ),
+            (
+                vec![
+                    Input::Graph(true, Ok(data)),
+                    Input::Environment(Err("compiler environment".into())),
+                ],
+                "compiler environment",
+            ),
+        ] {
+            let mut io = Reader(steps.into());
+            let err = read_matrix_checkout(&json!({}), &mut io).unwrap_err();
+            assert_eq!(err.to_string(), first_error);
+            assert!(io.0.is_empty());
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn matrix_checkout_compares_every_target_field_except_shard() {
+        let checkout = json!({
+            "modules":{"A":module("A"),"B":module("B"),"C":module("C")},
+            "targets":{"A":{"key":"a","deps":[]},"B":{"key":"b","deps":["A","C"]},"C":{"key":"c","deps":[]}},
+        });
+        let exact = json!({
+            "targets":{"A":{"key":"a","deps":[],"shard":null},
+                       "B":{"key":"b","deps":["A","C"],"shard":{"nested":"ignored"}},
+                       "C":{"key":"c","deps":[]}},
+        });
+        assert_eq!(
+            checked_matrix_modules(&exact, &checkout).unwrap(),
+            checkout["modules"]
+        );
+        assert_eq!(
+            checked_matrix_modules(&json!({"targets":checkout["targets"]}), &checkout).unwrap(),
+            checkout["modules"]
+        );
+        let empty = json!({"targets":{},"modules":{}});
+        assert_eq!(checked_matrix_modules(&empty, &empty).unwrap(), json!({}));
+        let mut cases = vec![json!({}), json!({"targets":null}), json!({"targets":{}})];
+        let mut missing_target = exact.clone();
+        missing_target["targets"]
+            .as_object_mut()
+            .unwrap()
+            .remove("B");
+        cases.push(missing_target);
+        let mut extra_target = exact.clone();
+        extra_target["targets"]["D"] = json!({"key":"c","deps":[]});
+        cases.push(extra_target);
+        let mut missing_key = exact.clone();
+        missing_key["targets"]["A"]
+            .as_object_mut()
+            .unwrap()
+            .remove("key");
+        cases.push(missing_key);
+        let mut missing_deps = exact.clone();
+        missing_deps["targets"]["B"]
+            .as_object_mut()
+            .unwrap()
+            .remove("deps");
+        cases.push(missing_deps);
+        for (target, field, value) in [
+            ("A", "key", json!("wrong")),
+            ("B", "deps", json!([])),
+            ("B", "deps", json!(["C", "A"])),
+            ("B", "deps", json!(["A", "A"])),
+            ("B", "ignored", Value::Null),
+        ] {
+            let mut changed = exact.clone();
+            changed["targets"][target][field] = value;
+            cases.push(changed);
+        }
+        let mut nested_shard = exact;
+        nested_shard["targets"]["B"]["deps"] = json!([{"shard":"A"}]);
+        cases.push(nested_shard);
+        for plan in cases {
+            assert_eq!(
+                checked_matrix_modules(&plan, &checkout)
+                    .unwrap_err()
+                    .to_string(),
+                "worker compiler inputs differ from its plan",
+                "{plan}"
+            );
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn matrix_checkout_uses_865_effective_lock_and_d5_increment() {
+        // 865a9dbf checkout projection from no-dag-input/static-wires.
+        // Graph, seed environment, and the lock returned by Lake are observations at
+        // the existing Rust test boundary. Neither row set is a recorded worker run.
+        let files = ["D5/A.lean", "D5/B.lean", "D5/C.lean"];
+        let data = json!({
+            "graph":{"D5.A":[],"D5.B":[],"D5.C":["D5.A"]},
+            "external":{"D5.A":[],"D5.B":[],"D5.C":[]},
+            "modules":{
+                "D5.A":{"package":"trureturing","source":files[0],"build":".",
+                        "conditional_backends":false,"plugin_input":false},
+                "D5.B":{"package":"trureturing","source":files[1],"build":".",
+                        "conditional_backends":false,"plugin_input":false},
+                "D5.C":{"package":"trureturing","source":files[2],"build":".",
+                        "conditional_backends":false,"plugin_input":false},
+            },
+        });
+        let first = [
+            "ad1142d13cf2fd72a36bf06daf18ef6c685c00bdcddbb26179147a599690ac2d",
+            "6fd76f400d9e9e40a7a05ec7ed2a923a0500817a3cea3e90c212a9c4070261cf",
+            "000dfc6f915e380942beb9e92f2eec1c5650ea3e49b5360a9eb7fc31a144a1d2",
+        ];
+        let next = [
+            "b2c373aa9775b841394f89c552a533f46646775ab8d791ca0916f28cbcd30d2f",
+            "6fd76f400d9e9e40a7a05ec7ed2a923a0500817a3cea3e90c212a9c4070261cf",
+            "24ae8629e3a5df2feae8b9ca0f36e6fd635e6d4e565b738230d591b00d72dc48",
+        ];
+        for (keys, a_sha, with_other_target) in [
+            (
+                first,
+                "7dfa90925050cfb4224fd7b966ea6d85829abe0dc3037b12ea9424b8914a20f2",
+                false,
+            ),
+            (
+                next,
+                "af68e0db0ee3b3bbc4659394b6bd095d3f232106756dd91ed79d9eb1bb5b29b9",
+                true,
+            ),
+        ] {
+            let mut config =
+                json!({"name":"trureturing","lean_lib":[{"name":"D5"},{"name":"Other"}]});
+            if with_other_target {
+                config["lean_exe"] = json!([{"name":"auditor","root":"Other.Auditor"}]);
+            }
+            let read = |plan: &Value| {
+                let lock = json!({"name":"trureturing","version":"1.1.0","packages":[]});
+                let mut lake = Lake(Vec::new().into_iter());
+                let package = package_from_lock(config.clone(), lock, &mut lake).unwrap();
+                assert_eq!(
+                    package.plain,
+                    "4702ba18927835cdb55976be21efd812fc508536710e89b1179b2dbf2f10be9d"
+                );
+                let mut io = Reader(
+                    vec![
+                        Input::Graph(true, Ok(data.clone())),
+                        Input::Environment(Ok((
+                            "leanprover/lean4:v4.35.0".into(),
+                            vec!["1111111111111111111111111111111111111111/linux-arm64".into()],
+                            String::new(),
+                        ))),
+                        Input::Package("trureturing", package),
+                        Input::File(files[0], Ok(a_sha.into())),
+                        Input::File(
+                            files[1],
+                            Ok(
+                                "ff6ccb9663e4a33b6109b07fcec532aff2024c64c7338f04f102a991395a7026"
+                                    .into(),
+                            ),
+                        ),
+                        Input::File(
+                            files[2],
+                            Ok(
+                                "961cb8f273c57e0cb11d06699b5e23b4a31f66022ae5c0477533ee4e69f468be"
+                                    .into(),
+                            ),
+                        ),
+                    ]
+                    .into(),
+                );
+                let out = read_matrix_checkout(plan, &mut io);
+                assert!(io.0.is_empty());
+                out
+            };
+            let plan = json!({"targets":{
+                "D5.A":{"key":keys[0],"deps":[],"shard":"D5"},
+                "D5.B":{"key":keys[1],"deps":[],"shard":"D5"},
+                "D5.C":{"key":keys[2],"deps":["D5.A"],"shard":"D5"},
+            }});
+            assert_eq!(read(&plan).unwrap(), data["modules"]);
+            if !with_other_target {
+                let mut wrong = plan;
+                wrong["targets"]["D5.A"]["key"] = json!(first[1]);
+                assert_eq!(
+                    read(&wrong).unwrap_err().to_string(),
+                    "worker compiler inputs differ from its plan"
+                );
+            }
+        }
+    }
+
     #[cfg(test)]
     #[test]
     fn keyed_targets_keep_eight_fields_original_import_order_and_single_package_load() {
