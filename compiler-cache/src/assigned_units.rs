@@ -1694,6 +1694,203 @@ fn mark_installed(installed: &mut Vec<String>, names: &mut Vec<String>) {
     #[cfg(verus_keep_ghost)]
     proof! {vstd::assert_seqs_equal!(old(names)@.take(i as int),old(names)@);}
 }
+
+const HISTORICAL_RESTORE: &str = "missing historical compiler restore result";
+const HISTORICAL_SKIPPED: &str = "unexpected skipped historical compiler members";
+const HISTORICAL_OUTPUTS: &str = "historical compiler rebuild needs the original output worker";
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait HistoricalBuild<V: ReleaseRow>: Sized {
+    spec fn pending(data:&V)->Result<Vec<String>,V::Fault>;
+    spec fn roots(self,names:Seq<String>)->(Self,Result<(),V::Fault>);
+    spec fn plugins(self,names:Seq<String>)->(Self,Result<(),V::Fault>);
+    spec fn verified(self,names:Seq<String>)->(Self,Result<(),V::Fault>);
+
+    fn rebuild_names(data:&V)->(out:Result<Vec<String>,V::Fault>)
+        ensures out==Self::pending(data);
+    fn build(&mut self,names:&[String])->(out:Result<(),V::Fault>)
+        requires names.len()>0,
+        ensures (*final(self),out)==old(self).roots(names@);
+    fn build_facets(&mut self,names:&[String])->(out:Result<(),V::Fault>)
+        ensures (*final(self),out)==old(self).plugins(names@);
+    fn verify(&mut self,names:&[String])->(out:Result<(),V::Fault>)
+        requires names.len()>0,
+        ensures (*final(self),out)==old(self).verified(names@);
+}
+
+spec fn historical_output<V: ReleaseRow>(module:&V)->Result<(),V::Fault> {
+    match module.at("extra_builds"@).list() {
+        None=>Err(V::diagnostic(INVALID_BACKENDS@)),
+        Some(extra)=>if extra.len()==0 {
+            match module.at("shared_builds"@).list() {
+                Some(shared)=>if shared.len()==0 {Ok(())}
+                    else {Err(V::diagnostic(HISTORICAL_OUTPUTS@))},
+                None=>Err(V::diagnostic(HISTORICAL_OUTPUTS@)),
+            }
+        } else {Err(V::diagnostic(HISTORICAL_OUTPUTS@))},
+    }
+}
+
+spec fn historical_outputs<V: ReleaseRow>(modules:&V,names:Seq<String>)->Result<(),V::Fault>
+    decreases names.len(),
+{
+    if names.len()==0 {Ok(())}
+    else {match historical_output(modules.at(names[0]@)) {
+        Err(e)=>Err(e),
+        Ok(())=>historical_outputs(modules,names.drop_first()),
+    }}
+}
+
+spec fn historical_rebuild<V: ReleaseRow,B: HistoricalBuild<V>>(
+    io:B,modules:&V,names:Seq<String>,
+)->(B,Result<(),V::Fault>) {
+    if names.len()==0 {(io,Ok(()))}
+    else {match historical_outputs(modules,names) {
+        Err(e)=>(io,Err(e)),
+        Ok(())=>match io.roots(names) {
+            (a,Err(e))=>(a,Err(e)),
+            (a,Ok(()))=>match a.plugins(names) {
+                (b,Err(e))=>(b,Err(e)),
+                (b,Ok(()))=>b.verified(names),
+            },
+        },
+    }}
+}
+
+spec fn historical_result<V: ReleaseRow,R: Restore<V>,B: HistoricalBuild<V>>(
+    restore:R,io:B,modules:&V,installed:Seq<String>,members:Seq<String>,
+)->(R,B,Seq<String>,Result<usize,V::Fault>) {
+    if members.len()==0 {(restore,io,installed,Ok(0))}
+    else {
+        let (after,result)=restore.applied(members,installed,false,false);
+        let (next,done,count)=match result {
+            Err(e)=>(io,installed,Err(e)),
+            Ok(None)=>(io,installed,Err(V::diagnostic(HISTORICAL_RESTORE@))),
+            Ok(Some(data))=>if !(data.at("skipped"@).list() is Some)
+                || data.at("skipped"@).list().unwrap().len()!=0 {
+                (io,installed,Err(V::diagnostic(HISTORICAL_SKIPPED@)))
+            } else {match B::pending(&data) {
+                Err(e)=>(io,installed,Err(e)),
+                Ok(rebuild)=>match R::decoded(data) {
+                    Err(e)=>(io,installed,Err(e)),
+                    Ok(restored)=>match historical_rebuild(io,modules,rebuild@) {
+                        (built,Err(e))=>(built,installed,Err(e)),
+                        (built,Ok(()))=>(built,including(restored@,rebuild@),Ok(rebuild@.len() as usize)),
+                    },
+                },
+            }},
+        };
+        (after,next,done,count)
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait HistoricalBuild<V: ReleaseRow>: Sized {
+    fn rebuild_names(data: &V) -> Result<Vec<String>, V::Fault>;
+    fn build(&mut self, names: &[String]) -> Result<(), V::Fault>;
+    fn build_facets(&mut self, names: &[String]) -> Result<(), V::Fault>;
+    fn verify(&mut self, names: &[String]) -> Result<(), V::Fault>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    out==historical_output(module),
+))]
+fn check_historical_output<V: ReleaseRow>(module: &V) -> Result<(), V::Fault> {
+    if !supported(module)? {
+        return Err(V::problem(HISTORICAL_OUTPUTS));
+    }
+    let Some(shared) = module.get_field("shared_builds").array() else {
+        return Err(V::problem(HISTORICAL_OUTPUTS));
+    };
+    if !shared.is_empty() {
+        return Err(V::problem(HISTORICAL_OUTPUTS));
+    }
+    Ok(())
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==historical_rebuild(*old(io),modules,names@),
+))]
+fn rebuild_historical<V: ReleaseRow, B: HistoricalBuild<V>>(
+    io: &mut B, modules: &V, names: &[String],
+) -> Result<(), V::Fault> {
+    if names.is_empty() {
+        return Ok(());
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(names@.skip(0)==names@); }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=names.len(), *io==*old(io),
+            historical_outputs(modules,names@)==historical_outputs(modules,names@.skip(i as int)),
+        decreases names.len()-i,
+    ))]
+    while i < names.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let remaining=names@.skip(i as int);
+            assert(remaining[0]==names@[i as int]);
+            vstd::assert_seqs_equal!(remaining.drop_first(),names@.skip(i as int+1));
+        }
+        check_historical_output(modules.get_field(names[i].as_str()))?;
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(names@.skip(i as int).len()==0); }
+    io.build(names)?;
+    io.build_facets(names)?;
+    io.verify(names)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(restore),*final(io),final(installed)@,out)
+        ==historical_result(*old(restore),*old(io),modules,old(installed)@,members@),
+    out is Err ==> final(installed)@==old(installed)@,
+))]
+fn restore_historical<V: ReleaseRow, R: Restore<V>, B: HistoricalBuild<V>>(
+    restore: &mut R, io: &mut B, modules: &V, installed: &mut Vec<String>, members: &[String],
+) -> Result<usize, V::Fault> {
+    if members.is_empty() {
+        return Ok(0);
+    }
+    let mut request = Vec::new();
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=members.len(), request@==members@.take(i as int),
+        decreases members.len()-i,
+    ))]
+    while i < members.len() {
+        request.push(members[i].clone());
+        i += 1;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let prefix=members@.take(i as int);
+            assert(prefix.last()==members@[i as int-1]);
+            vstd::assert_seqs_equal!(prefix.drop_last(),members@.take(i as int-1));
+        }
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { vstd::assert_seqs_equal!(request@,members@); }
+    let Some(data) = restore.apply(request, installed, false, false)? else {
+        return Err(V::problem(HISTORICAL_RESTORE));
+    };
+    let Some(skipped) = data.get_field("skipped").array() else {
+        return Err(V::problem(HISTORICAL_SKIPPED));
+    };
+    if !skipped.is_empty() {
+        return Err(V::problem(HISTORICAL_SKIPPED));
+    }
+    let mut rebuild = B::rebuild_names(&data)?;
+    let mut restored = R::installed(data)?;
+    let count = rebuild.len();
+    rebuild_historical(io, modules, &rebuild)?;
+    mark_installed(&mut restored, &mut rebuild);
+    *installed = restored;
+    Ok(count)
+}
+
 #[cfg(verus_keep_ghost)]
 verus! {
 // The caller changes only the owner map back on a late miss. The selected
@@ -2394,7 +2591,8 @@ pub mod runtime {
     use super::*;
     use crate::compiler_receipts::runtime::{checked as receipts, pending_unit, restore_inputs};
     use crate::module_promotion::runtime::{
-        ArchivePlan, MemberRequest, Scratch, apply_restore, apply_restore_with_actions_cache,
+        ArchivePlan, MemberRequest, Scratch, apply_historical_restore, apply_restore,
+        apply_restore_with_actions_cache,
         checked_compiler_plan, field, plugin_paths, save_unit, share_snapshot, verify_checkout,
     };
     use serde_json::{Value, json};
@@ -3395,6 +3593,190 @@ pub mod runtime {
             Ok(serde_json::from_value(data["installed"].take())?)
         }
     }
+    struct HistoricalBuilder<'a>(&'a Value);
+
+    impl HistoricalBuild<Value> for HistoricalBuilder<'_> {
+        // verus-boundary 0536d5ac7935d543700b9cb62e4296ad6f6aed24bfdfd1358feac37fbd39dba9 Decode the rebuild array emitted by the verified archive reader.
+        fn rebuild_names(data: &Value) -> Result<Vec<String>> {
+            names(&data["rebuild"])
+        }
+
+        // verus-boundary b76b535420046f0209a9af271eae8e7c2a294900b3edd4d61bc01769291bfadb Write the original rebuild diagnostic and bind Lake's process status to the existing root launcher.
+        fn build(&mut self, members: &[String]) -> Result<()> {
+            eprintln!(
+                "Rebuilding {} unavailable compiler checkpoint members from source",
+                members.len()
+            );
+            build_roots(self.0, members, Command::status)
+        }
+
+        // verus-boundary c662c421484e2532fe3e5f95989aeaf95dc17eedcf515c48aed8d20f078234ad Supply the real process callback to the verified ordinary plugin facet selection.
+        fn build_facets(&mut self, members: &[String]) -> Result<()> {
+            build_plugins(self.0, members, PluginCommand(Command::status))
+        }
+
+        // verus-boundary 0873aaf2ad99774bcb846cf3d9caaffd71473fe0fc83c499e514b17dc05bed56 Verify the rebuilt members through the original compiler file inventory and backend hashes in a scoped private snapshot.
+        fn verify(&mut self, members: &[String]) -> Result<()> {
+            let lake = std::path::Path::new(".lake");
+            let scratch = Scratch::named(lake, "lean-compiler-check")?;
+            let members: Vec<Value> = members.iter().cloned().map(Value::String).collect();
+            crate::module_promotion::runtime::pack_manifest(
+                &lake.join("build"), &scratch, self.0, &members,
+            )?;
+            Ok(())
+        }
+    }
+
+    // verus-boundary ee3a3c7aa06cc2a4529e38253eeedc39b761ae103eca46740f5a896459a2673a Bind the historical lane's original archive and filesystem adapters to restore_historical.
+    pub(crate) fn install_historical(
+        archive: &ArchivePlan,
+        modules: &Value,
+        installed: &mut Vec<String>,
+        members: &[String],
+    ) -> Result<usize> {
+        restore_historical(
+            &mut Installer {
+                plan: archive,
+                modules,
+                restore: apply_historical_restore,
+            },
+            &mut HistoricalBuilder(modules),
+            modules,
+            installed,
+            members,
+        )
+    }
+
+    #[cfg(test)]
+    mod historical_install_tests {
+        use super::*;
+
+        #[derive(Default)]
+        struct RebuildProbe {
+            calls: Vec<&'static str>,
+            fail: Option<&'static str>,
+        }
+
+        impl RebuildProbe {
+            fn observe(&mut self, op: &'static str, names: &[String]) -> Result<()> {
+                assert_eq!(names, ["Conflict", "Miss"]);
+                self.calls.push(op);
+                if self.fail == Some(op) {
+                    return Err(op.into());
+                }
+                Ok(())
+            }
+        }
+
+        impl HistoricalBuild<Value> for RebuildProbe {
+            fn rebuild_names(data: &Value) -> Result<Vec<String>> {
+                HistoricalBuilder::rebuild_names(data)
+            }
+
+            fn build(&mut self, names: &[String]) -> Result<()> {
+                self.observe("Lake", names)
+            }
+
+            fn build_facets(&mut self, names: &[String]) -> Result<()> {
+                self.observe("facets", names)
+            }
+
+            fn verify(&mut self, names: &[String]) -> Result<()> {
+                self.observe("verify", names)
+            }
+        }
+
+        fn modules() -> Value {
+            let normal = json!({"extra_builds":[],"shared_builds":[]});
+            json!({"Hit":normal,"Conflict":normal,"Miss":normal})
+        }
+
+        #[test]
+        fn historical_lane_restores_hits_and_counts_only_verified_rebuilds() -> Result<()> {
+            let plan = archive();
+            let modules = modules();
+            for hot in [false, true] {
+                let mut io = RebuildProbe::default();
+                let mut installed = vec!["Old".to_owned()];
+                let members = ["Hit", "Conflict", "Miss"].map(str::to_owned);
+                let mut restore = Installer {
+                    plan: &plan,
+                    modules: &modules,
+                    restore: |_: &ArchivePlan, _: &Value, request: MemberRequest| -> Result<Option<Value>> {
+                        assert_eq!(request.members, members);
+                        assert_eq!(request.installed, ["Old"]);
+                        assert!(!request.candidates && !request.fallbacks);
+                        Ok(Some(if hot {
+                            json!({"installed":["Old","Hit","Conflict","Miss"],"skipped":[],"rebuild":[]})
+                        } else {
+                            json!({"installed":["Old","Hit"],"skipped":[],"rebuild":["Conflict","Miss"]})
+                        }))
+                    },
+                };
+                assert_eq!(
+                    restore_historical(&mut restore, &mut io, &modules, &mut installed, &members)?,
+                    if hot { 0 } else { 2 },
+                );
+                assert_eq!(installed, ["Old", "Hit", "Conflict", "Miss"]);
+                assert_eq!(io.calls.as_slice(), if hot { &[][..] } else { &["Lake", "facets", "verify"][..] });
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn historical_lane_stops_on_restore_build_and_output_errors() {
+            let plan = archive();
+            let members = ["Hit", "Conflict", "Miss"].map(str::to_owned);
+            let restored = json!({"installed":["Old","Hit"],"skipped":[],"rebuild":["Conflict","Miss"]});
+            for (data, restore_error, fail, special, expected, calls) in [
+                (None, Some("invalid compiler cache payload"), None, None, "invalid compiler cache payload", &[][..]),
+                (None, None, None, None, HISTORICAL_RESTORE, &[][..]),
+                (Some(json!({"installed":["Old"],"skipped":["Hit"],"rebuild":[]})), None, None, None, HISTORICAL_SKIPPED, &[][..]),
+                (Some(restored.clone()), None, None, Some("extra_builds"), HISTORICAL_OUTPUTS, &[][..]),
+                (Some(restored.clone()), None, None, Some("shared_builds"), HISTORICAL_OUTPUTS, &[][..]),
+                (Some(restored.clone()), None, Some("Lake"), None, "Lake", &["Lake"][..]),
+                (Some(restored.clone()), None, Some("facets"), None, "facets", &["Lake","facets"][..]),
+                (Some(restored.clone()), None, Some("verify"), None, "verify", &["Lake","facets","verify"][..]),
+            ] {
+                let mut modules = modules();
+                if let Some(field) = special {
+                    modules["Miss"][field] = json!(["overlay"]);
+                }
+                let mut restore = Installer {
+                    plan: &plan,
+                    modules: &modules,
+                    restore: |_: &ArchivePlan, _: &Value, _: MemberRequest| -> Result<Option<Value>> {
+                        match restore_error {
+                            Some(error) => Err(error.into()),
+                            None => Ok(data.clone()),
+                        }
+                    },
+                };
+                let mut io = RebuildProbe { fail, ..RebuildProbe::default() };
+                let mut installed = vec!["Old".to_owned()];
+                let error = restore_historical(&mut restore, &mut io, &modules, &mut installed, &members)
+                    .unwrap_err();
+                assert_eq!(error.to_string(), expected);
+                assert_eq!(installed, ["Old"]);
+                assert_eq!(io.calls.as_slice(), calls);
+            }
+        }
+
+        #[test]
+        fn historical_lane_real_reader_rejects_missing_owner_before_external_io() -> Result<()> {
+            let mut plan = archive();
+            plan.dag = json!({"coherent":false});
+            let modules = modules();
+            let mut installed = Vec::new();
+            assert_eq!(install_historical(&plan, &modules, &mut installed, &[])?, 0);
+            let error = install_historical(&plan, &modules, &mut installed, &["Miss".into()])
+                .unwrap_err();
+            assert_eq!(error.to_string(), "missing compiler receipt for Miss");
+            assert!(installed.is_empty());
+            Ok(())
+        }
+    }
+
     type RestoreArchive = fn(&ArchivePlan, &Value, MemberRequest) -> Result<Option<Value>>;
 
     // verus-boundary 9bb51de7b85b3da0738e75421c4ac7ff6c055ca9d43487436d58037cbc717670 Bind the existing environment-backed archive transport to the ordinary module installer.
