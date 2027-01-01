@@ -1729,6 +1729,28 @@ fn module_cache_enabled(flag: Option<&str>) -> bool {
     }
 }
 
+// An explicit setting takes precedence over the original CI default.
+#[cfg_attr(verus_keep_ghost, verus_spec(enabled => ensures
+    enabled == match flag {
+        Some(value) => value@ == "1"@,
+        None => (github_actions matches Some(actions) && actions@ == "true"@)
+            && (github_job matches Some(job) && job@ == "current"@),
+    },
+))]
+fn observing_restore(
+    flag: Option<&str>,
+    github_actions: Option<&str>,
+    github_job: Option<&str>,
+) -> bool {
+    match flag {
+        Some(value) => value == "1",
+        None => match (github_actions, github_job) {
+            (Some(actions), Some(job)) => actions == "true" && job == "current",
+            _ => false,
+        },
+    }
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(hit =>
     requires fetch.requires(()), valid_archive.requires(()),
     ensures hit ==> enabled && fetch.ensures((), true) && valid_archive.ensures((), true),
@@ -18514,6 +18536,26 @@ fn published_compiler_inputs<'a, V: CompilerGroups, I: ReceiptSource<V>>(
         copy_compiler_targets(checkout, group, names, &mut out.targets, &mut out.owners);
     }
 }
+struct CompilerTransfer {
+    transport: Option<&'static str>,
+    archive_bytes: Option<u64>,
+    download_ns: u128,
+    restore_ns: Option<u128>,
+    status: &'static str,
+}
+
+enum CompilerNotice<'a, V> {
+    Phase(&'static str),
+    Installed(&'a V),
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out == if source@ == "actions-cache"@ || source@ == "github-release"@ { Some(source) } else { None },
+))]
+fn observed_transport(source: &'static str) -> Option<&'static str> {
+    if source == "actions-cache" || source == "github-release" { Some(source) } else { None }
+}
+
 #[cfg(verus_keep_ghost)]
 verus! {
 trait PublishedCompilerIo<V:ManifestValue>:ReceiptSource<V>{
@@ -18521,6 +18563,21 @@ trait PublishedCompilerIo<V:ManifestValue>:ReceiptSource<V>{
     type Build;
     type Scratch;
     type Archive;
+    type Stamp;
+    spec fn enabled(&self)->bool;
+    spec fn instant(&self)->Self::Stamp;
+    spec fn duration(&self,start:&Self::Stamp)->u128;
+    spec fn details(file:&Self::Archive)->(&'static str,Option<u64>);
+    spec fn noted(self,name:PathText,reason:PathText)->Self;
+    spec fn measured(self,shard:PathText,count:usize,record:CompilerTransfer)->Self;
+    fn observing(&self)->(b:bool) ensures b==self.enabled();
+    fn stamp(&self)->(s:Self::Stamp) ensures s==self.instant();
+    fn elapsed_ns(&self,start:&Self::Stamp)->(n:u128) ensures n==self.duration(start);
+    fn archive_info(file:&Self::Archive)->(r:(&'static str,Option<u64>)) ensures r==Self::details(file);
+    fn note_member(&mut self,name:&str,reason:&str)
+        ensures *final(self)==old(self).noted(name@,reason@);
+    fn note_transfer(&mut self,shard:&str,count:usize,record:CompilerTransfer)
+        ensures *final(self)==old(self).measured(shard@,count,record);
     spec fn located(self)->(Self,RestoreResult<V,Self::Lake>);
     spec fn exists(self,lake:&Self::Lake)->(Self,RestoreResult<V,bool>);
     spec fn created(self,lake:&Self::Lake)->(Self,RestoreResult<V,()>);
@@ -18565,6 +18622,13 @@ trait PublishedCompilerIo<V: ManifestValue>: ReceiptSource<V> {
     type Build;
     type Scratch;
     type Archive;
+    type Stamp;
+    fn observing(&self) -> bool;
+    fn stamp(&self) -> Self::Stamp;
+    fn elapsed_ns(&self, start: &Self::Stamp) -> u128;
+    fn archive_info(file: &Self::Archive) -> (&'static str, Option<u64>);
+    fn note_member(&mut self, name: &str, reason: &str);
+    fn note_transfer(&mut self, shard: &str, count: usize, record: CompilerTransfer);
     fn lake_root(&mut self) -> RestoreResult<V, Self::Lake>;
     fn lake_exists(&mut self, lake: &Self::Lake) -> RestoreResult<V, bool>;
     fn create_lake(&mut self, lake: &Self::Lake) -> RestoreResult<V, ()>;
@@ -18580,6 +18644,60 @@ trait PublishedCompilerIo<V: ManifestValue>: ReceiptSource<V> {
         seeds: MemberNames, candidates: bool, verify: bool, build: &Self::Build, restore: bool,
     ) -> RestoreResult<V, V>;
     fn finish_compiler(version: &V, sets: InstalledCompiler) -> V;
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn member_notices<V:ManifestValue,I:PublishedCompilerIo<V>>(
+    io:I,left:Seq<&str>,seeds:Set<PathText>,event:&CompilerNotice<V>,
+)->I decreases left.len(){
+    if left.len()==0 { io }
+    else {
+        let name=left[0]@;
+        let reason=match event {
+            CompilerNotice::Phase(s)=>s@,
+            CompilerNotice::Installed(result)=>
+                if result.at("restored"@).item(name) is None { "conflict"@ }
+                else if seeds.contains(name) { "seeded"@ } else { "installed"@ },
+        };
+        member_notices(io.noted(name,reason),left.drop_first(),seeds,event)
+    }
+}
+}
+
+// Use this shard's actual installed keys, including null values. A previous
+// shard's success must never hide a conflict for the current member.
+#[cfg_attr(verus_keep_ghost,verus_spec(ensures
+    *final(io)==member_notices(*old(io),names@,seeds.outputs(),&event),
+))]
+fn note_compiler_members<V: ManifestValue, I: PublishedCompilerIo<V>, P: OutputPaths>(
+    io: &mut I, names: &[&str], seeds: &P, event: CompilerNotice<V>,
+) {
+    let mut left = names;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant member_notices(*io,left@,seeds.outputs(),&event)
+            ==member_notices(*old(io),names@,seeds.outputs(),&event),
+        decreases left.len(),
+    ))]
+    while !left.is_empty() {
+        #[cfg(verus_keep_ghost)]
+        proof! { reveal_with_fuel(member_notices, 2); }
+        let name = left[0];
+        let reason = match &event {
+            CompilerNotice::Phase(s) => *s,
+            CompilerNotice::Installed(result) => {
+                if !result.get_field("restored").has_field(name) {
+                    "conflict"
+                } else if seeds.has_output(name) {
+                    "seeded"
+                } else {
+                    "installed"
+                }
+            }
+        };
+        io.note_member(name, reason);
+        left = &left[1..];
+    }
 }
 
 #[cfg(verus_keep_ghost)]
@@ -18641,15 +18759,41 @@ spec fn published_group<V:PublishedCompilerRow+ManifestValue+for<'b> Selection<'
     io:I,lake:&I::Lake,build:&I::Build,plan:&ResolvedArchive<V>,key:PathText,names:Seq<&str>,
     seeds:Set<PathText>,before:CompilerSets,
 )->CompilerGroupResult<V,I>{
+    let watch=io.enabled();
+    let start=io.instant();
+    let count=names.len() as usize;
     match published_payload(io,lake,plan.rows.at(key)){
-        (a,Err(e))=>(a,before,Err(e)),
+        (a,Err(e))=>{
+            let b=if watch {
+                let f=member_notices::<V,I>(a,names,seeds,&CompilerNotice::Phase("download-failed"));
+                f.measured(key,count,CompilerTransfer{transport:None,archive_bytes:None,
+                    download_ns:f.duration(&start),restore_ns:None,status:"failed"})
+            } else { a };
+            (b,before,Err(e))
+        },
         (a,Ok((_,path)))=>{
+            let (source,size)=I::details(&path);
+            let transport=if source@=="actions-cache"@ || source@=="github-release"@ {Some(source)} else {None};
+            let download_ns=a.duration(&start);
+            let b=if watch {member_notices::<V,I>(a,names,seeds,&CompilerNotice::Phase("fetched"))} else {a};
             let (members,local)=requested_compiler_names(names,seeds,Seq::empty(),Set::empty());
-            match a.archive_result(plan,key,&path,members,local,false,true,build,true){
-                (b,Err(e))=>(b,before,Err(e)),
-                (b,Ok(result))=>{
+            match b.archive_result(plan,key,&path,members,local,false,true,build,true){
+                (c,Err(e))=>{
+                    let d=if watch {
+                        let f=member_notices::<V,I>(c,names,seeds,&CompilerNotice::Phase("restore-failed"));
+                        f.measured(key,count,CompilerTransfer{transport,archive_bytes:size,download_ns,
+                            restore_ns:Some(f.duration(&b.instant())),status:"failed"})
+                    } else {c};
+                    (d,before,Err(e))
+                },
+                (c,Ok(result))=>{
+                    let d=if watch {
+                        let f=c.measured(key,count,CompilerTransfer{transport,archive_bytes:size,download_ns,
+                            restore_ns:Some(c.duration(&b.instant())),status:"completed"});
+                        member_notices(f,names,seeds,&CompilerNotice::Installed(&result))
+                    } else {c};
                     let (changed,r)=compiler_changes(&result,seeds,before);
-                    (b,changed,r)
+                    (d,changed,r)
                 }
             }
         }
@@ -18684,10 +18828,44 @@ fn restore_published_group<
     names: &[&str], seeds: &P, applied: &mut InstalledCompiler,
 ) -> RestoreResult<V, ()> {
     let row = plan.rows.get_field(key);
-    let (_scratch, file) = published_compiler_file(io, lake, row)?;
+    let start = if io.observing() { Some(io.stamp()) } else { None };
+    let (_scratch, file) = match published_compiler_file(io, lake, row) {
+        Ok(pair) => pair,
+        Err(error) => {
+            if let Some(t) = start {
+                note_compiler_members::<V, _, _>(io, names, seeds, CompilerNotice::Phase("download-failed"));
+                let download_ns = io.elapsed_ns(&t);
+                io.note_transfer(key, names.len(), CompilerTransfer {
+                    transport: None, archive_bytes: None, download_ns, restore_ns: None, status: "failed",
+                });
+            }
+            return Err(error);
+        }
+    };
+    let timing = if let Some(t) = start {
+        let download_ns = io.elapsed_ns(&t);
+        let (source, size) = I::archive_info(&file);
+        note_compiler_members::<V, _, _>(io, names, seeds, CompilerNotice::Phase("fetched"));
+        Some((observed_transport(source), size, download_ns, io.stamp()))
+    } else {
+        None
+    };
     let (members, local) = compiler_archive_members::<V, _>(names, seeds);
-    let result = io.read_compiler(plan, key, &file, members, local, false, true, build, true)?;
-    collect_compiler_members(&result, seeds, applied)
+    let result = io.read_compiler(plan, key, &file, members, local, false, true, build, true);
+    if let Some((transport, archive_bytes, download_ns, t)) = timing {
+        if result.is_err() {
+            note_compiler_members::<V, _, _>(io, names, seeds, CompilerNotice::Phase("restore-failed"));
+        }
+        let restore_ns = Some(io.elapsed_ns(&t));
+        let status = if result.is_ok() { "completed" } else { "failed" };
+        io.note_transfer(key, names.len(), CompilerTransfer {
+            transport, archive_bytes, download_ns, restore_ns, status,
+        });
+        if let Ok(installed) = &result {
+            note_compiler_members(io, names, seeds, CompilerNotice::Installed(installed));
+        }
+    }
+    collect_compiler_members(&result?, seeds, applied)
 }
 
 #[cfg(verus_keep_ghost)]
@@ -26885,11 +27063,74 @@ pub mod runtime {
         }
     }
 
+    // verus-boundary e6849d57a16ea9c714e8320763ffdd596f6cb101ac8205be8dfdab42f0aebf49 Encode the fixed scalar fields in sorted order with the legacy JSON separators and ASCII escaping, then write a single stderr line.
+    fn write_compiler_notice(
+        out: &mut impl std::io::Write, prefix: &str, event: Value,
+    ) -> Result<()> {
+        use crate::staged_compiler::runtime::wire_json;
+        let fields = event.as_object().ok_or("expected compiler observation fields")?
+            .iter().map(|(k, v)| Ok(format!("\"{k}\": {}", wire_json(v)?)))
+            .collect::<Result<Vec<_>>>()?;
+        writeln!(out, "{prefix} {{{}}}", fields.join(", "))?;
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_observation_wire_preserves_sorted_fields_and_escaping() -> Result<()> {
+        let mut bytes = Vec::new();
+        let event = json!({"reason":"fetched", "module":"A.α, :\n😀", "kind":"compiler"});
+        write_compiler_notice(&mut bytes, "LEAN_CACHE_OBSERVATION", event)?;
+        assert_eq!(bytes, br#"LEAN_CACHE_OBSERVATION {"kind": "compiler", "module": "A.\u03b1, :\n\ud83d\ude00", "reason": "fetched"}
+"#);
+        bytes.clear();
+        let event = json!({"transport":null, "selected":2, "restore_ns":null});
+        write_compiler_notice(&mut bytes, "LEAN_CACHE_TRANSFER", event)?;
+        assert_eq!(bytes, br#"LEAN_CACHE_TRANSFER {"restore_ns": null, "selected": 2, "transport": null}
+"#);
+        Ok(())
+    }
+
     impl PublishedCompilerIo<Value> for UnitReceipts {
         type Lake = PathBuf;
         type Build = OsString;
         type Scratch = Scratch;
-        type Archive = PathBuf;
+        type Archive = (&'static str, PathBuf);
+        type Stamp = Instant;
+
+        // verus-boundary f9d476dcd48da211566471ae4df05269d754e26bd7b0483c3704df8d3dbb192b Read the three process settings, preserving absence and treating non-UTF8 as explicitly unmatched.
+        fn observing(&self) -> bool {
+            let settings = ["LEAN_CACHE_OBSERVE", "GITHUB_ACTIONS", "GITHUB_JOB"].map(env::var_os);
+            let [flag, actions, job] = settings.each_ref().map(|s| {
+                s.as_deref().map(|v| v.to_str().unwrap_or(""))
+            });
+            observing_restore(flag, actions, job)
+        }
+        // verus-boundary a382008046c5950ca79b4d8b846cf163f19dbc339f88ea41886f60ace88daa96 Read the monotonic clock at the selected phase boundary.
+        fn stamp(&self) -> Instant {
+            Instant::now()
+        }
+        // verus-boundary dff59fe197cfb7a34c8db3964574cd9dfa9f85862239e79ec029596dd1f2e006 Read the elapsed nanoseconds since the supplied monotonic timestamp.
+        fn elapsed_ns(&self, start: &Instant) -> u128 {
+            start.elapsed().as_nanos()
+        }
+        // verus-boundary b6490cf0c1d58e4c93779926cbe75ea43ae0eaa61ae6646a5a61af16173c8a97 Return the download source and optional observed file length without failing the restore on a stat error.
+        fn archive_info(file: &Self::Archive) -> (&'static str, Option<u64>) {
+            (file.0, fs::metadata(&file.1).ok().map(|v| v.len()))
+        }
+        // verus-boundary 2642c7473d86ba3ac1cd4b14bc0bac92c7bf5393a919c5138ca7b596b958fd9d Encode a compiler member observation on stderr without changing the machine-readable receipt.
+        fn note_member(&mut self, name: &str, reason: &str) {
+            let event = json!({"kind":"compiler", "module":name, "reason":reason});
+            let _ = write_compiler_notice(&mut std::io::stderr().lock(), "LEAN_CACHE_OBSERVATION", event);
+        }
+        // verus-boundary b9b689b5ca2908e3cdea63bee1be733e086c05c56c424a0f3831c372cfe1c826 Encode one compiler transfer on stderr, retaining null values for unavailable observations.
+        fn note_transfer(&mut self, shard: &str, count: usize, record: CompilerTransfer) {
+            let event = json!({
+                "kind":"compiler", "shard":shard, "selected":count, "transport":record.transport,
+                "archive_bytes":record.archive_bytes, "download_ns":record.download_ns,
+                "restore_ns":record.restore_ns, "status":record.status,
+            });
+            let _ = write_compiler_notice(&mut std::io::stderr().lock(), "LEAN_CACHE_TRANSFER", event);
+        }
         // verus-boundary f5a752551951e7f40bc622d678ecb99e4f1da55cdcb61c3f6c4bd21a219eaef6 Read the current directory and append the original Lake directory component.
         fn lake_root(&mut self) -> Result<PathBuf> {
             Ok(env::current_dir()?.join(".lake"))
@@ -26930,17 +27171,17 @@ pub mod runtime {
         fn reserve_compiler(&mut self, temp: &Scratch, size: u64) -> Result<()> {
             check_space(&temp.0, size)
         }
-        // verus-boundary fd07c9c7052c429e4bac56a7fb5faf45decd6362d22aa129133e198f23762f93 Forward the row and scratch directory to worker_archive and return the resulting path.
-        fn compiler_file(&mut self, row: &Value, temp: &Scratch) -> Result<Option<PathBuf>> {
-            Ok(worker_archive(row, temp)?.map(|(_, file)| file))
+        // verus-boundary 20448286583ba560e41de4cdafa33164eb5f444cc0211b038e61458ba6cf5766 Forward both the transport and the path selected by worker_archive.
+        fn compiler_file(&mut self, row: &Value, temp: &Scratch) -> Result<Option<Self::Archive>> {
+            worker_archive(row, temp)
         }
-        // verus-boundary 2274fc36f66d7a493a79f5779073c65d04ff159356d7fb6707bcfecac5071dac Bind the original plan, members, seed set, flags and native paths to read_archive.
+        // verus-boundary 09dcb3c4c62cd9ba36cedade6e58547a29ac75add0181936441988fcd6f637e7 Bind the original plan, members, seed set, flags and downloaded archive path to read_archive.
         fn read_compiler(
-            &mut self, plan: &ArchivePlan, key: &str, file: &PathBuf, members: Vec<String>,
+            &mut self, plan: &ArchivePlan, key: &str, file: &Self::Archive, members: Vec<String>,
             lake_seeds: MemberNames, candidates: bool, verify_outputs: bool, build: &OsString, restore: bool,
         ) -> Result<Value> {
             let request = RestoreRequest { members, lake_seeds, candidates, verify_outputs };
-            read_archive(plan, key, file, Some(request), Some((build, restore)))
+            read_archive(plan, key, &file.1, Some(request), Some((build, restore)))
         }
         // verus-boundary 2cb20c6eb078c598d8e0f37afca07e9e50e1760f8ab5338c6344371d7f2aa5de Serialize the original version and the three native ordered result sets.
         fn finish_compiler(version: &Value, sets: InstalledCompiler) -> Value {
@@ -27052,6 +27293,26 @@ pub mod runtime {
         type Build = ();
         type Scratch = ();
         type Archive = Value;
+        type Stamp = usize;
+        fn observing(&self) -> bool {
+            self.observe
+        }
+        fn stamp(&self) -> usize {
+            self.calls.len()
+        }
+        fn elapsed_ns(&self, start: &usize) -> u128 {
+            (self.calls.len() - start) as u128
+        }
+        fn archive_info(file: &Value) -> (&'static str, Option<u64>) {
+            if file["bytes"] == 0 { ("actions-cache", Some(0)) } else { ("github-release", None) }
+        }
+        fn note_member(&mut self, name: &str, reason: &str) {
+            self.notices.push(json!([name,reason]));
+        }
+        fn note_transfer(&mut self, shard: &str, count: usize, record: CompilerTransfer) {
+            self.notices.push(json!([shard,count,record.transport,record.archive_bytes,
+                record.download_ns,record.restore_ns,record.status]));
+        }
         fn lake_root(&mut self) -> Result<()> {
             self.hit("root")
         }
@@ -27157,6 +27418,47 @@ pub mod runtime {
             &[&"A".into(), &"other".into(), &"A".into()],
         )
     }
+    #[test]
+    fn worker_archive_published_transfer_observes_actual_result_and_first_failure() -> Result<()> {
+        let mut quiet = ArchiveProbe::default();
+        let original = replay_published_compiler(&mut quiet, true, json!(0))?;
+        assert!(quiet.notices.is_empty());
+        let mut io = ArchiveProbe { observe: true, ..Default::default() };
+        assert_eq!(replay_published_compiler(&mut io, true, json!(0))?, original);
+        assert_eq!(io.calls, quiet.calls);
+        assert_eq!(json!(io.notices), json!([
+            ["B","fetched"],["A","fetched"],["A","fetched"],
+            ["a",3,"actions-cache",0,3,1,"completed"],
+            ["B","installed"],["A","seeded"],["A","seeded"],
+            ["C","fetched"],["z",1,"github-release",null,3,1,"completed"],["C","installed"]
+        ]));
+        for fail in ["worker", "miss", "a"] {
+            let mut io = ArchiveProbe { observe: true, fail: Some(fail), ..Default::default() };
+            let err = replay_published_compiler(&mut io, true, json!(0)).unwrap_err();
+            if fail == "a" {
+                assert_eq!(err.to_string(), "a");
+                assert_eq!(json!(io.notices), json!([
+                    ["B","fetched"],["A","fetched"],["A","fetched"],
+                    ["B","restore-failed"],["A","restore-failed"],["A","restore-failed"],
+                    ["a",3,"actions-cache",0,3,1,"failed"]
+                ]));
+            } else {
+                assert_eq!(err.to_string(), if fail=="miss" { "missing published compiler archive" } else { fail });
+                assert_eq!(json!(io.notices), json!([
+                    ["B","download-failed"],["A","download-failed"],["A","download-failed"],
+                    ["a",3,null,null,3,null,"failed"]
+                ]));
+            }
+        }
+        let mut io = ArchiveProbe { observe: true, ..Default::default() };
+        let result = json!({"restored":{"A":null, "B":false}});
+        note_compiler_members(&mut io, &["B","C","A"], &BuildRoots::from(["A","C"]),
+            CompilerNotice::Installed(&result));
+        assert_eq!(json!(io.notices), json!([["B","installed"],["C","conflict"],["A","seeded"]]));
+        assert_eq!(observed_transport("unknown"), None);
+        Ok(())
+    }
+
     #[test]
     fn worker_archive_published_empty_capture_and_checkout() -> Result<()> {
         for existing in [false, true] {
@@ -32074,6 +32376,30 @@ pub mod runtime {
 
     #[cfg(test)]
     #[test]
+    fn worker_archive_observe_switch_preserves_explicit_setting_and_ci_default() {
+        for (flag, actions, job, expected) in [
+            (Some("1"), None, None, true),
+            (Some("0"), Some("true"), Some("current"), false),
+            (Some(""), Some("true"), Some("current"), false),
+            (Some("true"), Some("true"), Some("current"), false),
+            (Some("1 "), Some("true"), Some("current"), false),
+            (None, Some("true"), Some("current"), true),
+            (None, Some("true"), Some("recover"), false),
+            (None, Some("True"), Some("current"), false),
+            (None, None, Some("current"), false),
+            (None, Some("true"), None, false),
+            (None, None, None, false),
+        ] {
+            assert_eq!(
+                observing_restore(flag, actions, job),
+                expected,
+                "{flag:?}, {actions:?}, {job:?}"
+            );
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
     fn worker_archive_optional_cache_and_release() -> Result<()> {
         use std::{cell::RefCell, io::Write};
         assert!(module_cache_enabled(Some("1")));
@@ -36116,6 +36442,8 @@ pub mod runtime {
     #[cfg(test)]
     #[derive(Default)]
     struct ArchiveProbe {
+        observe: bool,
+        notices: Vec<Value>,
         calls: Vec<&'static str>,
         fail: Option<&'static str>,
         result: Option<Value>,
