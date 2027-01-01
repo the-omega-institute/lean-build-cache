@@ -4606,8 +4606,9 @@ pub(crate) mod runtime {
         ))
     }
 
-    // The deployed seven-field snapshot carries checkout-specific overlays
-    // at indices 3 and 5. Keep their existing builder for the entire batch.
+    // A lane layout can have units and seeds without a worker snapshot.
+    // Preserve its checkout launcher. Once any snapshot field is present,
+    // validate in Rust unless the checkout owns extra or shared outputs.
     #[cfg(verus_keep_ghost)]
     verus! {
     spec fn overlay_items<V:PendingValue>(xs:Items<V>)->bool
@@ -4619,7 +4620,9 @@ pub(crate) mod runtime {
             || overlay_items(xs.drop_first()))
     }
     spec fn ordinary_dag<V:for<'a> Entries<'a>>(plan:&V)->bool {
-        plan.item("compiler_dag"@).is_some() && match plan.at("compiler_dag"@).at("modules"@).as_rows() {
+        let dag = plan.at("compiler_dag"@);
+        (dag.item("environment"@).is_some() || dag.item("files"@).is_some() || dag.item("modules"@).is_some())
+        && match dag.at("modules"@).as_rows() {
             None=>true,
             Some(rows)=>!overlay_items(V::ordered(rows)),
         }
@@ -4627,16 +4630,21 @@ pub(crate) mod runtime {
     }
     #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==ordinary_dag(plan)))]
     fn ordinary_historical_dag<V: for<'a> Entries<'a>>(plan: &V) -> bool {
-        if plan.lookup("compiler_dag").is_none() {
+        let dag = plan.field("compiler_dag");
+        if dag.lookup("environment").is_none()
+            && dag.lookup("files").is_none()
+            && dag.lookup("modules").is_none()
+        {
             return false;
         }
-        let Some(modules) = plan.field("compiler_dag").field("modules").object() else {
+        let Some(modules) = dag.field("modules").object() else {
             return true;
         };
         let mut it = V::entries(modules);
         #[cfg_attr(verus_keep_ghost,verus_spec(
-            invariant plan.item("compiler_dag"@).is_some(),
-                plan.at("compiler_dag"@).at("modules"@).as_rows()==Some(modules),
+            invariant *dag==*plan.at("compiler_dag"@),
+                dag.item("environment"@).is_some() || dag.item("files"@).is_some() || dag.item("modules"@).is_some(),
+                dag.at("modules"@).as_rows()==Some(modules),
                 overlay_items(V::remaining(&it))==overlay_items(V::ordered(modules)),
             decreases V::remaining(&it).len(),
         ))]
@@ -7454,7 +7462,10 @@ pub(crate) mod runtime {
 
         #[test]
         fn historical_dag_batch_opens_receipts_without_starting_a_script() {
-            for dag in [json!({}), json!({"coherent":false})] {
+            for dag in [
+                json!({"modules":{}}), json!({"coherent":false,"modules":{}}),
+                json!({"environment":null}), json!({"files":null}), json!({"modules":null}),
+            ] {
                 let mut steps = dag_batch(dag, json!([1,0]));
                 steps.push(Step::Timeout(Some(b"21600".to_vec())));
                 steps.push(Step::Raw(Err("bad receipt file".into())));
@@ -7500,7 +7511,7 @@ pub(crate) mod runtime {
         #[test]
         fn historical_dag_batch_checks_complete_lanes_and_keeps_the_first_error() {
             use WorkerStep::*;
-            let dag = json!({});
+            let dag = json!({"modules":{}});
             let start = || dag_batch(dag.clone(), json!([1,0]));
             let mut steps = start();
             steps.push(Step::Timeout(Some(b"0".to_vec())));
@@ -7533,7 +7544,10 @@ pub(crate) mod runtime {
         #[test]
         fn historical_dag_batch_counts_physical_rows_and_evicts_only_below_four_gib() {
             use WorkerStep::*;
-            for (dag, free, changed) in [(json!({}), 1u64<<32, false),(json!({"coherent":false}), (1u64<<32)-1, true)] {
+            for (dag, free, changed) in [
+                (json!({"modules":{}}), 1u64<<32, false),
+                (json!({"coherent":false,"modules":{}}), (1u64<<32)-1, true),
+            ] {
                 let mut steps = dag_batch(dag.clone(),json!([1,0]));
                 old_lane(&mut steps,1,true);
                 old_lane(&mut steps,0,false);
@@ -7565,7 +7579,7 @@ pub(crate) mod runtime {
         #[test]
         fn historical_dag_batch_stops_before_the_next_child_or_lane() {
             use WorkerStep::*;
-            let dag=json!({"coherent":false});
+            let dag=json!({"coherent":false,"modules":{}});
             for (index,error) in ["member","save","space","cleanup","checkpoint","second"].into_iter().enumerate() {
                 let mut steps=dag_batch(dag.clone(),json!([0,1]));
                 old_lane(&mut steps,0,false);
@@ -7586,6 +7600,11 @@ pub(crate) mod runtime {
 
         #[test]
         fn historical_dag_overlay_snapshots_keep_the_checkout_builder() {
+            for dag in [json!({}), json!({"coherent":false,"units":{},"seeds":{}})] {
+                let mut steps = dag_batch(dag, json!([1]));
+                steps.push(Step::Command(1, Err("checkout builder".into())));
+                assert_eq!(scripted_batch(steps).unwrap_err().to_string(), "checkout builder");
+            }
             for index in [3,5] {
                 let mut row=json!(["pkg","A.lean",".",[],false,[],false]);
                 assert!(ordinary_historical_dag(&json!({"compiler_dag":{"modules":{"A":row}}})));

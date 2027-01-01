@@ -122,8 +122,11 @@ For [#93](https://github.com/the-omega-institute/lean-build-cache/issues/93),
 `compiler_pending.rs` keeps the [batch launcher's installation check](https://github.com/the-omega-institute/trureturing-harness-lean/blob/da8716313f1d27c0ddf4d7dee3299e275fb01a2f/compiler-cache/src/compiler_pending.rs#L501-L582).
 Ordinary compiler DAGs with missing or false `coherent` follow the
 [historical worker](https://github.com/the-omega-institute/trureturing-tools/blob/865a9dbfa61b368ce78cde0dca1eda9e8f088400/tools/scripts/worktree/lean_module_cache.py#L960-L1097)
-in Rust. The host still supplies the checkout builder for plans without a
-DAG or with [extra or shared build directories](https://github.com/the-omega-institute/trureturing-tools/blob/865a9dbfa61b368ce78cde0dca1eda9e8f088400/tools/scripts/worktree/lean_module_cache.py#L210-L252).
+in Rust when a [worker snapshot](https://github.com/the-omega-institute/trureturing-tools/blob/865a9dbfa61b368ce78cde0dca1eda9e8f088400/tools/scripts/worktree/lean_module_dag.py#L177-L213)
+is present. Any of `environment`, `files` or `modules` starts validation,
+including null or incomplete input. The checkout still handles layouts
+without any snapshot fields, plans without a DAG, and snapshots with
+[extra or shared build directories](https://github.com/the-omega-institute/trureturing-tools/blob/865a9dbfa61b368ce78cde0dca1eda9e8f088400/tools/scripts/worktree/lean_module_cache.py#L210-L252).
 `assigned_units.rs` restores [owned members and rebuilds misses](https://github.com/the-omega-institute/trureturing-tools/blob/865a9dbfa61b368ce78cde0dca1eda9e8f088400/tools/scripts/worktree/lean_module_dag.py#L473-L604).
 `module_promotion.rs` preserves the [split address](https://github.com/the-omega-institute/trureturing-tools/blob/865a9dbfa61b368ce78cde0dca1eda9e8f088400/tools/scripts/worktree/lean_module_remote.py#L1077-L1089)
 and [Release then Actions writes](https://github.com/the-omega-institute/trureturing-tools/blob/865a9dbfa61b368ce78cde0dca1eda9e8f088400/tools/scripts/worktree/lean_module_remote.py#L891-L910)
