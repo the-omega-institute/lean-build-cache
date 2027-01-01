@@ -98,8 +98,19 @@ the [assignment launcher](https://github.com/the-omega-institute/trureturing-har
 ([Apache-2.0](https://github.com/the-omega-institute/trureturing-tools/blob/46ede580147cee8cf0cf0f717e274ee7b7e017a7/LICENSE)).
 The direct worker retains exit 5. After that exit, `dispatch_action.rs`
 can resume the same coherent assignment in Rust when its plan includes
-legacy checkpoints and needs no special builds. Other unsupported plans
-keep their original error.
+legacy checkpoints and needs no special builds.
+
+For [#90](https://github.com/the-omega-institute/lean-build-cache/issues/90)
+the same launcher also returns a completed assignment when the DAG omits
+`coherent` or sets it to `false` and `legacy` is absent or null.
+After [checking all receipts](https://github.com/the-omega-institute/trureturing-tools/blob/46ede580147cee8cf0cf0f717e274ee7b7e017a7/tools/scripts/worktree/lean_module_dag.py#L369-L401)
+and [assignment prerequisites](https://github.com/the-omega-institute/trureturing-tools/blob/46ede580147cee8cf0cf0f717e274ee7b7e017a7/tools/scripts/worktree/lean_module_dag.py#L471-L492),
+`assigned_units.rs` follows the [completed-unit branch](https://github.com/the-omega-institute/trureturing-tools/blob/46ede580147cee8cf0cf0f717e274ee7b7e017a7/tools/scripts/worktree/lean_module_dag.py#L665-L688)
+for every assigned key. It publishes only those checked rows through the
+usual authorization and checkout checks, without starting a workspace
+worker. The Rust handoff tests extend the original receipt reuse case
+below to both flag forms, partial batches and invalid receipts. Other
+unsupported plans keep their original error.
 
 | Rust code under `compiler-cache/src` | Original behavior and tests |
 | --- | --- |
