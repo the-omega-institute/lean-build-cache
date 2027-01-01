@@ -7128,15 +7128,21 @@ pub(crate) mod runtime {
                     "invalid compiler assembly mode"
                 );
             }
-            for (mode, b) in [
-                (json!({}), false),
-                (json!({"coherent":false}), false),
-                (json!({"coherent":true}), true),
+            for (mode, coherent, ordinary) in [
+                (json!({}), false, false),
+                (json!({"coherent":false}), false, false),
+                (json!({"coherent":true}), true, false),
+                (json!({"modules":{}}), false, true),
+                (json!({"coherent":false,"files":{}}), false, true),
+                (json!({"coherent":true,"modules":{}}), true, false),
             ] {
                 let (input, xs) = run(mode.clone(), json!([1, 0])).unwrap();
-                assert_eq!((input.source, xs, input.coherent), ("source".into(), vec![1, 0], b));
+                assert_eq!(
+                    (input.source, xs, input.coherent),
+                    ("source".into(), vec![1, 0], coherent)
+                );
                 assert_eq!(input.plan["compiler_dag"], mode);
-                assert_eq!(input.ordinary, !b);
+                assert_eq!(input.ordinary, ordinary);
             }
         }
 
