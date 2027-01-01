@@ -1,4 +1,4 @@
-//! A read-only alternative for changed spellings of direct Git pins.
+//! A read-only alternative for equivalent Git pins or Lake resource limits.
 //! Never substitute an index key. The original selector must accept every
 //! recalculated key before this alternative can replace even a partial hit.
 #[cfg(verus_keep_ghost)]
@@ -251,6 +251,108 @@ fn all_confirmed(pins: &[Pin], observed: &[String]) -> bool {
     true
 }
 
+// The original settings and keys stay intact. A second lookup is only for
+// one change to a standalone Lake resource argument, never for a general
+// weakLeanArgs override (which can also carry -D or plugin options).
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn numbered(s: Seq<u8>, p: Seq<u8>) -> bool {
+    p.len() < s.len() <= p.len()+9 && s.take(p.len() as int)==p
+        && s[p.len() as int]!=48
+        && forall|i:int| 0<=i<s.len()-p.len() ==>
+            48 <= (#[trigger] s.skip(p.len() as int)[i]) <= 57
+}
+spec fn resource(s:Seq<u8>)->u8 {
+    if s.len()==0 {0}
+    else if numbered(s,"-j".spec_bytes()) {1}
+    else if numbered(s,"--tstack=".spec_bytes()) {2}
+    else {3}
+}
+spec fn edits(a:Seq<String>, b:Seq<String>, changed:bool)->bool
+    decreases a.len()
+{
+    if a.len()!=b.len() {false}
+    else if a.len()==0 {changed}
+    else {
+        let x=resource(vstd::utf8::encode_utf8(a[0]@));
+        let y=resource(vstd::utf8::encode_utf8(b[0]@));
+        let diff=a[0]@!=b[0]@;
+        x!=3 && y!=3 && (x==0 || y==0 || x==y) && !(changed && diff)
+            && edits(a.drop_first(),b.drop_first(),changed || diff)
+    }
+}
+}
+
+// Nine decimal digits fit Lean's UInt32 thread count and a KiB stack
+// converted to bytes on the supported 64-bit platforms.
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==numbered(s@,p@)))]
+fn numbered_arg(s: &[u8], p: &[u8]) -> bool {
+    s.len() > p.len()
+        && s.len() - p.len() <= 9
+        && crate::publication_policy::equal_bytes(&s[..p.len()], p)
+        && s[p.len()] != b'0'
+        && crate::utility_inputs::digits_only(&s[p.len()..])
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==resource(s@)))]
+fn resource_kind(s: &[u8]) -> u8 {
+    if s.is_empty() {
+        0
+    } else if numbered_arg(s, "-j".as_bytes()) {
+        1
+    } else if numbered_arg(s, "--tstack=".as_bytes()) {
+        2
+    } else {
+        3
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures
+    ok==(same_lock && same_rest && edits(a@,b@,false)),
+))]
+fn resource_only(same_lock: bool, same_rest: bool, a: &[String], b: &[String]) -> bool {
+    if !same_lock || !same_rest || a.len() != b.len() {
+        return false;
+    }
+    let mut changed = false;
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! {assert(a@.skip(0)==a@);assert(b@.skip(0)==b@);}
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=a.len(), a.len()==b.len(),
+            edits(a@,b@,false)==edits(a@.skip(i as int),b@.skip(i as int),changed),
+        decreases a.len()-i,
+    ))]
+    while i < a.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(a@.skip(i as int).drop_first()==a@.skip(i+1));
+            assert(b@.skip(i as int).drop_first()==b@.skip(i+1));
+        }
+        let x = resource_kind(a[i].as_str().as_bytes());
+        let y = resource_kind(b[i].as_str().as_bytes());
+        let diff = a[i].as_str() != b[i].as_str();
+        if x == 3 || y == 3 || (x != 0 && y != 0 && x != y) || (changed && diff) {
+            return false;
+        }
+        changed = changed || diff;
+        i += 1;
+    }
+    changed
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures
+    ok==(standard && visible==Some(true) && !overridden && no_dependencies),
+))]
+fn empty_ready(
+    standard: bool,
+    visible: Option<bool>,
+    overridden: bool,
+    no_dependencies: bool,
+) -> bool {
+    standard && matches!(visible, Some(true)) && !overridden && no_dependencies
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -258,6 +360,52 @@ pub(crate) mod runtime {
     use std::{env, fs, path::Path};
 
     type Pair = (Value, Value);
+    // verus-boundary 3f6343abec5cb38bcb397878e1256ae82a7289a99b2caf0b3b477f29f2bbb37a Decode one optional weak argument for the package and each library in declaration order. Empty string represents absence only. Keep all other fields in the JSON for comparison.
+    fn weak_slots(config: &mut Value) -> Option<Vec<String>> {
+        let root = config.as_object_mut()?;
+        let mut fields = vec![root.remove("weakLeanArgs")];
+        if let Some(libs) = root.get_mut("lean_lib") {
+            for lib in libs.as_array_mut()? {
+                fields.push(lib.as_object_mut()?.remove("weakLeanArgs"));
+            }
+        }
+        fields
+            .into_iter()
+            .map(|field| match field {
+                None => Some(String::new()),
+                Some(arg) => match arg.as_array()?.as_slice() {
+                    [value] => value.as_str().filter(|s| !s.is_empty()).map(str::to_owned),
+                    _ => None,
+                },
+            })
+            .collect()
+    }
+
+    // verus-boundary 2365afa505fed96e297c361e680490933ff86d77bddf8cde3bda9886c15844cb Separate package and library slots in two private TOML projections and pass their residual JSON equality to the resource comparison.
+    fn resource_change(mut old: Value, mut live: Value, same_lock: bool) -> bool {
+        match (weak_slots(&mut old), weak_slots(&mut live)) {
+            (Some(a), Some(b)) => resource_only(same_lock, old == live, &a, &b),
+            _ => false,
+        }
+    }
+
+    // verus-boundary 0f36eb4ad3540eaa21e530bcba284d3d1f94c832f0a125aa7ad940e0edf482bf Decode an absent or empty TOML require list for the zero-package checkout.
+    fn no_require(config: &Value) -> bool {
+        config
+            .get("require")
+            .is_none_or(|r| r.as_array().is_some_and(Vec::is_empty))
+    }
+
+    // verus-boundary c5b8e5770fe2626a0209fdea7f5787997e0ec4023acc296d065ac0d494da1ef7 Observe package path overrides without treating an unreadable override file as absent.
+    fn overrides() -> bool {
+        ["LAKE_PKG_URL_MAP", "LAKE_PACKAGES"]
+            .iter()
+            .any(|s| env::var_os(s).is_some())
+            || !matches!(
+                Path::new(".lake/package-overrides.json").try_exists(),
+                Ok(false)
+            )
+    }
 
     // verus-boundary 9b5f614aa5b5743736c8a204662252bea00644d71f92e703a18e570f88b6cde4 Decode a literal ls-tree record for a regular Git blob. No path lookup against the current worktree.
     fn blob<'a>(record: &'a str, path: &str) -> Option<&'a str> {
@@ -481,21 +629,15 @@ pub(crate) mod runtime {
         crate::with_input_paths(root, |paths| visible(root, paths)).ok()?
     }
 
-    // verus-boundary 4c1a332ad47fbc653ab34cdfdf00667e0db24665e38168c7440fdc1881bd1478 Observe Lake's package root, overrides and one physical Git checkout per decoded package row.
+    // verus-boundary 86cc9d09ee549af8c47e2e85753849a5dd863b148fc9dea3f55dd6f8d126858c Observe Lake's package root, overrides and one physical Git checkout per decoded package row.
     pub(crate) fn ready(lock: &Value, rows: &[Value], root_visible: Option<bool>) -> bool {
-        let overridden = ["LAKE_PKG_URL_MAP", "LAKE_PACKAGES"]
-            .iter()
-            .any(|s| env::var_os(s).is_some())
-            || !matches!(
-                Path::new(".lake/package-overrides.json").try_exists(),
-                Ok(false)
-            );
+        let overridden = overrides();
         let standard = lock["packagesDir"] == ".lake/packages";
         let observations = rows.iter().map(package).collect();
         materialized(rows.len(), standard, root_visible, overridden, observations)
     }
 
-    // verus-boundary e4ea5cd2ef043aa2e51c26d3cbfcc6cca121d79885a733d21b733b84a07e40ae Read the two TOML checkouts and current Git observations. Resolve each changed tag against its own bound origin in pin order. Missing I/O yields no alternative.
+    // verus-boundary 9dbe1cddcd7c31e158fc2ab99db4b6f7af8a80c41898cc5332d21fa18cadac94 Read the two TOML checkouts and current Git observations. Reuse the original inputs only after a resource comparison and checkout check, or matching resolved pins.
     pub(crate) fn inputs(source: &str) -> Option<Pair> {
         if !crate::publication_policy::commit_id(source.as_bytes())
             || crate::publication_policy::compiler_workspace()
@@ -507,20 +649,31 @@ pub(crate) mod runtime {
         }
         let live: Value = serde_json::from_slice(&fs::read("lake-manifest.json").ok()?).ok()?;
         let rows = live["packages"].as_array()?;
-        if rows.is_empty()
-            || !crate::git(Path::new("."), &["rev-parse", "--show-prefix"], &[])
-                .ok()?
-                .is_empty()
+        if !crate::git(Path::new("."), &["rev-parse", "--show-prefix"], &[])
+            .ok()?
+            .is_empty()
         {
             return None;
         }
         let config: toml::Value =
             toml::from_str(&fs::read_to_string("lakefile.toml").ok()?).ok()?;
         let old = prior(source)?;
-        let pins = change(
-            old.clone(),
-            (serde_json::to_value(config).ok()?, live.clone()),
-        )?;
+        let config = serde_json::to_value(config).ok()?;
+        if resource_change(old.0.clone(), config.clone(), old.1 == live) {
+            let visible = root_visible();
+            let complete = if rows.is_empty() {
+                empty_ready(
+                    live["packagesDir"] == ".lake/packages",
+                    visible,
+                    overrides(),
+                    no_require(&old.0),
+                )
+            } else {
+                ready(&live, rows, visible)
+            };
+            return complete.then_some(old);
+        }
+        let pins = change(old.clone(), (config, live.clone()))?;
         if !ready(&live, rows, root_visible()) {
             return None;
         }
@@ -535,6 +688,71 @@ pub(crate) mod runtime {
     mod tests {
         use super::*;
         use serde_json::json;
+        #[test]
+        fn resource_replay_preserves_lock_and_strong_inputs() {
+            let cfg = json!({"name":"reader", "lean_lib":[
+                {"name":"Core","leanOptions":{"maxHeartbeats":4000000}},
+                {"name":"Entry"}, {"name":"Side"}]});
+            let lock = json!({"packages":[],"packagesDir":".lake/packages"});
+            let accepts = |a: &Value, b: &Value| resource_change(a.clone(), b.clone(), true);
+            let mut threaded = cfg.clone();
+            threaded["weakLeanArgs"] = json!(["-j4"]);
+            assert!(accepts(&cfg, &threaded));
+            assert!(accepts(&threaded, &cfg));
+            let mut other = threaded.clone();
+            other["weakLeanArgs"] = json!(["-j2"]);
+            assert!(accepts(&threaded, &other));
+            assert!(!accepts(&cfg, &cfg));
+            assert!(!resource_change(cfg.clone(), threaded.clone(), false));
+            let mut stack = threaded.clone();
+            stack["lean_lib"][0]["weakLeanArgs"] = json!(["--tstack=400000"]);
+            assert!(accepts(&threaded, &stack));
+            assert!(!accepts(&cfg, &stack));
+            let mut raised = stack.clone();
+            raised["lean_lib"][0]["weakLeanArgs"] = json!(["--tstack=450000"]);
+            assert!(accepts(&stack, &raised));
+            raised["lean_lib"][0]["leanOptions"]["maxHeartbeats"] = json!(4500000);
+            assert!(!accepts(&stack, &raised));
+            let mut moved = stack.clone();
+            moved["lean_lib"].as_array_mut().unwrap().swap(0, 1);
+            assert!(!accepts(&threaded, &moved));
+            for bad in [
+                json!(["-Dfoo=true"]),
+                json!(["--plugin=x"]),
+                json!(["-j", "4"]),
+                json!(["-j4", "-j1"]),
+                json!(["-j0"]),
+                json!(["-j01"]),
+                json!(["-j"]),
+                json!(["-j4294967296"]),
+                json!(["--tstack=x"]),
+                json!(["--tstack=1x"]),
+                json!(["-j4 "]),
+                json!([""]),
+                json!([3]),
+                json!("-j4"),
+                json!(null),
+            ] {
+                other["weakLeanArgs"] = bad;
+                assert!(!accepts(&cfg, &other));
+                assert!(!accepts(&other, &threaded));
+            }
+            other["weakLeanArgs"] = json!(["--tstack=400000"]);
+            assert!(!accepts(&threaded, &other));
+            other = threaded.clone();
+            other["version"] = json!("0.1.0");
+            assert!(!accepts(&cfg, &other));
+            assert!(empty_ready(true, Some(true), false, true));
+            assert!(!empty_ready(true, None, false, true));
+            assert!(!empty_ready(true, Some(false), false, true));
+            assert!(!empty_ready(true, Some(true), true, true));
+            assert!(!empty_ready(true, Some(true), false, false));
+            assert!(!empty_ready(false, Some(true), false, true));
+            assert!(no_require(&cfg));
+            other["require"] = json!([{"name":"absent"}]);
+            assert!(!no_require(&other));
+            assert!(change((cfg.clone(), lock.clone()), (threaded, lock)).is_none());
+        }
 
         #[test]
         fn only_complete_published_replay_replaces_a_miss() {
