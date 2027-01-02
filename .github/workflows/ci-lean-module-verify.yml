@@ -55,13 +55,13 @@ jobs:
     env:
       STRATALINT_CACHE_WRITES: 'false'
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ inputs.source }}
           path: source
           persist-credentials: false
       - name: Check out tool preparation from the protected workflow revision
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ github.workflow_sha }}
           path: workflow-tools
@@ -72,13 +72,13 @@ jobs:
       - uses: ./workflow-tools/.github/actions/compiler-tools
         with:
           source: ${{ inputs.source }}
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: actions/cache
           ref: 3edfce9056124e459a23f683a21433670d47daca
           path: cache-action
           persist-credentials: false
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: '24'
           package-manager-cache: false
