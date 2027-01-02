@@ -127,3 +127,12 @@ Each pass must match the original file digests, pass Lake with rebuilding
 disabled and import both modules in Lean. The one-day artifact contains the
 command results and costs. The job has no publishing step and does not
 change the host's tool pin.
+
+Select `alias` to follow the same run with the [issue #9](https://github.com/the-omega-institute/lean-build-cache/issues/9)
+comparison. The installed reader uses the job's existing read-only token for
+the public Release API. The checkout and both new commits stay on the runner.
+The first commit selects the next Mathlib revision. Exact recovery must
+reject both targets before any shard transfer. The second spells the original
+tag as its resolved SHA. Both ordinary keys must differ from the published
+keys, yet the exact reader must recover the original files, report the
+published index digest and pass Lake and Lean without recompiling the targets.

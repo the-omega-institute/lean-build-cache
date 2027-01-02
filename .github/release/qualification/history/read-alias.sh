@@ -1,0 +1,180 @@
+#!/bin/sh
+# Continue a successful, disposable ARM64 history job. All commits stay local.
+set -eu
+umask 077
+base=${RUNNER_TEMP:?}/compiler-history
+out=$base/alias
+cd "$base/source"
+test "$PWD" = "$(pwd -P)"
+test "$(cat "$base/consume/run.exit")" = 0
+test "$(git rev-parse --show-toplevel)" = "$PWD"
+mkdir "$out" "$out/work"
+finish() {
+    code=$?
+    trap - 0
+    printf '%s\n' "$code" > "$out/run.exit"
+    date -u +%FT%TZ > "$out/end"
+    exit "$code"
+}
+trap finish 0
+date -u +%FT%TZ > "$out/start"
+work=$out/work
+export HOME="$base/prepare/home" PATH="$base/prepare/sdk/bin:/usr/bin:/bin" LC_ALL=C TZ=UTC
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 GIT_ALLOW_PROTOCOL=https
+export MATHLIB_NO_CACHE_ON_UPDATE=1 STRATALINT_CACHE_WRITES=false LEAN_MODULE_ACTIONS_CACHE=0
+export LEAN_CACHE_OBSERVE=1 LEAN_MODULE_READ_TRACE=1
+# Only the installed reader needs the job's read-only credential.
+read_token=${GH_TOKEN:?}
+unset GH_TOKEN GITHUB_TOKEN GITHUB_OUTPUT GITHUB_STEP_SUMMARY
+source=efea5bf9486b5d5e913355e8bf3e2da716a0deac
+tag=lean-modules-$source
+group=D5.S3.ConceptDynamics.GovernanceFixedPoint
+core=$group.Core
+blind=$group.BlindGateUnique
+locked=56a005855ea17e0b0958f73ec801ae140b0a1679
+changed=1ace980590d0a4e4805bb23478273ca7b6967206
+index=2c2c599a78606012d4b8cda693b63ab760b3970d84f035871c1cce5d9d4ed9d9
+publisher=$base/consume/v0.3.15/installed/trureturing-compiler-publication
+mathlib=.lake/packages/mathlib
+ref=$base/consume/reference.sha256
+
+run() (
+    label=$1
+    shift
+    printf '%s\n' "$label" > "$out/last-step"
+    printf '%s\n' "$@" > "$out/$label.argv"
+    case "$label" in
+        *.read) export GH_TOKEN="$read_token" GITHUB_OUTPUT="$out/$label.output" ;;
+    esac
+    code=0
+    /usr/bin/time -p -o "$out/$label.time" "$@" </dev/null > "$out/$label.stdout" \
+        2> "$out/$label.stderr" || code=$?
+    printf '%s\n' "$code" > "$out/$label.exit"
+    exit "$code"
+)
+
+# Use the interface inventory from the historical Reg profile and just its
+# one additional Git dependency. Retain the prepared Omega source and marker.
+test "$(git rev-parse HEAD)" = "$source"
+test -f src/D5Checks/host_lake.py
+printf '%s  %s\n' \
+    5f2ff944b317a2c6f4ef24f247c1d47687e4fe069306844fa73ddc55666fee1e "$publisher" \
+    32fbcd6462607954a6245277b69f743b63f5c8244089f9a42c5393825f7a1f0a .config/mise/conf.d/reg-interface.toml \
+    5e70c2ccd536cda59f8511c6dd7221766baac2847534c69053a00e8efb061187 Reg/lake-manifest.json \
+    c29e0fa23139bad3a663cd49cef3d0ac11e5e9d258da6220efa2c30724d692bd lakefile.toml \
+    b088d2bbae4cb5d04d8acf2e7ef58138fdb2881b9b3ee29cbe744cd4a1fe9b93 lake-manifest.json |
+    sha256sum --strict -c - > "$out/inputs"
+profile=.config/mise/conf.d/reg-interface.toml
+url=$(sed -n 's/^url = "\(.*linux-aarch64.tar.gz\)"$/\1/p' "$profile")
+run inventory.download curl -qfsSL --proto '=https' --proto-redir '=https' --max-filesize 1215134 \
+    --output "$work/kit.tar.gz" "$url"
+printf '%s  %s\n' 938f384d28f30b5a308cbcaa971122a58314712750e1b77740281b7cf28de16d \
+    "$work/kit.tar.gz" | sha256sum --strict -c - >> "$out/inputs"
+run inventory.extract tar -xzf "$work/kit.tar.gz" -C "$work" --strip-components=3 \
+    trureturing-lean-report/tools/lean-inspector/trureturing-interface-inventory
+export TRURETURING_INTERFACE_INVENTORY="$work/trureturing-interface-inventory"
+interface=.lake/packages/leanInspectorInterface
+repo=$(jq -er '.packages[]|select(.name=="leanInspectorInterface")|.url' Reg/lake-manifest.json)
+rev=$(jq -er '.packages[]|select(.name=="leanInspectorInterface")|.rev' Reg/lake-manifest.json)
+run interface.init git init -q --template= "$interface"
+run interface.origin git -C "$interface" remote add origin "$repo"
+run interface.fetch git -C "$interface" fetch --depth 1 --no-tags origin "$rev"
+run interface.checkout git -C "$interface" checkout -q --detach "$rev"
+test "$(git -C "$interface" rev-parse HEAD)" = "$rev"
+run inventory "$TRURETURING_INTERFACE_INVENTORY" "$PWD"
+
+# The selector requires clean source packages, including ignored files.
+# Park only the Lake outputs made by the preceding steps in this job.
+mv .lake/build "$work/history"
+while read -r name url sha; do
+    pkg=.lake/packages/$name
+    if test -d "$pkg/.lake"; then
+        git -C "$pkg" ls-files -- .lake > "$out/$name.tracked"
+        test ! -s "$out/$name.tracked"
+        mv "$pkg/.lake" "$work/$name.lake"
+    fi
+    run "$name.status" git -C "$pkg" status --porcelain=v1 --ignored=matching --untracked-files=all
+    test ! -s "$out/$name.status.stdout"
+done < "$base/prepare/lock.entries.stdout"
+run original.keys "$publisher" compiler-source-keys "$core" "$blind"
+jq -e --arg a "$core" --arg b "$blind" '
+    .targets[$a].key=="f14d3cd21d864c561ce39ffe12081c2cf94cea7a8cd2342cad7d2ec94e78cc89" and
+    .targets[$b].key=="90a419943842eb9d279af5fd5bb32c9a9b4514344dd9e15692d2280461a0f760" and
+    .targets[$a].deps==[] and .targets[$b].deps==[$a]' "$out/original.keys.stdout"
+
+# The official commit immediately following the release changes Lean sources
+# only. Try that revision first, without borrowing any of the warm outputs.
+run fetch git -C "$mathlib" fetch --depth 1 --no-tags origin "$changed"
+cp lakefile.toml "$out/original.toml"
+cp lake-manifest.json "$out/original.json"
+for mode in different same; do
+    rev=$changed
+    if test "$mode" = same; then rev=$locked; fi
+    run "$mode.checkout" git -C "$mathlib" checkout -q --detach "$rev"
+    test "$(git -C "$mathlib" rev-parse HEAD)" = "$rev"
+    sed "s/v4[.]35[.]0/$rev/" "$out/original.toml" > lakefile.toml
+    sed "25s/v4[.]35[.]0/$rev/;22s/$locked/$rev/" "$out/original.json" > lake-manifest.json
+    jq -e --arg rev "$rev" --slurpfile initial "$out/original.json" '
+        .==($initial[0] | (.packages[] | select(.name=="mathlib") | .inputRev,.rev)=$rev)
+    ' lake-manifest.json
+    run "$mode.commit" git -c 'user.name=Compiler qualification' -c user.email=qualification@example.invalid \
+        commit -qm "Read historical modules with Mathlib $rev" -- lakefile.toml lake-manifest.json
+    run "$mode.head" git rev-parse HEAD
+    test "$(cat "$out/$mode.head.stdout")" != "$source"
+    run "$mode.diff" git diff "$source" HEAD --
+    run "$mode.status" git status --porcelain --untracked-files=all
+    test ! -s "$out/$mode.status.stdout"
+    run "$mode.keys" "$publisher" compiler-source-keys "$core" "$blind"
+    jq -e --slurpfile old "$out/original.keys.stdout" '
+        .targets as $rows | $old[0].targets as $before |
+        ($rows|keys)==($before|keys) and all($rows|keys[];
+          ($rows[.].key|test("^[a-f0-9]{64}$")) and $rows[.].key!=$before[.].key and
+          $rows[.].deps==$before[.].deps)' "$out/$mode.keys.stdout"
+    test ! -e .lake/build
+    rc=0
+    run "$mode.read" "$publisher" module-shard-recovery restore compiler false "$tag" \
+        targets-file "$base/consume/roots" || rc=$?
+    sed -n 's/^LEAN_CACHE_TRANSFER //p' "$out/$mode.read.stderr" > "$out/$mode.transfers"
+    sed -n 's/^LEAN_CACHE_OBSERVATION //p' "$out/$mode.read.stderr" > "$out/$mode.members"
+    if test "$mode" = different; then
+        test "$rc" -eq 1
+        jq -e --arg source "$source" '.=={requested:2,restored:0,compiler_restored:0,source:$source}' \
+            "$out/different.read.stdout"
+        jq -se --arg a "$core" --arg b "$blind" '
+            [.[]|select(.kind=="compiler" and .reason=="compiler-key-mismatch")|.module]|sort==([$a,$b]|sort)
+        ' "$out/different.members"
+        test ! -s "$out/different.transfers"
+        test ! -s "$out/different.read.output"
+        if test -d .lake/build; then
+            find .lake/build ! -type d -print > "$out/different.paths"
+            test ! -s "$out/different.paths"
+            mv .lake/build "$work/empty"
+        fi
+    else
+        test "$rc" -eq 0
+        jq -e --arg source "$source" '.=={requested:2,restored:2,compiler_restored:2,source:$source}' \
+            "$out/same.read.stdout"
+        printf 'published_sha256=%s\n' "$index" | cmp - "$out/same.read.output"
+        jq -se --arg group "$group" 'length==1 and (.[0] |
+            .kind=="compiler" and .shard==$group and .selected==2 and
+            .archive_bytes==224842 and .transport=="github-release" and .status=="completed")
+        ' "$out/same.transfers"
+    fi
+done
+
+# Only the matched revision can use the upstream build prepared by Lake.
+unset read_token
+for path in "$work"/*.lake; do
+    test -d "$path" || continue
+    pkg=${path##*/}
+    dest=.lake/packages/${pkg%.lake}/.lake
+    test ! -e "$dest"
+    mv "$path" "$dest"
+done
+(cd .lake/build && run installed sha256sum --strict -c "$ref")
+run lake lake --no-cache --no-build build "+$core:olean" "+$blind:olean"
+run import lake --no-cache env lean "$base/consume/import.lean"
+(cd .lake/build && run verified sha256sum --strict -c "$ref")
+run final git status --porcelain --untracked-files=all
+test ! -s "$out/final.stdout"
+printf '%s\n' 'Changed Mathlib revision rejected. Equivalent SHA read and Lean imports passed.'
