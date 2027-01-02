@@ -37,11 +37,11 @@ runs:
       shell: sh
       run: |
         set -eu
-        tag=compiler-tools-v0.3.16
+        tag=compiler-tools-v0.3.17
         repo=the-omega-institute/lean-build-cache
-        source_commit=be1a2bc1722b4238a96cf08efb52109a89e78349
+        source_commit=2be35491ad2b436d3dac31d6a843f5f1b5c0a3a3
         bundle=lean-build-cache-main-linux-x86_64
-        versions_sha256=ec02dcb1255ce52d89cceb8b93de3d7048c7dbd911399da9af29d0e517dd1ef0
+        versions_sha256=1949214d16975a84a7bae7dd1813293bc4c86452d734750b7b2a2499d26b9027
         base="https://github.com/$repo/releases/download/$tag"
         dest="$RUNNER_TEMP/target/release"
         work=$(mktemp -d "$RUNNER_TEMP/compiler-tools.XXXXXXXX")
