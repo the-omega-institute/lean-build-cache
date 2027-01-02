@@ -141,6 +141,8 @@ for mode in different same; do
     rc=0
     run "$mode.read" "$publisher" module-shard-recovery restore compiler false "$tag" \
         targets-file "$base/consume/roots" || rc=$?
+    test ! -L .lake
+    test ! -L .lake/build
     sed -n 's/^LEAN_CACHE_TRANSFER //p' "$out/$mode.read.stderr" > "$out/$mode.transfers"
     sed -n 's/^LEAN_CACHE_OBSERVATION //p' "$out/$mode.read.stderr" > "$out/$mode.members"
     if test "$mode" = different; then
