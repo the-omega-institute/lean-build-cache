@@ -51,7 +51,7 @@ jobs:
       superseded: ${{ steps.pin.outputs.superseded }}
     steps:
       - name: Check out tool preparation from the protected workflow revision
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ github.workflow_sha }}
           path: workflow-tools
@@ -74,7 +74,7 @@ jobs:
         if: steps.pin.outputs.skipped_unpinned == 'true'
         run: echo 'Protected main advanced before this publication chose a source.'
       - if: steps.pin.outputs.upload == 'true'
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: generation-pin-${{ github.run_id }}
           path: ${{ runner.temp }}/pin/source
@@ -158,13 +158,13 @@ jobs:
       source: ${{ needs.pin.outputs.source }}
       has_work: ${{ steps.staged.outputs.staged_complete == 'true' && 'false' || steps.plan.outputs.has_work }}
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ needs.pin.outputs.source }}
           path: source
           persist-credentials: false
       - name: Check out tool preparation from the protected workflow revision
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ github.workflow_sha }}
           path: workflow-tools
@@ -181,13 +181,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: '"$PUBLISHER" open-release-catalog --repository "$PWD"'
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: actions/cache
           ref: 3edfce9056124e459a23f683a21433670d47daca
           path: cache-action
           persist-credentials: false
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: '24'
           package-manager-cache: false
@@ -205,7 +205,7 @@ jobs:
         run: |
           git rev-parse HEAD
           time "$PUBLISHER" module-plan
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: module-plan-${{ github.run_id }}
           path: ${{ runner.temp }}/module-plan.json
@@ -228,13 +228,13 @@ jobs:
       contents: read
       actions: read
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ needs.plan.outputs.source }}
           path: source
           persist-credentials: false
       - name: Check out tool preparation from the protected workflow revision
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ github.workflow_sha }}
           path: workflow-tools
@@ -243,13 +243,13 @@ jobs:
           sparse-checkout-cone-mode: false
           persist-credentials: false
       - uses: ./workflow-tools/.github/actions/compiler-tools
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: actions/cache
           ref: 3edfce9056124e459a23f683a21433670d47daca
           path: cache-action
           persist-credentials: false
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: '24'
           package-manager-cache: false
@@ -269,14 +269,14 @@ jobs:
           set -eu
           "$PUBLISHER" compiler-coordinate-prepare
           test -s "$RUNNER_TEMP/compiler-resume/module-plan.json"
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: compiler-resume-plan-${{ github.run_attempt }}
           path: &resume-files |
             ${{ runner.temp }}/compiler-resume/module-plan.json
             ${{ runner.temp }}/compiler-resume/compiler-producer/
           if-no-files-found: error
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: compiler-pending-${{ github.run_attempt }}
           path: ${{ runner.temp }}/compiler-resume/pending.json
@@ -294,13 +294,13 @@ jobs:
       contents: write
       actions: write
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ needs.plan.outputs.source }}
           path: source
           persist-credentials: false
       - name: Check out tool preparation from the protected workflow revision
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ github.workflow_sha }}
           path: workflow-tools
@@ -318,13 +318,13 @@ jobs:
           curl -fsSL https://github.com/chrono-harness/chrono-harness-ci/releases/download/v0.2.0/chrono-ci-linux-x86_64 -o "$p"
           printf '%s  %s\n' 2b7feb4dd1107ba31705ad21baeea6d4cea32c1ce1803702230addb1b2b0f761 "$p" | sha256sum -c -
           chmod 0555 "$p"
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: actions/cache
           ref: 3edfce9056124e459a23f683a21433670d47daca
           path: cache-action
           persist-credentials: false
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: '24'
           package-manager-cache: false
@@ -363,7 +363,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           STRATALINT_CACHE_WRITES: 'true'
         run: *prepare-resume
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: github.run_attempt > 1 && steps.staged.outputs.staged_complete != 'true'
         with:
           name: compiler-resume-plan-${{ github.run_attempt }}
@@ -393,7 +393,7 @@ jobs:
         if: >-
           !cancelled() && inputs.single_runner &&
           (steps.coordinate.outcome == 'success' || steps.coordinate.outcome == 'failure')
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         continue-on-error: true
         with:
           name: compiler-local-batches-${{ github.run_attempt }}
