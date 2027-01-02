@@ -11,11 +11,15 @@ on:
         description: Only consume the fixed public Linux ARM64 historical releases
         type: boolean
         default: false
+      alias:
+        description: Run history and verify Mathlib SHA and tag resolution using the read-only job token
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
   tools:
-    if: github.event_name != 'workflow_dispatch' || !inputs.history
+    if: github.event_name != 'workflow_dispatch' || !(inputs.history || inputs.alias)
     timeout-minutes: 20
     strategy:
       fail-fast: false
@@ -115,7 +119,7 @@ jobs:
           retention-days: 1
 
   history:
-    if: github.event_name == 'workflow_dispatch' && inputs.history
+    if: github.event_name == 'workflow_dispatch' && (inputs.history || inputs.alias)
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 20
     steps:
@@ -132,7 +136,7 @@ jobs:
           mkdir "$root"
           printf '%s\n' "$GITHUB_REPOSITORY" "$GITHUB_WORKFLOW_REF" "$GITHUB_WORKFLOW_SHA" \
             "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$RUNNER_OS" "$RUNNER_ARCH" > "$root/runner"
-          env -i PATH=/usr/bin:/bin RUNNER_TEMP="$root" \
+          env -i PATH=/usr/bin:/bin RUNNER_TEMP="$root" KEEP_ALIAS_INPUTS="${{ inputs.alias }}" \
             /bin/sh .github/release/qualification/history/prepare-history.sh "$root/source" "$root/prepare"
       - name: Restore the inherited shard, roll back and restore again
         shell: sh
@@ -141,6 +145,12 @@ jobs:
           root="$RUNNER_TEMP/compiler-history"
           env -i PATH="$root/prepare/sdk/bin:/usr/bin:/bin" HOME="$root/prepare/home" LC_ALL=C \
             /bin/sh .github/release/qualification/history/consume-history.sh "$root/source" "$root/consume"
+      - name: Read the original release with an equivalent or changed Mathlib revision
+        if: inputs.alias
+        shell: sh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: /bin/sh .github/release/qualification/history/read-alias.sh
       - name: Collect receipts without the SDK, checkouts or compiler outputs
         if: always()
         shell: sh
@@ -149,7 +159,7 @@ jobs:
           cd "$RUNNER_TEMP/compiler-history"
           mkdir receipts
           cp runner receipts/
-          for stage in prepare consume; do
+          for stage in prepare consume alias; do
             if test -d "$stage"; then
               mkdir "receipts/$stage"
               find "$stage" -maxdepth 1 -type f ! -name '*.tar.zst' ! -name '*.olean.*' \

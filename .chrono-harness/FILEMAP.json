@@ -827,6 +827,18 @@
       ]
     },
     {
+      "path": ".github/release/qualification/history/read-alias.sh",
+      "owner": "host",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/compiler-tools-qualification.yml"
+        }
+      ]
+    },
+    {
       "path": ".github/release/qualification/history/reference.sha256",
       "owner": "host",
       "surface": "membership",
