@@ -510,6 +510,29 @@ fn compiler_lock_case(git_only: bool) {
             .contains("compiler environment differs from plan")
     );
     println!("Standalone compiler keys, cold plan, worker and lock isolation passed");
+
+    // In a single-package checkout these are ordinary root names. There is
+    // no secondary configuration to read, even if another TOML is present.
+    fs::write(&lock, r#"{"packages":[]}"#).unwrap();
+    for name in ["reg", "leanInspectorInterface", "regInspector", "leanInspector"] {
+        let root = CONFIG.replace("'reader'", &format!("'{name}'"));
+        d.file("lakefile.toml", &root);
+        let initial = decoded(key());
+        assert_eq!(initial["modules"]["Reader"]["package"], name);
+        assert_eq!(initial["modules"]["Reader"]["build"], ".");
+        let id = &initial["targets"]["Reader"]["key"];
+        assert_eq!(id.as_str().unwrap().len(), 64);
+        if name == "leanInspector" {
+            fs::create_dir_all(d.0.join("tools/lean-inspector")).unwrap();
+            d.file("tools/lean-inspector/lakefile.toml", CONFIG);
+            assert_eq!(decoded(key()), initial);
+        }
+        d.file("lakefile.toml", format!("leanOptions.maxRecDepth=512\n{root}"));
+        assert_ne!(&decoded(key())["targets"]["Reader"]["key"], id);
+    }
+    d.file("lakefile.toml", CONFIG);
+    assert_eq!(decoded(key()), plain);
+    println!("Standalone root package names and compiler settings passed");
 }
 
 fn git_compiler(
