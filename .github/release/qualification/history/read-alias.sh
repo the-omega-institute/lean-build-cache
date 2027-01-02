@@ -61,20 +61,7 @@ run() (
     exit "$code"
 )
 
-# Use the same locked repositories as the earlier run, before Lake wrote
-# any files into them. Keep all warm outputs apart until exact recovery.
 mv .lake/build "$work/history"
-mv .lake/packages "$work/warm"
-mv "$base/prepare/pristine" .lake/packages
-while read -r name url sha; do
-    pkg=.lake/packages/$name
-    test "$(git -C "$pkg" rev-parse HEAD)" = "$sha"
-    run "$name.status" git -C "$pkg" status --porcelain=v1 --ignored=matching --untracked-files=all \
-        -- . ':(exclude).lake/build'
-    test ! -s "$out/$name.status.stdout"
-    test ! -e "$pkg/.lake"
-    test ! -L "$pkg/.lake"
-done < "$base/prepare/lock.entries.stdout"
 
 # Use the interface inventory from the historical Reg profile and just its
 # one additional Git dependency. Retain the prepared Omega source and marker.
@@ -105,6 +92,25 @@ run interface.fetch git -C "$interface" fetch --depth 1 --no-tags origin "$rev"
 run interface.checkout git -C "$interface" checkout -q --detach "$rev"
 test "$(git -C "$interface" rev-parse HEAD)" = "$rev"
 run inventory "$TRURETURING_INTERFACE_INVENTORY" "$PWD"
+
+# The first Reg inventory runs Lake. Lake creates .lake directories beside
+# Lean package configs when writing the workspace configuration traces.
+# Keep those effects on the warm copies. Only Reg's extra checkout moves
+# into the ten pristine lock entries used by the exact reader.
+test ! -e "$base/prepare/pristine/leanInspectorInterface"
+test ! -L "$base/prepare/pristine/leanInspectorInterface"
+mv "$interface" "$base/prepare/pristine/leanInspectorInterface"
+mv .lake/packages "$work/warm"
+mv "$base/prepare/pristine" .lake/packages
+while read -r name url sha; do
+    pkg=.lake/packages/$name
+    test "$(git -C "$pkg" rev-parse HEAD)" = "$sha"
+    run "$name.status" git -C "$pkg" status --porcelain=v1 --ignored=matching --untracked-files=all \
+        -- . ':(exclude).lake/build'
+    test ! -s "$out/$name.status.stdout"
+    test ! -e "$pkg/.lake"
+    test ! -L "$pkg/.lake"
+done < "$base/prepare/lock.entries.stdout"
 
 # The historical checkout ignores /tools. Even a two-root graph loads
 # the Reg inspector declaration from the pinned checkpoint runtime.
@@ -140,6 +146,7 @@ jq -se --arg a "$core" --arg b "$blind" '
 run fetch git -C "$mathlib" fetch --depth 1 --no-tags origin "$changed"
 cp lakefile.toml "$out/original.toml"
 cp lake-manifest.json "$out/original.json"
+cp Reg/lake-manifest.json "$out/reg.json"
 for mode in different same; do
     rev=$changed
     if test "$mode" = same; then rev=$locked; fi
@@ -150,8 +157,18 @@ for mode in different same; do
     jq -e --arg rev "$rev" --slurpfile initial "$out/original.json" '
         .==($initial[0] | (.packages[] | select(.name=="mathlib") | .inputRev,.rev)=$rev)
     ' lake-manifest.json
+    # Reg shares the root package directory. Its inherited lock would
+    # otherwise cause Lake to check out the old revision during inventory.
+    if test "$mode" = different; then
+        sed "46s/v4[.]35[.]0/$rev/;43s/$locked/$rev/" "$out/reg.json" > Reg/lake-manifest.json
+        jq -e --arg rev "$rev" --slurpfile initial "$out/reg.json" '
+            .==($initial[0] | (.packages[] | select(.name=="mathlib" and .inherited) | .inputRev,.rev)=$rev)
+        ' Reg/lake-manifest.json
+    else
+        cp "$out/reg.json" Reg/lake-manifest.json
+    fi
     run "$mode.commit" git -c 'user.name=Compiler qualification' -c user.email=qualification@example.invalid \
-        commit -qm "Read historical modules with Mathlib $rev" -- lakefile.toml lake-manifest.json
+        commit -qm "Read historical modules with Mathlib $rev" -- lakefile.toml lake-manifest.json Reg/lake-manifest.json
     run "$mode.head" git rev-parse HEAD
     test "$(cat "$out/$mode.head.stdout")" != "$source"
     run "$mode.diff" git diff "$source" HEAD --
@@ -164,9 +181,13 @@ for mode in different same; do
           ($rows[.].key|test("^[a-f0-9]{64}$")) and $rows[.].key!=$before[.].key and
           $rows[.].deps==$before[.].deps))' "$out/$mode.keys.stdout"
     test ! -e .lake/build
+    run "$mode.before" git -C "$mathlib" rev-parse HEAD
+    test "$(cat "$out/$mode.before.stdout")" = "$rev"
     rc=0
     run "$mode.read" "$publisher" module-shard-recovery restore compiler false "$tag" \
         targets-file "$base/consume/roots" || rc=$?
+    run "$mode.after" git -C "$mathlib" rev-parse HEAD
+    test "$(cat "$out/$mode.after.stdout")" = "$rev"
     test ! -L .lake
     test ! -L .lake/build
     sed -n 's/^LEAN_CACHE_TRANSFER //p' "$out/$mode.read.stderr" > "$out/$mode.transfers"
@@ -186,32 +207,13 @@ for mode in different same; do
             mv .lake/build "$work/empty"
         fi
     else
+        trace_rc=0
         if test -f "$work/git.jsonl"; then
             jq -c 'select(.event=="cmd_name" or .event=="exit") |
-                {event,name,code}' "$work/git.jsonl" > "$out/same.git"
+                {event,name,code}' "$work/git.jsonl" > "$out/same.git" || trace_rc=$?
         fi
-        if test "$rc" -ne 0; then
-            # Identify the first missing input without changing the reader's result.
-            run prior git --no-replace-objects --no-lazy-fetch ls-tree "$source" -- \
-                lakefile.toml lake-manifest.json lakefile.lean || :
-            run tag git -C "$mathlib" -c protocol.allow=never -c protocol.https.allow=always \
-                -c http.followRedirects=false ls-remote --exit-code --tags origin \
-                refs/tags/v4.35.0 'refs/tags/v4.35.0^{}' || :
-            for item in LAKE_PKG_URL_MAP LAKE_PACKAGES LEAN_COMPILER_WORKSPACE; do
-                if printenv "$item" >/dev/null; then printf '%s\n' "$item"; fi
-            done > "$out/overrides"
-            if test -e .lake/package-overrides.json; then
-                printf '%s\n' package-overrides.json >> "$out/overrides"
-            fi
-            for dir in . .lake/packages/*; do
-                git -C "$dir" ls-files -v > "$work/flags" || exit "$rc"
-                awk -v dir="$dir" '/^H /{next} {other++} END{print dir,NR,other+0}' "$work/flags"
-                if test "$dir" = .; then continue; fi
-                git -C "$dir" status --porcelain=v1 --ignored=matching --untracked-files=all \
-                    -- . ':(exclude).lake/build'
-            done > "$out/checkout-summary"
-            exit "$rc"
-        fi
+        test "$rc" -eq 0 || exit "$rc"
+        test "$trace_rc" -eq 0 || exit "$trace_rc"
         jq -se --arg source "$source" '.==[{requested:2,restored:2,compiler_restored:2,source:$source}]' \
             "$out/same.read.stdout"
         printf 'published_sha256=%s\n' "$index" | cmp - "$out/same.read.output"
