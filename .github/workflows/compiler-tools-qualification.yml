@@ -6,10 +6,16 @@ on:
       - '.github/workflows/compiler-tools-qualification.yml'
       - '.github/release/qualification/**'
   workflow_dispatch:
+    inputs:
+      history:
+        description: Only consume the fixed public Linux ARM64 historical releases
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
   tools:
+    if: github.event_name != 'workflow_dispatch' || !inputs.history
     timeout-minutes: 20
     strategy:
       fail-fast: false
@@ -105,5 +111,55 @@ jobs:
             ${{ runner.temp }}/compiler-tools/build/toolchain
             ${{ runner.temp }}/compiler-tools/build/runtime-libraries
             ${{ runner.temp }}/compiler-tools/runner
+          if-no-files-found: error
+          retention-days: 1
+
+  history:
+    if: github.event_name == 'workflow_dispatch' && inputs.history
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - name: Prepare locked public inputs
+        shell: sh
+        run: |
+          set -eu
+          umask 077
+          root="$RUNNER_TEMP/compiler-history"
+          mkdir "$root"
+          printf '%s\n' "$GITHUB_REPOSITORY" "$GITHUB_WORKFLOW_REF" "$GITHUB_WORKFLOW_SHA" \
+            "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$RUNNER_OS" "$RUNNER_ARCH" > "$root/runner"
+          env -i PATH=/usr/bin:/bin RUNNER_TEMP="$root" \
+            /bin/sh .github/release/qualification/history/prepare-history.sh "$root/source" "$root/prepare"
+      - name: Restore the inherited shard, roll back and restore again
+        shell: sh
+        run: |
+          set -eu
+          root="$RUNNER_TEMP/compiler-history"
+          env -i PATH="$root/prepare/sdk/bin:/usr/bin:/bin" HOME="$root/prepare/home" LC_ALL=C \
+            /bin/sh .github/release/qualification/history/consume-history.sh "$root/source" "$root/consume"
+      - name: Collect receipts without the SDK, checkouts or compiler outputs
+        if: always()
+        shell: sh
+        run: |
+          set -eu
+          cd "$RUNNER_TEMP/compiler-history"
+          mkdir receipts
+          cp runner receipts/
+          for stage in prepare consume; do
+            if test -d "$stage"; then
+              mkdir "receipts/$stage"
+              find "$stage" -maxdepth 1 -type f ! -name '*.tar.zst' ! -name '*.olean.*' \
+                -exec cp -t "receipts/$stage" -- {} +
+            fi
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: compiler-history-linux-aarch64-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/compiler-history/receipts/
           if-no-files-found: error
           retention-days: 1

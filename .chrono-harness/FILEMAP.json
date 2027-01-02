@@ -803,6 +803,46 @@
       ]
     },
     {
+      "path": ".github/release/qualification/history/consume-history.sh",
+      "owner": "host",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/compiler-tools-qualification.yml"
+        }
+      ]
+    },
+    {
+      "path": ".github/release/qualification/history/prepare-history.sh",
+      "owner": "host",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/compiler-tools-qualification.yml"
+        }
+      ]
+    },
+    {
+      "path": ".github/release/qualification/history/reference.sha256",
+      "owner": "host",
+      "surface": "membership",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/release/qualification/history/consume-history.sh"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
       "path": ".github/release/qualification/plan-lean-build-cache-main.json",
       "owner": "host",
       "surface": "membership",
