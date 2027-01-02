@@ -484,6 +484,21 @@ pub fn output_until(
     )
 }
 
+// The binary asset streams straight to the caller's file. Only its launch
+// is subject to the remaining budget. Do not replace stdout with a pipe.
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 18409194d1cdb1132044ec877d071c00745f31e0e4ee4e94fdf0cc5979ca1da8 Bind the monotonic launch check to the existing file-backed asset command, preserving status and stderr.
+pub(crate) fn start_stream(
+    command: &mut Command,
+    until: Instant,
+) -> Result<Output, Box<dyn std::error::Error>> {
+    limited(
+        until,
+        |_| Ok((command.output()?, false)),
+        |message| message.into(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

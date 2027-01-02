@@ -3725,6 +3725,11 @@ pub mod runtime {
     }
 
     impl<'a> Observer<'a> {
+        // verus-boundary ff5cfbe7732a5d801bbf9dd320378d5704c153ab2f9dc09b412bb3481bfecfe2 Lend the original catalog deadline to the checkout reader without restarting the clock.
+        pub(crate) fn deadline(&self) -> std::time::Instant {
+            self.github.deadline()
+        }
+
         // verus-boundary 578ccf8504449ddd48cb06eaaf83ab1f42b2db5a8e4dabd2b1c399fa4f591d91 Initialize the native catalog transport for the supplied root, with empty stable and transient maps.
         pub(crate) fn start(root: &'a Path) -> Result<Self> {
             Ok(Self {

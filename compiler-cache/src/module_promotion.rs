@@ -1664,6 +1664,25 @@ fn cache_call<T, S: FnOnce() -> T, O: FnOnce() -> T>(bound: bool, sdk: S, origin
     if bound { sdk() } else { original() }
 }
 
+// Only exact recovery with the optional cache enabled shares the index
+// deadline. The fallback must use the same instant, even after a cache miss.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires
+        end is Some ==> timed.requires((end->Some_0,)),
+        ordinary.requires((enabled,)),
+    ensures
+        enabled && end is Some ==> timed.ensures((end->Some_0,), out),
+        !enabled || end is None ==> ordinary.ensures((enabled,), out),
+))]
+fn with_reader_deadline<D, T, F: FnOnce(D) -> T, O: FnOnce(bool) -> T>(
+    end: Option<D>, enabled: bool, timed: F, ordinary: O,
+) -> T {
+    match end {
+        Some(deadline) if enabled => timed(deadline),
+        _ => ordinary(enabled),
+    }
+}
+
 // Original GET: only an absent status is a timeout. Signal termination and
 // exit 5 must propagate even if the invocation left a payload.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
@@ -26134,12 +26153,12 @@ pub mod runtime {
         fn seed_warning(&mut self, prefix: &str, error: Box<dyn Error>) {
             eprintln!("{prefix}{error}");
         }
-        // verus-boundary d2fe1676ee2b530a7148b0ff366f373e1007b40e60012b1665133ea82aa77da3 Forward the checkout, selection flags and optional driver to select_checkout.
+        // verus-boundary d182e9b70c3528f02f543280b256e081c18f2c400c95bf9cff7878219cd1b70d Forward the checkout, selection flags and optional driver to select_checkout.
         fn choose_targets(
             &mut self, index: &Value, checkout: &Value, head: Option<String>, seed: bool,
             compatible: bool, judge: Option<&OsString>,
         ) -> Result<Value> {
-            select_checkout(index, checkout, head, seed, compatible, judge)
+            select_checkout(index, checkout, head, seed, compatible, judge, None)
         }
     }
 
@@ -26432,7 +26451,9 @@ pub mod runtime {
         }
     }
 
-    impl CheckoutInstall<Value> for UnitReceipts {
+    struct CheckoutReader(Option<Instant>);
+
+    impl CheckoutInstall<Value> for CheckoutReader {
         type Runtime = OsString;
 
         // verus-boundary 96d47b832f2ba77e22e222a07c9e90300312d4690ffea5c81ec4fa28f165945a Forward the process observation setting to the final checkout selector.
@@ -26454,12 +26475,12 @@ pub mod runtime {
         fn preview_json(version: &Value, groups: &ReportGroups, exact: &[&String], seeds: &[&String]) -> Value {
             json!({"version":version,"selected":groups,"exact":exact,"seeds":seeds})
         }
-        // verus-boundary 8e3c9460bbe4ad230290c36bdb47d9b722fd1edf636673418c6eb622e5dae7a7 Forward the selected groups and seed names to the existing install_published operation.
+        // verus-boundary 8e2b58de2bc1b7dcb3884ebbcf68a191e3d6703123dd9c0220a9873adc980413 Bind the selected groups and seed names to the same checkout reader throughout installation.
         fn install_compiler(
             &mut self, head: String, index: &Value, checkout: &Value,
             groups: &ReportGroups, seeds: &[&String],
         ) -> Result<Value> {
-            install_published(head, index, checkout, groups, seeds)
+            install_compiler_groups(self, head, index, checkout, groups, seeds)
         }
         // verus-boundary 3da51f32b0d7af5b3f3dee1d409c7051f5088633b94d1eaefe70c339d5eb1a3a Forward the checkout and requested runtime to the existing restore_reports operation.
         fn install_reports(
@@ -26488,7 +26509,7 @@ pub mod runtime {
 
     // Both readers use the original published key, physical shard and
     // installation checks. Exact compiler recovery never requests Lake seeds.
-    // verus-boundary 3508d0b3edd56db70ebfd295c3171c99748ae4a0967370a01a82e6310e923fce Bind the existing publication and report installers to recover_checkout.
+    // verus-boundary dc1e3f0006132e43220ee79f794ddf53e748cacaab583d52036864c0a788dc8a Bind the existing publication and report installers to recover_checkout.
     pub(crate) fn select_checkout(
         index: &Value,
         checkout: &Value,
@@ -26496,8 +26517,9 @@ pub mod runtime {
         seed: bool,
         compatible: bool,
         judge: Option<&OsString>,
+        deadline: Option<Instant>,
     ) -> Result<Value> {
-        recover_checkout(&mut UnitReceipts, index, checkout, source, seed, compatible, judge)
+        recover_checkout(&mut CheckoutReader(deadline), index, checkout, source, seed, compatible, judge)
     }
 
     #[cfg(test)]
@@ -26531,7 +26553,7 @@ pub mod runtime {
             exact: &[&String],
             seeds: &[&String],
         ) -> Value {
-            UnitReceipts::preview_json(v, g, exact, seeds)
+            CheckoutReader::preview_json(v, g, exact, seeds)
         }
         fn install_compiler(
             &mut self,
@@ -26574,10 +26596,10 @@ pub mod runtime {
             );
         }
         fn report_files(result: &mut Value, key: &str, files: MemberNames) {
-            UnitReceipts::report_files(result, key, files)
+            CheckoutReader::report_files(result, key, files)
         }
         fn report_failure(result: &mut Value, key: &str, error: Box<dyn Error>) {
-            UnitReceipts::report_failure(result, key, error)
+            CheckoutReader::report_failure(result, key, error)
         }
     }
 
@@ -28175,9 +28197,9 @@ pub mod runtime {
         }
     }
 
-    // verus-boundary c78f8489868a9dbeff1bd1d4f9600dccf706d4dee954b9fd64a10744028ef17c Bind the checkout source and native compiler read and install operations to the checked matrix reader.
+    // verus-boundary 0d40f575d93d74845c1f557ea4e5f606b7cf54bf6544c65956db8da52131e5ff Bind the checkout source and native compiler read and install operations to the checked matrix reader.
     pub(crate) fn restore_matrix(source: &str, index: &Value, checkout: &Value) -> Result<Vec<String>> {
-        restore_matrix_index(&mut UnitReceipts, source.to_owned(), index, checkout)
+        restore_matrix_index(&mut CheckoutReader(None), source.to_owned(), index, checkout)
     }
 
     #[cfg(test)]
@@ -28320,7 +28342,7 @@ pub mod runtime {
         Ok(())
     }
 
-    impl PublishedCompilerIo<Value> for UnitReceipts {
+    impl PublishedCompilerIo<Value> for CheckoutReader {
         type Lake = PathBuf;
         type Build = OsString;
         type Scratch = Scratch;
@@ -28396,9 +28418,25 @@ pub mod runtime {
         fn reserve_compiler(&mut self, temp: &Scratch, size: u64) -> Result<()> {
             check_space(&temp.0, size)
         }
-        // verus-boundary 20448286583ba560e41de4cdafa33164eb5f444cc0211b038e61458ba6cf5766 Forward both the transport and the path selected by worker_archive.
+        // verus-boundary 73e55a1e4cde89c3d61edff7479bf8dcee8511a5725df2d5ebc416e7ecc3b5f6 Bind the observed cache switch and checkout deadline to the native archive transports.
         fn compiler_file(&mut self, row: &Value, temp: &Scratch) -> Result<Option<Self::Archive>> {
-            worker_archive(row, temp)
+            with_reader_deadline(
+                self.0,
+                worker_cache_env(),
+                |end| worker_archive_with(
+                    row, temp, || true,
+                    |id, digest, size, file| cache_get("unit", id, digest, size, temp, file),
+                    |key, digest, file| worker_module_get_until(key, digest, file, end),
+                    |receipt, payload| Catalogs::default().fetch_with(
+                        receipt, payload, false,
+                        |path| optional_until(path, end),
+                        |path, args, file| crate::operation_budget::start_stream(
+                            api(path).args(args).stdout(file), end,
+                        ),
+                    ),
+                ),
+                |enabled| worker_archive_using(row, temp, || enabled),
+            )
         }
         // verus-boundary 09dcb3c4c62cd9ba36cedade6e58547a29ac75add0181936441988fcd6f637e7 Bind the original plan, members, seed set, flags and downloaded archive path to read_archive.
         fn read_compiler(
@@ -28414,16 +28452,6 @@ pub mod runtime {
         }
     }
 
-    // verus-boundary 29f9771a1dc544c8d8078719ea9b7664ebd2863b208c2f49e81a15f4341166f4 Bind the native compiler installation operations to the verified install_compiler_groups entry.
-    fn install_published(
-        source: String,
-        index: &Value,
-        checkout: &Value,
-        selected: &BTreeMap<&str, Vec<&str>>,
-        seeds: &[&String],
-    ) -> Result<Value> {
-        install_compiler_groups(&mut UnitReceipts, source, index, checkout, selected, seeds)
-    }
     #[test]
     fn worker_archive_published_member_order_and_seed_subset() {
         let seeds = BuildRoots::from(["z", "α", "unrequested"]);
@@ -28494,7 +28522,7 @@ pub mod runtime {
             ("absent", vec!["D"]),
             ("empty", vec![]),
         ]);
-        let out = published_compiler_inputs::<_, UnitReceipts>(&index, &checkout, &selected);
+        let out = published_compiler_inputs::<_, CheckoutReader>(&index, &checkout, &selected);
         assert_eq!(
             out.rows,
             json!({"a":null,"Ω":"last","empty":3,"absent":null})
@@ -28505,7 +28533,7 @@ pub mod runtime {
         );
         assert_eq!(out.owners, json!({"A":"Ω","B":"Ω","C":"a","D":"absent"}));
         let empty =
-            published_compiler_inputs::<_, UnitReceipts>(&index, &checkout, &ReportGroups::new());
+            published_compiler_inputs::<_, CheckoutReader>(&index, &checkout, &ReportGroups::new());
         assert_eq!(
             [empty.targets, empty.owners, empty.rows],
             [json!({}), json!({}), json!({})]
@@ -28575,7 +28603,7 @@ pub mod runtime {
             Ok(json!({"seen":targets}))
         }
         fn seed_keys<'a>(seeds: &[&'a String]) -> BuildRoots<'a> {
-            UnitReceipts::seed_keys(seeds)
+            CheckoutReader::seed_keys(seeds)
         }
         fn compiler_temp(&mut self, _: &(), label: &str) -> Result<()> {
             assert_eq!(label, "published-compiler");
@@ -28643,7 +28671,7 @@ pub mod runtime {
             }
         }
         fn finish_compiler(version: &Value, sets: InstalledCompiler) -> Value {
-            UnitReceipts::finish_compiler(version, sets)
+            CheckoutReader::finish_compiler(version, sets)
         }
     }
     #[cfg(test)]
@@ -33471,24 +33499,37 @@ pub mod runtime {
         worker_archive_using(row, scratch, worker_cache_env)
     }
 
-    // verus-boundary 54e601e547a5e6518d3b608a7997f19adbbe5e25eb0c4c82a62163dd07c20caf Route the ordinary module GET to the bound SDK or original node adapter.
+    // verus-boundary 83a496650c3ca2febb9d29c2487ae8b93385d2b503970d03a54bf9c84a2137dd Build the original Node module-get argv with the unmodified native destination.
+    fn module_get_command(key: &str, digest: &str, file: &std::path::Path) -> Command {
+        let mut command = Command::new("node");
+        command.args([".github/actions/lean-cache-shards/run.mjs", "module-get", key, digest]).arg(file);
+        command
+    }
+
+    // verus-boundary 99d239136b06fb412d4a380432855ad5b5b778d74c015eadd07d2daf34797fa2 Route the ordinary module GET to the bound SDK or original node adapter.
     fn worker_module_get(key: &str, digest: &str, file: &std::path::Path) -> bool {
         cache_call(
             BOUND_CACHE,
             || checkpoint_sdk::runtime::module_get(key, digest, file).is_ok(),
-            || {
-                Command::new("node")
-                    .args([".github/actions/lean-cache-shards/run.mjs", "module-get", key, digest])
-                    .arg(file)
-                    .output()
-                    .is_ok_and(|out| out.status.success())
-            },
+            || module_get_command(key, digest, file).output().is_ok_and(|out| out.status.success()),
         )
     }
 
-    // verus-boundary 0bcba5a1d6e7952469d04fc764290791d6d7eb50c412bced88e6707fd6fb54e3 Wire the worker setting, cache_get, SDK or original child exit status and Catalogs to the archive reader.
+    // verus-boundary e37f226bdf90b6cca224deacaa6c1521af5913b5baa3e63725c872db83c56c15 Supply the same absolute read deadline to the installed SDK or original Node process and observe completion.
+    fn worker_module_get_until(key: &str, digest: &str, file: &std::path::Path, end: Instant) -> bool {
+        cache_call(
+            BOUND_CACHE,
+            || checkpoint_sdk::runtime::module_get_until(key, digest, file, end).is_ok(),
+            || crate::operation_budget::output_until(
+                &mut module_get_command(key, digest, file),
+                end,
+            ).is_ok_and(|out| out.status.success()),
+        )
+    }
+
+    // verus-boundary e7c8483124636b9c2b4aff2be3e2c15d36a3eaa1fe612076845498b56f21ed50 Wire the worker setting, cache_get, SDK or original child exit status and Catalogs to the archive reader.
     fn worker_archive_using(
-        row: &Value, scratch: &Scratch, enabled: fn() -> bool,
+        row: &Value, scratch: &Scratch, enabled: impl Fn() -> bool,
     ) -> Result<Option<(&'static str, PathBuf)>> {
         worker_archive_with(
             row,
@@ -33809,6 +33850,23 @@ pub mod runtime {
                 expected,
                 "{flag:?}, {actions:?}, {job:?}"
             );
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn worker_archive_only_exact_optional_reads_receive_the_original_deadline() {
+        for (end, enabled) in [(None, false), (None, true), (Some(63u64), false)] {
+            assert_eq!(with_reader_deadline(
+                end, enabled, |_| panic!("unexpected timed read"), |flag| flag,
+            ), enabled);
+        }
+        for end in [0, 63, u64::MAX] {
+            let result: std::result::Result<(), _> = with_reader_deadline(
+                Some(end), true, |deadline| Err(deadline),
+                |_| panic!("lost the reader deadline or retried without a budget"),
+            );
+            assert_eq!(result, Err(end));
         }
     }
 
@@ -43594,7 +43652,11 @@ pub(super) fn pack_group_checks_first_failure_before_link_or_publish() -> Result
         Ok(())
     }
 
-    impl ReceiptSource<Value> for UnitReceipts {
+    trait NativeReceipts {}
+    impl NativeReceipts for UnitReceipts {}
+    impl NativeReceipts for CheckoutReader {}
+
+    impl<T: NativeReceipts> ReceiptSource<Value> for T {
         type Selected = crate::compiler_receipts::runtime::Selected;
         // verus-boundary cc18f6585a7b8167b360cee2479c05b0d8976e85a505c88f519e0e12f3a09079 Construct the original empty JSON object for plans without compiler units.
         fn empty() -> Value {
