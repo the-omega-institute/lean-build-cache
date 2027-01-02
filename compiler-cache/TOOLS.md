@@ -110,3 +110,20 @@ qualification before resuming writes. If you rebuild the prior pair, use its
 own full source commit, locked dependencies and original binding. Use matching
 plan and cache formats when reverting. A tool rollback alone does not make a
 newer index readable by an older reader.
+
+## Read a historical release on Linux ARM64
+
+In [Qualify compiler tools](../.github/workflows/compiler-tools-qualification.yml),
+select `history` for a read-only run on the public sample from
+[issue #38](https://github.com/the-omega-institute/lean-build-cache/issues/38).
+Leave it off to build the usual seven tool pairs.
+
+The job prepares the locked dependencies and the Mathlib cache helper, then
+checks that Lake rejects the two missing targets with rebuilding disabled.
+It installs the published v0.3.15 pair, verifies the old plan and index, and
+restores 14 files from the inherited shard. It removes one local copy of
+`Core.olean` before each repair, first with v0.2.0 and then with v0.3.15.
+Each pass must match the original file digests, pass Lake with rebuilding
+disabled and import both modules in Lean. The one-day artifact contains the
+command results and costs. The job has no publishing step and does not
+change the host's tool pin.
