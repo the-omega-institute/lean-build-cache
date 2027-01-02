@@ -270,13 +270,17 @@ if test "$status" -ne 3; then
     test "$status" -ne 0 || die 'unexpected Lake success before restoration'
     exit "$status"
 fi
-# Lake logs each stale-target reason immediately after that target's job line.
+# A failed job can replay trace lines before reporting the stale target.
 if ! awk -v core="$core" -v blind="$blind" '
-    /target is out-of-date and needs to be rebuilt/ {
-        if (previous ~ / Building / && (target == core || target == blind)) expected++
+    $2 ~ /^\[[0-9]+\/[0-9]+\]$/ {
+        target = ($3 == "Building" ? $4 : "")
+        sub(/:olean$/, "", target)
+    }
+    /^error:/ {
+        if ($0 == "error: target is out-of-date and needs to be rebuilt" &&
+            (target == core || target == blind)) expected++
         else unexpected++
     }
-    {previous=$0; target=$NF; sub(/:olean$/, "", target)}
     END {exit(expected==0 || unexpected!=0)}
 ' "$out/empty.diagnostics"; then
     cat "$out/empty.diagnostics" >&2
