@@ -4299,10 +4299,17 @@ pub mod runtime {
         }
     }
 
+    // Keep the inventory decision with the graph, outside its public JSON.
+    #[derive(Debug)]
+    pub(crate) struct PackageLayout {
+        pub(crate) single: bool,
+        pub(crate) config_dir: PathBuf,
+    }
+
     struct Inventory {
         modules: BTreeMap<String, Value>,
         release_roots: Names,
-        config_dir: PathBuf,
+        layout: PackageLayout,
     }
 
     // verus-boundary b8b264dacc6185ce043ba1b30ee46942d5527d4f66b62133507dcdc6b3fb1ce8 Observe the checkout's existing overlay marker as a regular file, as in inventory.
@@ -4438,7 +4445,7 @@ pub mod runtime {
         }
     }
 
-    // verus-boundary d13110d273c0446e194b0ad225defe530a2dd69166a37998f9b01f82c0c9d156 Pass native references and Git callback to assemble_inventory and wrap the resulting table, release roots and directory as Inventory.
+    // verus-boundary 04dab2a1b52e5ae257d35ed63865284d198f34ccd3d58180f20458fe0497557e Pass native references and Git callback to assemble_inventory and keep the single-package decision and interface path with the resulting inventory.
     fn collect(
         root: &Path,
         packages: &BTreeMap<&str, (Package, PathBuf)>,
@@ -4458,7 +4465,7 @@ pub mod runtime {
         Ok(Inventory {
             modules,
             release_roots,
-            config_dir,
+            layout: PackageLayout { single, config_dir },
         })
     }
 
@@ -4588,7 +4595,8 @@ pub mod runtime {
             })
             .unwrap();
             assert_eq!(inv.modules.len(), 7);
-            assert_eq!(inv.config_dir, Path::new(INTERFACE));
+            assert!(!inv.layout.single);
+            assert_eq!(inv.layout.config_dir, Path::new(INTERFACE));
             assert_eq!(
                 inv.release_roots,
                 Names::from(["D5.First".into(), "Reg.Second".into(), "Trureturing".into()])
@@ -4631,7 +4639,8 @@ pub mod runtime {
                     Ok(String::new())
                 })
                 .unwrap();
-                assert_eq!(inv.config_dir, Path::new("cfg"));
+                assert!(!inv.layout.single);
+                assert_eq!(inv.layout.config_dir, Path::new("cfg"));
                 assert_eq!(inv.modules["Bound"]["package"], "leanInspectorInterface");
                 assert_eq!(inv.modules["Bound"]["build"], "lean-inspector/compiled");
                 assert_eq!(inv.modules.contains_key("Local"), bundled);
@@ -5124,7 +5133,10 @@ pub mod runtime {
                     .map(|n| (n.to_string(), json!({"source":format!("{n}.lean")})))
                     .collect(),
                 release_roots: roots.iter().map(|n| n.to_string()).collect(),
-                config_dir: "fixture".into(),
+                layout: PackageLayout {
+                    single: true,
+                    config_dir: "fixture".into(),
+                },
             };
             let read = |imports: &[&str]| Reading {
                 errors: Vec::new(),
@@ -5153,7 +5165,8 @@ pub mod runtime {
                     .collect())
             })
             .unwrap();
-            assert_eq!(config, Path::new("fixture"));
+            assert!(config.single);
+            assert_eq!(config.config_dir, Path::new("fixture"));
             assert_eq!(
                 json!(calls.into_inner()),
                 json!([["A", TEMPLATE], ["B", "C"]])
@@ -5476,7 +5489,10 @@ pub mod runtime {
                     ("missing".to_owned(), json!({})),
                 ]),
                 release_roots: Names::new(),
-                config_dir: PathBuf::new(),
+                layout: PackageLayout {
+                    single: true,
+                    config_dir: PathBuf::new(),
+                },
             };
             let names = ["B".to_owned(), "A".to_owned()];
             let first = json!({"errors":[],"result":{"imports":[{"module":"A"}]}});
@@ -5759,6 +5775,7 @@ pub mod runtime {
             })
             .unwrap();
             assert_eq!(direct.modules.len(), 1);
+            assert!(direct.layout.single);
             assert_eq!(direct.modules["src.Raw"]["source"], "src/Raw.lean");
             let mut package: Package = toml::from_str(config).unwrap();
             // Build directories stay under the workspace's own .lake/build
@@ -5879,13 +5896,13 @@ pub mod runtime {
         Ok((output.status.success(), output.stdout))
     }
 
-    // verus-boundary 0be472295d04a0e4ae1ab4cf4e97740388ee37b6841a89dba189a1fb7c6c52cf Forward the native argument slice unchanged to graph_for in the original non-planning mode.
+    // verus-boundary 2230f4c7b6d9db34626af24dddf012a9b040f1be7710fa425e6573b5fb3b79c5 Call graph_for in non-planning mode and project the public graph and interface path.
     pub(crate) fn graph(args: &[OsString]) -> Result<(Value, PathBuf)> {
-        graph_for(args, false)
+        graph_for(args, false).map(|(data, layout)| (data, layout.config_dir))
     }
 
-    // verus-boundary c73d08a0b232417016efcde43a41b926504a79eec1705417496b3f4f38ab7bd8 Pass the inventory, OS argument decoder and native Lean reader to root_args and graph_from, preserving lookup errors.
-    pub(crate) fn graph_for(args: &[OsString], planning: bool) -> Result<(Value, PathBuf)> {
+    // verus-boundary 63ba562c4b8a8d054cf334923f359425dc63780958f9a443e8f43b0069301236 Pass the inventory, OS argument decoder and native Lean reader to root_args and graph_from, preserving lookup errors.
+    pub(crate) fn graph_for(args: &[OsString], planning: bool) -> Result<(Value, PackageLayout)> {
         let inv = inventory(planning)?;
         let requested = root_args::<Inventory, _, _>(args, |a| a.to_str().map(str::to_owned))?;
         graph_from(inv, requested, |names, inv| {
@@ -5893,17 +5910,17 @@ pub mod runtime {
         })
     }
 
-    // verus-boundary b3a120a21f9f112f1d12c1414024bed4ad40af8ec6ae5377989579a82e9dd10d Pass the checked query_headers reader to scan_headers, serialize the original graph fields with serde and return the native configuration path.
+    // verus-boundary 127b907dea775fbc3411b1abccc14b64a51be42dbe8ced994708fd6f779087f5 Pass the checked query_headers reader to scan_headers, serialize the original graph fields with serde and return the inventory layout separately.
     fn graph_from(
         inv: Inventory,
         requested: Option<Vec<String>>,
         read: impl Fn(&[String], &Inventory) -> Result<Vec<Reading>>,
-    ) -> Result<(Value, PathBuf)> {
+    ) -> Result<(Value, PackageLayout)> {
         let (roots, graph, external) = scan_headers(&inv, &requested, &read)?;
         Ok((
             json!({"modules":inv.modules,"release_roots":inv.release_roots,"requested":requested,
             "roots":roots,"graph":graph,"external":external}),
-            inv.config_dir,
+            inv.layout,
         ))
     }
 

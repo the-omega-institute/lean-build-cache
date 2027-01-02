@@ -72,8 +72,9 @@ fn restore_target(wanted: bool, supporting: bool) -> bool {
 
 #[cfg(verus_keep_ghost)]
 verus! {
-spec fn location<'a>(package:&str,interface:Option<&'a str>)->Result<&'a str,&'static str>{
-    if package@ == "reg"@ { Ok::<&str,&str>("Reg") }
+spec fn location<'a>(single:bool,package:&str,interface:Option<&'a str>)->Result<&'a str,&'static str>{
+    if single { Ok::<&str,&str>(".") }
+    else if package@ == "reg"@ { Ok("Reg") }
     else if package@ == "leanInspectorInterface"@ {
         match interface { Some(p) => Ok(p), None => Err("invalid interface directory") }
     } else if package@ == "leanInspector"@ { Ok("tools/lean-inspector") }
@@ -81,12 +82,18 @@ spec fn location<'a>(package:&str,interface:Option<&'a str>)->Result<&'a str,&'s
     else { Ok(".") }
 }
 }
-#[cfg_attr(verus_keep_ghost,verus_spec(dir=>ensures dir==location(package,interface)))]
+#[cfg_attr(verus_keep_ghost,verus_spec(dir=>ensures
+    dir==location(single,package,interface),
+    single ==> dir==Ok::<&str,&str>("."),
+))]
 fn package_directory<'a>(
+    single: bool,
     package: &str,
     interface: Option<&'a str>,
 ) -> Result<&'a str, &'static str> {
-    if package == "reg" {
+    if single {
+        Ok(".")
+    } else if package == "reg" {
         Ok("Reg")
     } else if package == "leanInspectorInterface" {
         match interface {
@@ -540,7 +547,7 @@ pub mod runtime {
         steps: Vec<LakeRead>,
     ) -> Result<Package<Value>> {
         let mut io = Lake(steps.into_iter());
-        let out = load_package(package, interface, &mut io);
+        let out = load_package(false, package, interface, None, &mut io);
         assert_eq!(io.0.len(), 0);
         out
     }
@@ -564,6 +571,24 @@ pub mod runtime {
     fn package_load_preserves_directory_dsl_priority_and_first_io_error() {
         use LakeRead::*;
         let error = |res: Result<Package<Value>>| res.err().unwrap().to_string();
+        let replay = || Some((json!({"name":"reg","version":"1"}), json!({"packages":[]})));
+        let mut no_reads = Lake(Vec::new().into_iter());
+        let old = load_package(true, "reg", None, replay(), &mut no_reads).unwrap();
+        assert_eq!(old.config["version"], "1");
+        // A root replay never supplies a real nested package, or a root whose
+        // declaration does not match the saved one.
+        for (single, package, dir) in [(false, "reg", "Reg"), (true, "other", ".")] {
+            let steps = vec![
+                File(dir, "lakefile.lean", false),
+                Toml(dir, Err("checkout config".into())),
+            ];
+            let mut io = Lake(steps.into_iter());
+            assert_eq!(
+                error(load_package(single, package, None, replay(), &mut io)),
+                "checkout config"
+            );
+            assert_eq!(io.0.len(), 0);
+        }
         assert_eq!(
             error(lake_fixture("leanInspectorInterface", None, vec![])),
             "invalid interface directory"
@@ -715,17 +740,29 @@ pub mod runtime {
     #[cfg(test)]
     #[test]
     fn root_package_requires_the_declared_lake_name() {
-        assert_eq!(package_directory("sample", None), Ok("."));
+        for name in ["reg", "leanInspectorInterface", "leanInspector", "regInspector"] {
+            assert_eq!(package_directory(true, name, None), Ok("."));
+            assert_eq!(package_directory(true, name, Some("bound")), Ok("."));
+        }
+        assert_eq!(package_directory(false, "sample", None), Ok("."));
         assert!(known_package(true, Some("sample"), "sample"));
         assert!(!known_package(true, None, "sample"));
         assert!(!known_package(true, Some("other"), "sample"));
-        assert_eq!(package_directory("reg", None), Ok("Reg"));
+        assert_eq!(package_directory(false, "reg", None), Ok("Reg"));
         assert_eq!(
-            package_directory("leanInspectorInterface", Some("bound")),
+            package_directory(false, "regInspector", None),
+            Ok("tools/lean-inspector-reg")
+        );
+        assert_eq!(
+            package_directory(false, "leanInspector", None),
+            Ok("tools/lean-inspector")
+        );
+        assert_eq!(
+            package_directory(false, "leanInspectorInterface", Some("bound")),
             Ok("bound")
         );
         assert_eq!(
-            package_directory("leanInspectorInterface", None),
+            package_directory(false, "leanInspectorInterface", None),
             Err("invalid interface directory")
         );
         assert!(known_package(false, None, "leanInspectorInterface"));
@@ -1322,12 +1359,17 @@ pub mod runtime {
         if S::root_path(dir) && !is_text(config.at("name"@),package){prior==end && out==Err(V::unknown(package))}
         else{manifest_loaded(dir,config,prior,end,out)}
     }
-    spec fn loaded<V:KeyData,S:PackageFiles<V>>(package:&str,interface:Option<&str>,prior:Journal<V>,end:Journal<V>,out:KeyResult<V,Package<V>>)->bool{
-        match location(package,interface){
+    spec fn loaded<V:KeyData,S:PackageFiles<V>>(single:bool,package:&str,interface:Option<&str>,replay:Option<(V,V)>,
+        prior:Journal<V>,end:Journal<V>,out:KeyResult<V,Package<V>>)->bool{
+        match location(single,package,interface){
             Err(e)=>prior==end && out==Err(V::Graph::message(e@)),
-            Ok(dir)=>(out matches Err(e) && configuration(dir@,prior,end,Err(e))) ||
-                (exists|conf:V,after:Journal<V>| #[trigger] configuration(dir@,prior,after,Ok(conf))
-                    && configured::<V,S>(package@,dir@,conf,after,end,out)),
+            Ok(dir)=>match replay {
+                Some((cfg,lock)) if dir@=="."@ && is_text(cfg.at("name"@),package@) =>
+                    package_pins(cfg,lock,prior,end,out),
+                _ => (out matches Err(e) && configuration(dir@,prior,end,Err(e))) ||
+                    (exists|conf:V,after:Journal<V>| #[trigger] configuration(dir@,prior,after,Ok(conf))
+                        && configured::<V,S>(package@,dir@,conf,after,end,out)),
+            },
         }
     }
     }
@@ -1363,26 +1405,26 @@ pub mod runtime {
         }
     }
     #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
-        loaded::<V,S>(package,interface,old(io).journal(),final(io).journal(),out),
+        loaded::<V,S>(single,package,interface,replay,old(io).journal(),final(io).journal(),out),
     ))]
     fn load_package<V: Manifest, S: PackageFiles<V>>(
+        single: bool,
         package: &str,
         interface: Option<&str>,
+        replay: Option<(V, V)>,
         io: &mut S,
     ) -> KeyResult<V, Package<V>> {
-        let dir = match package_directory(package, interface) {
+        let dir = match package_directory(single, package, interface) {
             Ok(dir) => dir,
             Err(e) => return Err(V::Graph::error(e)),
         };
+        if let Some((config, manifest)) = replay {
+            if dir == "." && known_package(true, config.field("name").label(), package) {
+                return package_from_lock(config, manifest, io);
+            }
+        }
         let config = read_config(dir, io)?;
         with_config(package, dir, config, io)
-    }
-    #[cfg(not(verus_keep_ghost))]
-    impl Package<Value> {
-        // verus-boundary 0dfb3a7c0569e5155da9c6d39eda53fe260bf57abf1ac737c1b348cc8c51a3c1 Borrow the interface Path as optional UTF-8 and forward to load_package with the native file adapter.
-        fn load(package: &str, interface: &Path) -> Result<Self> {
-            load_package(package, interface.to_str(), &mut Native)
-        }
     }
     #[cfg(verus_keep_ghost)]
     verus! {
@@ -5590,7 +5632,7 @@ pub mod runtime {
     #[cfg(not(verus_keep_ghost))]
     impl KeySource<Value> for KeyReader {
         type Arg = OsString;
-        type Path = std::path::PathBuf;
+        type Path = crate::source_graph::runtime::PackageLayout;
         // verus-boundary 3c092c1e122e55b2c7d0197589556e2758480095906eb32dc5d4c3ace3dcd914 Read the actual local toolchain, OS and processor. For a complete-lock partition, reuse git_partition and environment_partitions on the checked equivalent inputs.
         fn environment(&mut self) -> KeyResult<Value, Env> {
             let mut env = current_environment()?;
@@ -5612,20 +5654,19 @@ pub mod runtime {
         ) -> KeyResult<Value, (Value, Self::Path)> {
             crate::source_graph::runtime::graph_for(args, planning)
         }
-        // verus-boundary b4f7c8183b88366a2161625ea9c68493c5cd9cda29cd2a4fc91778560326ccd3 Bind only the root owner to its checked TOML and manifest. Load all other packages and certification observations from this checkout.
+        // verus-boundary 6dc5072ba425f36b25d594aabd1ab0c185891461522c4f536d4a4a8f7fc310af Pass the captured inventory layout, optional replay inputs and native file adapter to load_package.
         fn load(
             &mut self,
             owner: &str,
-            interface: &Self::Path,
+            layout: &Self::Path,
         ) -> KeyResult<Value, Package<Value>> {
-            if let Some((config, manifest)) = &self.0 {
-                if package_directory(owner, interface.to_str()) == Ok(".")
-                    && known_package(true, config["name"].as_str(), owner)
-                {
-                    return package_from_lock(config.clone(), manifest.clone(), &mut Native);
-                }
-            }
-            Package::load(owner, interface)
+            load_package(
+                layout.single,
+                owner,
+                layout.config_dir.to_str(),
+                self.0.clone(),
+                &mut Native,
+            )
         }
         // verus-boundary 01e862429b717e026c267cdbe57edacb8a13fbe9526f5774594b02d47e07548a Forward the supplied source path to the registered file_sha observer.
         fn file(&mut self, path: &str) -> Result<String> {
@@ -5783,17 +5824,19 @@ pub mod runtime {
     }
 
     #[cfg(not(verus_keep_ghost))]
-    // verus-boundary 90f66f5cd34076fd656857dbbca0537265cc70569986f5970b64e5532cc9fc06 Supply the original empty native arguments, planning mode and checkout observers to keyed_targets.
+    // verus-boundary bf130491085dd5c7e2d202203f99cf4ea23a08e3543da750bdbb1a8dcde7d744 Run keyed_targets in planning mode and return the original graph and interface path.
     pub(crate) fn checkout_targets() -> Result<(Value, std::path::PathBuf)> {
         keyed_targets(&[], true, &mut KeyReader(None))
+            .map(|(data, layout)| (data, layout.config_dir))
     }
 
     #[cfg(not(verus_keep_ghost))]
-    // verus-boundary a30b1d6290df53c6e90647233736f1231bbf44768a09412ee759235878a10f88 Pass the original native checkout inputs and the caller's diagnostic slot to the verified key path.
+    // verus-boundary 38d261dbac0d41d3d1f0e376a03a7dcb2bb2593fd9d7eb9dd0a5c8d7d0d994c7 Pass the diagnostic slot to the verified key path and return the original graph and interface path.
     pub(crate) fn checkout_targets_with_diagnostic(
         diagnostic: &mut Option<GraphDiagnostic>,
     ) -> Result<(Value, std::path::PathBuf)> {
         keyed_targets_with_diagnostic(&[], true, &mut KeyReader(None), diagnostic)
+            .map(|(data, layout)| (data, layout.config_dir))
     }
 
     #[cfg(verus_keep_ghost)]
