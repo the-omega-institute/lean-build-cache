@@ -7,6 +7,11 @@ on:
     - cron: '0 */6 * * *'
   workflow_dispatch:
     inputs:
+      single_runner:
+        description: Run the independent reader compiler batches on the publisher runner
+        required: false
+        type: boolean
+        default: false
       shard_mib:
         description: Compressed capacity per module shard in MiB
         required: false
@@ -43,6 +48,7 @@ jobs:
     uses: ./.github/workflows/ci-compiler-release-writer.yml
     with:
       kind: compiler
+      single_runner: ${{ github.event_name == 'workflow_dispatch' && inputs.single_runner == true }}
       shard_mib: ${{ fromJSON(format('{0}', inputs.shard_mib || vars.LEAN_MODULE_SHARD_MIB || '256')) }}
 
   pin:

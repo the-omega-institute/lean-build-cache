@@ -89,7 +89,7 @@ jobs:
         run: |
           set -eu
           test ! -e .lake/build
-          printf '%s\n' Core Entry Side > "$RUNNER_TEMP/verification-compilers"
+          printf '%s\n' Core Entry Side Branch Join > "$RUNNER_TEMP/verification-compilers"
       - name: Restore the exact compiler index and shards with verified Release fallback
         id: restore_compilers
         working-directory: source/examples/reader
@@ -102,12 +102,12 @@ jobs:
           SHARD_RELEASE_TAG: ${{ format('lean-modules-{0}', inputs.source) }}
         run: |
           "$PUBLISHER" module-shard-recovery restore compiler "$STAGED" "$SHARD_RELEASE_TAG" targets-file "$RUNNER_TEMP/verification-compilers"
-      - name: Load all three targets without rebuilding
+      - name: Load all five targets without rebuilding
         id: load
         working-directory: source/examples/reader
         run: |
           set -eu
-          for target in Core Entry Side; do
+          for target in Core Entry Side Branch Join; do
             test -s ".lake/build/lib/lean/$target.olean"
           done
-          lake --no-cache --no-build build +Core:olean +Entry:olean +Side:olean
+          lake --no-cache --no-build build +Core:olean +Entry:olean +Side:olean +Branch:olean +Join:olean

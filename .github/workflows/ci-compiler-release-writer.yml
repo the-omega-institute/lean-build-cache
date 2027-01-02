@@ -10,6 +10,10 @@ on:
       kind:
         required: true
         type: string
+      single_runner:
+        required: false
+        type: boolean
+        default: false
       shard_mib:
         required: true
         type: number
@@ -305,6 +309,9 @@ jobs:
           sparse-checkout-cone-mode: false
           persist-credentials: false
       - uses: ./workflow-tools/.github/actions/compiler-tools
+        with:
+          source: ${{ inputs.single_runner && needs.plan.outputs.source || '' }}
+          shard_stager: ${{ inputs.single_runner }}
       - name: Install the pinned dispatch classifier
         run: |
           p="$RUNNER_TEMP/target/release/chrono-ci"
@@ -362,7 +369,8 @@ jobs:
           name: compiler-resume-plan-${{ github.run_attempt }}
           path: *resume-files
           if-no-files-found: error
-      - name: Dispatch ready compiler batches
+      - name: Coordinate ready compiler batches
+        id: coordinate
         if: steps.staged.outputs.staged_complete != 'true'
         working-directory: source/examples/reader
         env:
@@ -372,7 +380,27 @@ jobs:
           COMPILER_MAX_ACTIVE: "2"
           COMPILER_UNITS_PER_BATCH: "1"
           COMPILER_SHARDS_PER_BATCH: "1"
-        run: '"$PUBLISHER" compiler-coordinate'
+          SINGLE_RUNNER: ${{ inputs.single_runner }}
+          READER_LEAN_NUM_THREADS: ${{ vars.LEAN_NUM_THREADS || '1' }}
+        run: |
+          set -eu
+          if [ "$SINGLE_RUNNER" = true ]; then
+            export LEAN_NUM_THREADS="$READER_LEAN_NUM_THREADS"
+            exec "$PUBLISHER" compiler-coordinate-local
+          fi
+          exec "$PUBLISHER" compiler-coordinate
+      - name: Retain single-runner batch inputs and results
+        if: >-
+          !cancelled() && inputs.single_runner &&
+          (steps.coordinate.outcome == 'success' || steps.coordinate.outcome == 'failure')
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        continue-on-error: true
+        with:
+          name: compiler-local-batches-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/compiler-resume/pending.json
+            ${{ runner.temp }}/compiler-local-batches-*/*/*.json
+          if-no-files-found: error
 
   finish:
     needs: [pin, plan, coordinate]

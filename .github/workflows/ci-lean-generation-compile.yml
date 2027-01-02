@@ -141,14 +141,7 @@ jobs:
         with:
           source: ${{ inputs.source }}
           seed: ${{ strategy.job-index == 0 }}
-      - name: Install the shard asset stager
-        if: steps.assignment.outputs.assemble_only == 'true'
-        run: |
-          p="$RUNNER_TEMP/chrono-host-release"
-          curl -fsSL https://github.com/chrono-harness/chrono-harness-host-release/releases/download/v0.2.3/chrono-host-release-linux-x86_64 -o "$p"
-          printf '%s  %s\n' 45232ab08d436592491785951244db3574dfe4e1b8e240eae15c778f6a3b9c50 "$p" | sha256sum -c -
-          chmod 0555 "$p"
-          printf 'TRURETURING_COMPILER_SHARD_STAGER=%s\n' "$p" >> "$GITHUB_ENV"
+          shard_stager: ${{ steps.assignment.outputs.assemble_only }}
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           repository: actions/cache
