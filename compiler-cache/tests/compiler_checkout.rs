@@ -1751,6 +1751,11 @@ fn stage_candidate_before_final_publication() {
 }
 
 fn catalog_curl(args: &[&str]) {
+    if env::var_os("EXACT_GET_TWO").is_some()
+        && fs::read_to_string("events").unwrap().contains("get two\n")
+    {
+        append("events", "curl after get two");
+    }
     let tag = env::var("TAG").unwrap();
     let [
         "-q",
@@ -2660,10 +2665,16 @@ fn checkpoint_action(program: &str) {
             root.join("events").to_str().unwrap(),
             &format!("get {name}"),
         );
+        let deadline_case = env::var("EXACT_GET_TWO").ok();
+        if name == "two" && deadline_case.as_deref() == Some("slow") {
+            // Only this physical GET outlives the four-second operation budget.
+            std::thread::sleep(std::time::Duration::from_secs(6));
+            append(root.join("events").to_str().unwrap(), "get two finished late");
+        }
         fs::write(var("GITHUB_OUTPUT"),format!("cache-primary-key<<d\n{key}\nd\ncache-matched-key<<a\n{key}\na\ncache-hit<<x\ntrue\nx\n")).unwrap();
         fs::write(
             path,
-            if var("EXACT") == "warm" {
+            if deadline_case.is_some() || var("EXACT") == "warm" {
                 &bytes[..]
             } else {
                 b"corrupt"
@@ -3184,6 +3195,11 @@ fn gh(args: &[&str]) {
         return;
     }
     if env::var_os("EXACT").is_some() {
+        if env::var_os("EXACT_GET_TWO").is_some()
+            && fs::read_to_string("events").unwrap().contains("get two\n")
+        {
+            append("events", "gh after get two");
+        }
         let ["api", "--allow-escape-sequences", uri, extra @ ..] = args else {
             panic!("unexpected gh {args:?}");
         };
@@ -3417,12 +3433,15 @@ fn restore_compiler_files() {
         "verified-no-v2",
         "bad-file",
     ];
-    for (case, trace_read) in cases.into_iter().map(|case| (case, false)).chain([
-        ("cold", true),
-        ("promoted", true),
-        ("named-published", true),
-        ("unknown-final-root", true),
-    ]) {
+    let cases = cases.into_iter().map(|case| (case, false, None)).chain([
+        ("cold", true, None),
+        ("promoted", true, None),
+        ("named-published", true, None),
+        ("unknown-final-root", true, None),
+        ("promoted", true, Some("fast")),
+        ("promoted", true, Some("slow")),
+    ]);
+    for (case, trace_read, deadline_case) in cases {
         let d = fixture("restore-exact");
         d.file("Trureturing.lean", "");
         d.file("lean-toolchain", "leanprover/lean4:v4.35.0\n");
@@ -3585,8 +3604,13 @@ fn restore_compiler_files() {
             "unknown-root-missing-dep" => ("D5.Root\nMissing\n", None),
             _ => ("D5.Root\nD5.Root\n", None),
         };
-        let cache = matches!(case, "warm" | "damaged-cache");
+        let cache = deadline_case.is_some() || matches!(case, "warm" | "damaged-cache");
         let mut restore = command(&d, "module-shard-recovery");
+        if let Some(delay) = deadline_case {
+            restore
+                .env("EXACT_GET_TWO", delay)
+                .env("STRATALINT_LEAN_CACHE_RELEASE_TIMEOUT_SECONDS", "4");
+        }
         if trace_read {
             restore.env("LEAN_MODULE_READ_TRACE", "1");
         }
@@ -3616,22 +3640,37 @@ fn restore_compiler_files() {
             .env("GITHUB_EVENT_NAME", "pull_request")
             .env("STRATALINT_CACHE_WRITES", "false")
             .env("LEAN_MODULE_ACTIONS_CACHE", if cache { "1" } else { "0" })
-            .env("LEAN_CACHE_OBSERVE",
-                if matches!(case, "key-miss" | "missing-published-member") { "1" } else { "0" })
+            .env(
+                "LEAN_CACHE_OBSERVE",
+                if deadline_case.is_some() || matches!(case, "key-miss" | "missing-published-member") {
+                    "1"
+                } else {
+                    "0"
+                },
+            )
             .env("INDEX_NAME", name)
             .env("GITHUB_OUTPUT", &output)
             .output()
             .unwrap();
-        let valid = fallback
-            || matches!(
-                case,
-                "cold" | "warm" | "damaged-cache" | "legacy-plan" | "interrupted" | "promoted"
-                    | "named-staged" | "named-published"
+        let timed_out = deadline_case == Some("slow");
+        if timed_out {
+            assert_eq!(
+                fs::read_to_string(&events).unwrap(),
+                "get asset\nrelease plan\nget one\nget two\n",
+                "{case}/{deadline_case:?}: {result:?}"
             );
+        }
+        let valid = !timed_out
+            && (fallback
+                || matches!(
+                    case,
+                    "cold" | "warm" | "damaged-cache" | "legacy-plan" | "interrupted" | "promoted"
+                        | "named-staged" | "named-published"
+                ));
         assert_eq!(
             result.status.code(),
             Some(i32::from(!valid)),
-            "{case}: {result:?}"
+            "{case}/{deadline_case:?}: {result:?}"
         );
         let received = if staged && !matches!(case, "wrong-index" | "corrupt-index" | "wrong-workspace" | "wrong-workspace-index") {
             format!("candidate_sha256={digest}\n")
@@ -3646,6 +3685,34 @@ fn restore_compiler_files() {
             "{case}: {result:?}"
         );
         assert!(!d.0.join(".lake/build/lean-inspector").exists());
+        if timed_out {
+            assert!(result.stdout.is_empty(), "{result:?}");
+            let stderr = std::str::from_utf8(&result.stderr).unwrap();
+            assert_eq!(
+                stderr.lines().last(),
+                Some("module-shard-recovery restore: Release operation deadline exhausted"),
+                "{stderr}"
+            );
+            let transfers: Vec<Value> = stderr.lines()
+                .filter_map(|line| line.strip_prefix("LEAN_CACHE_TRANSFER "))
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(transfers.len(), 2, "{stderr}");
+            assert_eq!(transfers[0]["status"], "completed");
+            assert_eq!(transfers[1]["status"], "failed");
+            for field in ["transport", "archive_bytes", "restore_ns"] {
+                assert_eq!(transfers[1].get(field), Some(&Value::Null));
+            }
+            assert!(
+                stderr.contains("\"module\": \"Leaf\", \"reason\": \"download-failed\""),
+                "{stderr}"
+            );
+            assert_eq!(
+                fs::read(d.0.join(".lake/build/lib/lean/D5/Root.olean")).unwrap(),
+                b"example"
+            );
+            assert!(!d.0.join(".lake/build/lib/lean/Leaf.olean").exists());
+        }
         assert!(
             !d.0.join(".lake/build/lib/lean/D5/S0/Foo/Other.olean")
                 .exists()
@@ -3694,6 +3761,8 @@ fn restore_compiler_files() {
                 assert_eq!(
                     trace,
                     match case {
+                        "promoted" if deadline_case.is_some() =>
+                            "get asset\nrelease plan\nget one\nget two\n",
                         "warm" => "get asset\nrelease plan\nget one\nget two\n",
                         "previous-source" | "verified-no-v2" =>
                             "header\nheader\nrelease one\nrelease two\n",
