@@ -55,6 +55,21 @@ run() (
     exit "$code"
 )
 
+# Use the same locked repositories as the earlier run, before Lake wrote
+# any files into them. Keep all warm outputs apart until exact recovery.
+mv .lake/build "$work/history"
+mv .lake/packages "$work/warm"
+mv "$base/prepare/pristine" .lake/packages
+while read -r name url sha; do
+    pkg=.lake/packages/$name
+    test "$(git -C "$pkg" rev-parse HEAD)" = "$sha"
+    run "$name.status" git -C "$pkg" status --porcelain=v1 --ignored=matching --untracked-files=all \
+        -- . ':(exclude).lake/build'
+    test ! -s "$out/$name.status.stdout"
+    test ! -e "$pkg/.lake"
+    test ! -L "$pkg/.lake"
+done < "$base/prepare/lock.entries.stdout"
+
 # Use the interface inventory from the historical Reg profile and just its
 # one additional Git dependency. Retain the prepared Omega source and marker.
 test "$(git rev-parse HEAD)" = "$source"
@@ -85,22 +100,6 @@ run interface.checkout git -C "$interface" checkout -q --detach "$rev"
 test "$(git -C "$interface" rev-parse HEAD)" = "$rev"
 run inventory "$TRURETURING_INTERFACE_INVENTORY" "$PWD"
 
-# The selector requires clean source packages, including ignored files.
-# Park only the Lake outputs made by the preceding steps in this job.
-mv .lake/build "$work/history"
-while read -r name url sha; do
-    pkg=.lake/packages/$name
-    run "$name.status" git -C "$pkg" status --porcelain=v1 --ignored=matching --untracked-files=all \
-        -- . ':(exclude).lake/build'
-    test ! -s "$out/$name.status.stdout"
-    if test -d "$pkg/.lake"; then
-        git -C "$pkg" ls-files -- .lake > "$out/$name.tracked"
-        test ! -s "$out/$name.tracked"
-        if test -d "$pkg/.lake/build"; then
-            mv "$pkg/.lake/build" "$work/$name.build"
-        fi
-    fi
-done < "$base/prepare/lock.entries.stdout"
 run original.keys "$publisher" compiler-source-keys "$core" "$blind"
 jq -se --arg a "$core" --arg b "$blind" '
     length==1 and (.[0] |
@@ -173,13 +172,8 @@ done
 
 # Only the matched revision can use the upstream build prepared by Lake.
 unset read_token
-for path in "$work"/*.build; do
-    test -d "$path" || continue
-    pkg=${path##*/}
-    dest=.lake/packages/${pkg%.build}/.lake/build
-    test ! -e "$dest"
-    mv "$path" "$dest"
-done
+mv .lake/packages "$work/checked"
+mv "$work/warm" .lake/packages
 (
     cd .lake/build
     find . ! -type d -print > "$out/same.files"

@@ -136,7 +136,7 @@ jobs:
           mkdir "$root"
           printf '%s\n' "$GITHUB_REPOSITORY" "$GITHUB_WORKFLOW_REF" "$GITHUB_WORKFLOW_SHA" \
             "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$RUNNER_OS" "$RUNNER_ARCH" > "$root/runner"
-          env -i PATH=/usr/bin:/bin RUNNER_TEMP="$root" \
+          env -i PATH=/usr/bin:/bin RUNNER_TEMP="$root" KEEP_ALIAS_INPUTS="${{ inputs.alias }}" \
             /bin/sh .github/release/qualification/history/prepare-history.sh "$root/source" "$root/prepare"
       - name: Restore the inherited shard, roll back and restore again
         shell: sh

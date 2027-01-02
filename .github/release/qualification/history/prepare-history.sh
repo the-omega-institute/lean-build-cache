@@ -119,6 +119,12 @@ while IFS="$tab" read -r name url rev; do
     checkout "dep-$name" "$path" "$url" "$rev"
 done < "$out/lock.entries.stdout"
 
+# Lake populates ignored directories in dependencies. Keep the freshly
+# checked out packages separate for the optional exact reader comparison.
+if test "${KEEP_ALIAS_INPUTS:-false}" = true; then
+    timed pristine cp -a .lake/packages "$out/pristine"
+fi
+
 # Direct official release, no elan bootstrap or inherited toolchain.
 timed lean.download curl -q --fail --silent --show-error --location \
     --proto '=https' --proto-redir '=https' --max-filesize "$sdk_size" \
