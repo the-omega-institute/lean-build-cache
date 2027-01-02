@@ -2,6 +2,10 @@
 # Continue a successful, disposable ARM64 history job. All commits stay local.
 set -eu
 umask 077
+# Only the installed reader needs the job's read-only credential.
+unset read_token
+read_token=${GH_TOKEN-}
+unset GH_TOKEN GITHUB_TOKEN GITHUB_OUTPUT GITHUB_STEP_SUMMARY
 base=${RUNNER_TEMP:?}/compiler-history
 out=$base/alias
 cd "$base/source"
@@ -17,15 +21,13 @@ finish() {
     exit "$code"
 }
 trap finish 0
+test -n "$read_token" || exit 1
 date -u +%FT%TZ > "$out/start"
 work=$out/work
 export HOME="$base/prepare/home" PATH="$base/prepare/sdk/bin:/usr/bin:/bin" LC_ALL=C TZ=UTC
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 GIT_ALLOW_PROTOCOL=https
 export MATHLIB_NO_CACHE_ON_UPDATE=1 STRATALINT_CACHE_WRITES=false LEAN_MODULE_ACTIONS_CACHE=0
 export LEAN_CACHE_OBSERVE=1 LEAN_MODULE_READ_TRACE=1
-# Only the installed reader needs the job's read-only credential.
-read_token=${GH_TOKEN:?}
-unset GH_TOKEN GITHUB_TOKEN GITHUB_OUTPUT GITHUB_STEP_SUMMARY
 source=efea5bf9486b5d5e913355e8bf3e2da716a0deac
 tag=lean-modules-$source
 group=D5.S3.ConceptDynamics.GovernanceFixedPoint
@@ -88,19 +90,24 @@ run inventory "$TRURETURING_INTERFACE_INVENTORY" "$PWD"
 mv .lake/build "$work/history"
 while read -r name url sha; do
     pkg=.lake/packages/$name
+    run "$name.status" git -C "$pkg" status --porcelain=v1 --ignored=matching --untracked-files=all \
+        -- . ':(exclude).lake/build'
+    test ! -s "$out/$name.status.stdout"
     if test -d "$pkg/.lake"; then
         git -C "$pkg" ls-files -- .lake > "$out/$name.tracked"
         test ! -s "$out/$name.tracked"
-        mv "$pkg/.lake" "$work/$name.lake"
+        if test -d "$pkg/.lake/build"; then
+            mv "$pkg/.lake/build" "$work/$name.build"
+        fi
     fi
-    run "$name.status" git -C "$pkg" status --porcelain=v1 --ignored=matching --untracked-files=all
-    test ! -s "$out/$name.status.stdout"
 done < "$base/prepare/lock.entries.stdout"
 run original.keys "$publisher" compiler-source-keys "$core" "$blind"
-jq -e --arg a "$core" --arg b "$blind" '
+jq -se --arg a "$core" --arg b "$blind" '
+    length==1 and (.[0] |
+    (.targets|keys)==([$a,$b]|sort) and
     .targets[$a].key=="f14d3cd21d864c561ce39ffe12081c2cf94cea7a8cd2342cad7d2ec94e78cc89" and
     .targets[$b].key=="90a419943842eb9d279af5fd5bb32c9a9b4514344dd9e15692d2280461a0f760" and
-    .targets[$a].deps==[] and .targets[$b].deps==[$a]' "$out/original.keys.stdout"
+    .targets[$a].deps==[] and .targets[$b].deps==[$a])' "$out/original.keys.stdout"
 
 # The official commit immediately following the release changes Lean sources
 # only. Try that revision first, without borrowing any of the warm outputs.
@@ -125,11 +132,11 @@ for mode in different same; do
     run "$mode.status" git status --porcelain --untracked-files=all
     test ! -s "$out/$mode.status.stdout"
     run "$mode.keys" "$publisher" compiler-source-keys "$core" "$blind"
-    jq -e --slurpfile old "$out/original.keys.stdout" '
-        .targets as $rows | $old[0].targets as $before |
+    jq -se --slurpfile old "$out/original.keys.stdout" '
+        length==1 and (.[0].targets as $rows | $old[0].targets as $before |
         ($rows|keys)==($before|keys) and all($rows|keys[];
           ($rows[.].key|test("^[a-f0-9]{64}$")) and $rows[.].key!=$before[.].key and
-          $rows[.].deps==$before[.].deps)' "$out/$mode.keys.stdout"
+          $rows[.].deps==$before[.].deps))' "$out/$mode.keys.stdout"
     test ! -e .lake/build
     rc=0
     run "$mode.read" "$publisher" module-shard-recovery restore compiler false "$tag" \
@@ -138,7 +145,7 @@ for mode in different same; do
     sed -n 's/^LEAN_CACHE_OBSERVATION //p' "$out/$mode.read.stderr" > "$out/$mode.members"
     if test "$mode" = different; then
         test "$rc" -eq 1
-        jq -e --arg source "$source" '.=={requested:2,restored:0,compiler_restored:0,source:$source}' \
+        jq -se --arg source "$source" '.==[{requested:2,restored:0,compiler_restored:0,source:$source}]' \
             "$out/different.read.stdout"
         jq -se --arg a "$core" --arg b "$blind" '
             [.[]|select(.kind=="compiler" and .reason=="compiler-key-mismatch")|.module]|sort==([$a,$b]|sort)
@@ -152,7 +159,7 @@ for mode in different same; do
         fi
     else
         test "$rc" -eq 0
-        jq -e --arg source "$source" '.=={requested:2,restored:2,compiler_restored:2,source:$source}' \
+        jq -se --arg source "$source" '.==[{requested:2,restored:2,compiler_restored:2,source:$source}]' \
             "$out/same.read.stdout"
         printf 'published_sha256=%s\n' "$index" | cmp - "$out/same.read.output"
         jq -se --arg group "$group" 'length==1 and (.[0] |
@@ -164,14 +171,24 @@ done
 
 # Only the matched revision can use the upstream build prepared by Lake.
 unset read_token
-for path in "$work"/*.lake; do
+for path in "$work"/*.build; do
     test -d "$path" || continue
     pkg=${path##*/}
-    dest=.lake/packages/${pkg%.lake}/.lake
+    dest=.lake/packages/${pkg%.build}/.lake/build
     test ! -e "$dest"
     mv "$path" "$dest"
 done
-(cd .lake/build && run installed sha256sum --strict -c "$ref")
+(
+    cd .lake/build
+    find . ! -type d -print > "$out/same.files"
+    sed 's|^\./||' "$out/same.files" > "$out/same.relative"
+    sort "$out/same.relative" > "$out/same.paths"
+    cmp "$base/consume/expected.paths" "$out/same.paths"
+    while IFS= read -r file; do
+        test -f "$file" && test ! -L "$file" || exit 1
+    done < "$out/same.paths"
+    run installed sha256sum --strict -c "$ref"
+)
 run lake lake --no-cache --no-build build "+$core:olean" "+$blind:olean"
 run import lake --no-cache env lean "$base/consume/import.lean"
 (cd .lake/build && run verified sha256sum --strict -c "$ref")
