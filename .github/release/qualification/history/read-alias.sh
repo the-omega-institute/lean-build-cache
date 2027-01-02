@@ -100,6 +100,23 @@ run interface.checkout git -C "$interface" checkout -q --detach "$rev"
 test "$(git -C "$interface" rev-parse HEAD)" = "$rev"
 run inventory "$TRURETURING_INTERFACE_INVENTORY" "$PWD"
 
+# The historical checkout ignores /tools. Even a two-root graph loads
+# the Reg inspector declaration from the pinned checkpoint runtime.
+checkpoint=Meta/checkpoint-workspace/mise.toml
+declaration=tools/lean-inspector-reg/lakefile.toml
+test ! -e tools && test ! -L tools
+printf '%s  %s\n' 4a9635bddf511e617319593c44ac4eb648fc70de7933196e457b75a324c221c7 \
+    "$checkpoint" | sha256sum --strict -c - >> "$out/inputs"
+url=$(sed -n 's/^url = "\(.*linux-aarch64.tar.gz\)"$/\1/p' "$checkpoint")
+run checkpoint.download curl -qfsSL --proto '=https' --proto-redir '=https' --max-filesize 7213259 \
+    --output "$work/checkpoint.tar.gz" "$url"
+printf '%s  %s\n' ceeb38cb972ba2b1328978d5109e8e12c0e21a746bd6ff4b968cebd702b63c02 \
+    "$work/checkpoint.tar.gz" | sha256sum --strict -c - >> "$out/inputs"
+run checkpoint.extract tar -xzf "$work/checkpoint.tar.gz" "$declaration"
+test -f "$declaration" && test ! -L "$declaration"
+printf '%s  %s\n' 8d20c3caa7fee6aabda4e38570fd6f99687a0d0e3316aab350531bb6fe845d45 \
+    "$declaration" | sha256sum --strict -c - >> "$out/inputs"
+
 run original.keys "$publisher" compiler-source-keys "$core" "$blind"
 jq -se --arg a "$core" --arg b "$blind" '
     length==1 and (.[0] |
