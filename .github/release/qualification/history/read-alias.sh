@@ -49,6 +49,12 @@ run() (
         *.read) export GH_TOKEN="$read_token" GITHUB_OUTPUT="$out/$label.output" ;;
     esac
     code=0
+    # The exact reader can decline a pin before fetching any shard. Keep
+    # Git's command names and exits, without argv, URLs or environment.
+    if test "$label" = same.read; then
+        unset GIT_TRACE2_ENV_VARS GIT_TRACE2_CONFIG_PARAMS
+        export GIT_TRACE2_EVENT="$work/git.jsonl"
+    fi
     /usr/bin/time -p -o "$out/$label.time" "$@" </dev/null > "$out/$label.stdout" \
         2> "$out/$label.stderr" || code=$?
     printf '%s\n' "$code" > "$out/$label.exit"
@@ -104,7 +110,8 @@ run inventory "$TRURETURING_INTERFACE_INVENTORY" "$PWD"
 # the Reg inspector declaration from the pinned checkpoint runtime.
 checkpoint=Meta/checkpoint-workspace/mise.toml
 declaration=tools/lean-inspector-reg/lakefile.toml
-test ! -e tools && test ! -L tools
+test ! -e tools
+test ! -L tools
 printf '%s  %s\n' 4a9635bddf511e617319593c44ac4eb648fc70de7933196e457b75a324c221c7 \
     "$checkpoint" | sha256sum --strict -c - >> "$out/inputs"
 url=$(sed -n 's/^url = "\(.*linux-aarch64.tar.gz\)"$/\1/p' "$checkpoint")
@@ -113,7 +120,10 @@ run checkpoint.download curl -qfsSL --proto '=https' --proto-redir '=https' --ma
 printf '%s  %s\n' ceeb38cb972ba2b1328978d5109e8e12c0e21a746bd6ff4b968cebd702b63c02 \
     "$work/checkpoint.tar.gz" | sha256sum --strict -c - >> "$out/inputs"
 run checkpoint.extract tar -xzf "$work/checkpoint.tar.gz" "$declaration"
-test -f "$declaration" && test ! -L "$declaration"
+test ! -L tools
+test ! -L tools/lean-inspector-reg
+test -f "$declaration"
+test ! -L "$declaration"
 printf '%s  %s\n' 8d20c3caa7fee6aabda4e38570fd6f99687a0d0e3316aab350531bb6fe845d45 \
     "$declaration" | sha256sum --strict -c - >> "$out/inputs"
 
@@ -176,7 +186,32 @@ for mode in different same; do
             mv .lake/build "$work/empty"
         fi
     else
-        test "$rc" -eq 0
+        if test -f "$work/git.jsonl"; then
+            jq -c 'select(.event=="cmd_name" or .event=="exit") |
+                {event,name,code}' "$work/git.jsonl" > "$out/same.git"
+        fi
+        if test "$rc" -ne 0; then
+            # Identify the first missing input without changing the reader's result.
+            run prior git --no-replace-objects --no-lazy-fetch ls-tree "$source" -- \
+                lakefile.toml lake-manifest.json lakefile.lean || :
+            run tag git -C "$mathlib" -c protocol.allow=never -c protocol.https.allow=always \
+                -c http.followRedirects=false ls-remote --exit-code --tags origin \
+                refs/tags/v4.35.0 'refs/tags/v4.35.0^{}' || :
+            for item in LAKE_PKG_URL_MAP LAKE_PACKAGES LEAN_COMPILER_WORKSPACE; do
+                if printenv "$item" >/dev/null; then printf '%s\n' "$item"; fi
+            done > "$out/overrides"
+            if test -e .lake/package-overrides.json; then
+                printf '%s\n' package-overrides.json >> "$out/overrides"
+            fi
+            for dir in . .lake/packages/*; do
+                git -C "$dir" ls-files -v > "$work/flags" || exit "$rc"
+                awk -v dir="$dir" '/^H /{next} {other++} END{print dir,NR,other+0}' "$work/flags"
+                if test "$dir" = .; then continue; fi
+                git -C "$dir" status --porcelain=v1 --ignored=matching --untracked-files=all \
+                    -- . ':(exclude).lake/build'
+            done > "$out/checkout-summary"
+            exit "$rc"
+        fi
         jq -se --arg source "$source" '.==[{requested:2,restored:2,compiler_restored:2,source:$source}]' \
             "$out/same.read.stdout"
         printf 'published_sha256=%s\n' "$index" | cmp - "$out/same.read.output"
