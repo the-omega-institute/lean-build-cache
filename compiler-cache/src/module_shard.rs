@@ -516,7 +516,7 @@ pub(crate) mod runtime {
             targets(self.roots)
         }
 
-        // verus-boundary c24e5d4604de933be666101e4bf15ba19d858bf6c3c73d4c3209170a658bb3f8 Decode dependency rows, pass the deduplicated requested roots to first_missing_root and use the existing closure and installer for the validated scope. Format the missing-root error and emit the existing JSON counts.
+        // verus-boundary 90354f139c8cf7283e05536824b624b3a5f3c86517ac4588fc2d459775422b2e Decode dependency rows, pass the deduplicated requested roots to first_missing_root and use the existing closure and installer for the validated scope. Format the missing-root error and emit the existing JSON counts.
         fn install(
             &mut self,
             index: &Value,
@@ -552,7 +552,9 @@ pub(crate) mod runtime {
                     Some((other, count))
                 },
             );
-            let outcome = select_checkout(index, &checkout, Some(head), false, false, None)?;
+            let outcome = select_checkout(
+                index, &checkout, Some(head), false, false, None, Some(self.observer.deadline()),
+            )?;
             let compiled: BTreeSet<String> = serde_json::from_value(outcome["restored"].clone())?;
             let exact = wanted.intersection(&compiled).count();
             println!(
